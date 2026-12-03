@@ -1,43 +1,39 @@
-"""LLM-Anbindung (Ollama) inkl. Local-Only-Guard."""
+"""LLM-Anbindung: Ollama, OpenAI-kompatible Endpunkte und Provider-Router."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-
 from ..config import Settings
 from .base import ChatMessage, LLMClient, LLMError, LLMStatus
+from .catalog import STRENGTH_ORDER, annotate_models, suggested_models
 from .guard import is_local_llm_url
 from .mock import MockLLM
 from .ollama import OllamaClient
+from .openai_compatible import OpenAICompatibleClient
+from .router import LLMRouter, ProviderInfo, build_llm_router
 
-LLM_ALIASES: dict[str, str] = {"ollama": "ollama", "mock": "mock"}
-
-
-@dataclass(slots=True)
-class LLMBundle:
-    client: LLMClient
-    status: LLMStatus | None = None
+LLM_ALIASES: dict[str, str] = {"ollama": "ollama", "openai": "openai", "mock": "mock"}
 
 
 def build_llm(settings: Settings) -> LLMClient:
-    key = (settings.llm_backend or "").strip().lower()
-    if settings.mock_pipeline:
-        return MockLLM()
-    if key not in LLM_ALIASES:
-        raise LLMError(
-            f"Unbekanntes LLM-Backend '{settings.llm_backend}'. "
-            f"Erlaubt: {', '.join(sorted(LLM_ALIASES))}."
-        )
-    return MockLLM() if key == "mock" else OllamaClient(settings)
+    """Kompatibilitäts-Helfer: Standard-Provider als einzelner Client."""
+    return build_llm_router(settings).get(None)
 
 
 __all__ = [
     "ChatMessage",
     "LLMClient",
     "LLMError",
+    "LLMRouter",
     "LLMStatus",
     "OllamaClient",
+    "OpenAICompatibleClient",
+    "ProviderInfo",
     "MockLLM",
+    "STRENGTH_ORDER",
+    "annotate_models",
     "build_llm",
+    "build_llm_router",
     "is_local_llm_url",
+    "suggested_models",
 ]
+

@@ -7,6 +7,7 @@ from .base import ChatMessage, LLMStatus
 
 class MockLLM:
     name = "mock"
+    default_model = "mock"
 
     async def health(self) -> LLMStatus:
         return LLMStatus(self.name, True, "Mock-LLM aktiv (kein Ollama).", ["mock"], "mock")

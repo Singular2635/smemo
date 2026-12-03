@@ -48,6 +48,7 @@
     data.append("title", document.getElementById("title-input").value);
     data.append("language", document.getElementById("language-input").value);
     data.append("auto_analyze", document.getElementById("auto-analyze-input").checked ? "true" : "false");
+    data.append("speakers", String(Math.max(0, Number(document.getElementById("speakers-input").value || 0) || 0)));
     uploadButton.disabled = true;
     uploadButton.textContent = "Lädt hoch …";
     try {

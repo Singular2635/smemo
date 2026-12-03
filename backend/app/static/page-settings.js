@@ -26,7 +26,7 @@
           engines.diarization && engines.diarization.available, engines.diarization && engines.diarization.detail),
         statusCard("Stimm-Embeddings", engines.embedding ? engines.embedding.name : "-",
           engines.embedding && engines.embedding.available, engines.embedding && engines.embedding.detail),
-        statusCard("LLM (" + (info.llm.backend || "ollama") + ")", info.llm.active_model,
+        statusCard("LLM (" + (info.llm.provider_type || "ollama") + ")", info.llm.active_model,
           info.llm.available, info.llm.detail)
       );
       document.getElementById("config-dump").textContent = JSON.stringify({
@@ -91,6 +91,80 @@
   }
 
 
+  let providerData = [];
+
+  async function loadProviders() {
+    const select = document.getElementById("prompt-provider");
+    const list = document.getElementById("prompt-model-list");
+    try {
+      const data = await S.api("/api/llm/providers");
+      providerData = data.providers || [];
+      select.replaceChildren(S.el("option", { value: "", text: "Standard-Provider" }));
+      list.replaceChildren();
+      providerData.forEach(function (provider) {
+        select.appendChild(S.el("option", {
+          value: provider.name,
+          text: provider.name + " (" + provider.type + ")"
+            + (provider.available ? "" : " – offline"),
+        }));
+        (provider.models || []).forEach(function (model) {
+          list.appendChild(S.el("option", {
+            value: model.id,
+            label: model.id + (model.strength ? " · " + model.strength : ""),
+          }));
+        });
+      });
+      renderProviderStatus();
+    } catch (error) {
+      document.getElementById("engine-list").appendChild(
+        S.el("p", { class: "error-line", text: "LLM-Provider: " + error.message })
+      );
+    }
+  }
+
+  function renderProviderStatus() {
+    const container = document.getElementById("llm-provider-list");
+    if (!container) return;
+    container.replaceChildren();
+    if (!providerData.length) {
+      container.appendChild(S.el("p", { class: "muted", text: "Keine LLM-Provider konfiguriert." }));
+      return;
+    }
+    providerData.forEach(function (provider) {
+      const details = S.el("details", { class: "details" });
+      details.appendChild(S.el("summary", {}, 
+        S.el("strong", { text: provider.name + " · " + provider.type }),
+        S.el("span", {
+          class: provider.available ? "badge badge-ok" : "badge badge-warn",
+          text: provider.available ? "verfügbar" : "offline",
+        }),
+        S.el("span", { class: "muted", text: "  " + (provider.url || "") })
+      ));
+      if (provider.detail) {
+        details.appendChild(S.el("p", { class: "muted", text: provider.detail }));
+      }
+      if ((provider.models || []).length) {
+        const table = S.el("table");
+        table.appendChild(S.el("thead", {}, S.el("tr", {},
+          S.el("th", { text: "Modell" }),
+          S.el("th", { text: "Stärke" }),
+          S.el("th", { text: "Hinweis" })
+        )));
+        const body = S.el("tbody");
+        provider.models.forEach(function (model) {
+          body.appendChild(S.el("tr", {},
+            S.el("td", {}, S.el("code", { text: model.id })),
+            S.el("td", { text: model.strength || "unbekannt" }),
+            S.el("td", { class: "muted", text: model.note || "" })
+          ));
+        });
+        table.appendChild(body);
+        details.appendChild(table);
+      }
+      container.appendChild(details);
+    });
+  }
+
   async function loadPrompts() {
     const container = document.getElementById("prompt-list");
     try {
@@ -100,6 +174,9 @@
       table.appendChild(S.el("thead", {}, S.el("tr", {},
         S.el("th", { text: "Key" }),
         S.el("th", { text: "Titel" }),
+        S.el("th", { text: "Provider" }),
+        S.el("th", { text: "Modell" }),
+        S.el("th", { text: "Kategorien" }),
         S.el("th", { text: "Art" }),
         S.el("th", { text: "" })
       )));
@@ -118,9 +195,13 @@
               },
             })
           : S.el("span", { class: "muted", text: "–" });
+        const categories = (prompt.categories || []).join(", ");
         body.appendChild(S.el("tr", {},
           S.el("td", {}, S.el("code", { text: prompt.key })),
           S.el("td", { text: prompt.title }),
+          S.el("td", { class: "muted", text: prompt.provider || "Standard" }),
+          S.el("td", { class: "muted", text: prompt.model || "Standard" }),
+          S.el("td", { class: "muted", text: categories || "–" }),
           S.el("td", { text: prompt.source === "custom" ? "eigenes" : "eingebaut" }),
           S.el("td", {}, actions)
         ));
@@ -157,6 +238,9 @@
       title: document.getElementById("prompt-title").value.trim(),
       description: document.getElementById("prompt-description").value.trim(),
       body: document.getElementById("prompt-body").value,
+      provider: document.getElementById("prompt-provider").value,
+      model: document.getElementById("prompt-model").value.trim(),
+      categories: document.getElementById("prompt-categories").value.trim(),
     };
     try {
       await S.jsonPost("/api/prompts", payload);
@@ -167,6 +251,7 @@
   });
 
   loadInfo();
+  loadProviders();
   loadProfiles();
   loadPrompts();
 })();

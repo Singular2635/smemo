@@ -6,31 +6,89 @@
   if (!root) return;
   const sessionId = root.dataset.sessionId;
   const player = document.getElementById("audio-player");
+  const trackSelect = document.getElementById("audio-track");
+  const speakerInput = document.getElementById("speaker-hint");
   let pollTimer = null;
   let promptsLoaded = false;
   let playingUntil = null;
   let playingRow = null;
+  let currentSource = "";
 
-  function seek(ms) {
-    if (!player.src) return;
-    playingUntil = null;
-    player.currentTime = Math.max(0, ms / 1000);
-    player.play().catch(function () { /* Autoplay kann blockiert sein */ });
+  const ROLE_LABELS = {
+    microphone: "Mikrofon (ich)",
+    system: "System (andere)",
+    mixed: "Mix-Spur",
+    upload: "Datei",
+  };
+
+  function roleLabel(role) {
+    return ROLE_LABELS[role] || (role || "Spur");
   }
 
-  function playRange(startMs, endMs, row) {
-    if (!player.src) { S.toast("Keine Audiodatei vorhanden.", "error"); return; }
+  function playAt(seconds) {
+    function start() {
+      player.currentTime = Math.max(0, seconds);
+      player.play().catch(function () { S.toast("Wiedergabe blockiert – bitte Player nutzen.", "error"); });
+    }
+    if (player.readyState >= 1) start();
+    else player.addEventListener("loadedmetadata", start, { once: true });
+  }
+
+  function seek(ms) {
+    if (!currentSource) return;
+    playingUntil = null;
+    highlightPlaying();
+    playAt(ms / 1000);
+  }
+
+  function setSource(value) {
+    if (!value || value === currentSource) return;
+    currentSource = value;
+    player.src = "/api/sessions/" + sessionId + "/audio?track=" + encodeURIComponent(value);
+  }
+
+  function stopPlayback() {
+    if (!player.paused) player.pause();
+    playingUntil = null;
+    highlightPlaying();
+  }
+
+  function isPlayingRow(row) {
+    return Boolean(row) && row === playingRow && playingUntil !== null;
+  }
+
+  function speakerHintValue() {
+    const raw = Number(speakerInput ? speakerInput.value : 0);
+    if (!Number.isFinite(raw) || raw <= 0) return 0;
+    return Math.min(20, Math.round(raw));
+  }
+
+  function playRange(startMs, endMs, row, trackId) {
+    if (!currentSource) { S.toast("Keine Audiodatei vorhanden.", "error"); return; }
+    // Zweiter Klick auf denselben Abschnitt stoppt die Wiedergabe.
+    if (isPlayingRow(row)) { stopPlayback(); return; }
+    // Mix bleibt Mix (beide Stimmen), sonst auf die Spur des Abschnitts wechseln.
+    if (trackId && currentSource !== "mix" && trackId !== currentSource) {
+      if (trackSelect) trackSelect.value = trackId;
+      setSource(trackId);
+    }
     playingUntil = Math.max(startMs / 1000 + 0.2, endMs / 1000);
     if (playingRow) playingRow.classList.remove("playing");
     playingRow = row || null;
     highlightPlaying();
-    player.currentTime = Math.max(0, startMs / 1000);
-    player.play().catch(function () { S.toast("Wiedergabe blockiert – bitte Player nutzen.", "error"); });
+    playAt(startMs / 1000);
   }
 
   function highlightPlaying() {
     document.querySelectorAll("#transcript .transcript-row").forEach(function (row) {
-      row.classList.toggle("playing", Boolean(playingUntil) && row === playingRow);
+      const active = Boolean(playingUntil) && row === playingRow;
+      row.classList.toggle("playing", active);
+      const button = row.querySelector(".play-button");
+      if (button) {
+        button.textContent = active ? "■" : "▶";
+        button.title = active ? "Abschnitt stoppen" : "Abschnitt abspielen";
+        button.classList.toggle("is-playing", active);
+      }
     });
     if (!playingUntil && playingRow) {
       playingRow.classList.remove("playing");
@@ -51,6 +109,34 @@
       highlightPlaying();
     }
   });
+  player.addEventListener("ended", stopPlayback);
+
+  function renderTrackSelect(data) {
+    const tracks = (data.tracks || []).filter(function (track) { return track.has_wav; });
+    const previous = trackSelect.value || currentSource;
+    const options = [];
+    if (tracks.length > 1) options.push({ value: "mix", text: "Alle Spuren (Mix)" });
+    tracks.forEach(function (track) {
+      options.push({ value: track.id, text: roleLabel(track.role) });
+    });
+    trackSelect.replaceChildren();
+    options.forEach(function (option) {
+      trackSelect.appendChild(S.el("option", { value: option.value, text: option.text }));
+    });
+    trackSelect.disabled = options.length <= 1;
+    const fallback = tracks.length > 1 ? "mix" : (tracks[0] ? tracks[0].id : "");
+    const wanted = options.some(function (item) { return item.value === previous; })
+      ? previous
+      : fallback;
+    if (wanted) trackSelect.value = wanted;
+    if (wanted && wanted !== currentSource) setSource(wanted);
+    player.classList.toggle("hidden", !tracks.length);
+  }
+
+  trackSelect.addEventListener("change", function () {
+    stopPlayback();
+    setSource(trackSelect.value);
+  });
 
   function renderMeta(data) {
     const session = data.session;
@@ -62,8 +148,14 @@
       "Dauer: " + S.formatDuration(session.duration_ms),
       "Quelle: " + (session.source === "capture" ? "Aufnahme (" + session.capture_source + ")" : "Upload"),
       "Sprechertrennung: " + (session.diarization_used ? "aktiv" : "inaktiv"),
+      "Sprecher-Vorgabe: " + (session.speaker_count ? session.speaker_count : "automatisch"),
       "Erstellt: " + (session.created_at || "").replace("T", " ").slice(0, 16),
     ].join(" · ");
+
+    // Vorgabe nur setzen, wenn der Nutzer gerade nicht tippt.
+    if (speakerInput && document.activeElement !== speakerInput) {
+      speakerInput.value = session.speaker_count ? String(session.speaker_count) : "";
+    }
 
     const stageLine = document.getElementById("stage-line");
     if (stageLine) {
@@ -75,10 +167,7 @@
     errorLine.textContent = session.error || "";
     errorLine.classList.toggle("hidden", !session.error);
     renderProgress(data);
-
-    const audioTrack = (data.tracks || []).find(function (track) { return track.has_wav; });
-    if (audioTrack && !player.src) player.src = "/api/sessions/" + sessionId + "/audio";
-    player.classList.toggle("hidden", !audioTrack);
+    renderTrackSelect(data);
 
     document.querySelectorAll("#export-bar a").forEach(function (link) {
       link.href = "/api/sessions/" + sessionId + "/export?format=" + link.dataset.format;
@@ -264,11 +353,14 @@
         dataset: { segmentId: String(segment.id) },
       });
 
-      // Abschnitt direkt abhören: springt zum Start und stoppt am Segmentende.
+      // Abschnitt direkt abhören: springt zum Start, stoppt am Segmentende;
+      // erneuter Klick auf denselben Abschnitt hält die Wiedergabe an.
       const playButton = S.el("button", {
         class: "play-button", type: "button", title: "Abschnitt abspielen",
         text: "▶",
-        onclick: function () { playRange(segment.start_ms, segment.end_ms, row); },
+        onclick: function () {
+          playRange(segment.start_ms, segment.end_ms, row, segment.track_id);
+        },
       });
 
       const time = S.el("button", {
@@ -329,7 +421,9 @@
       else if (analysis.error) card.appendChild(S.el("p", { class: "error-line", text: analysis.error }));
       card.appendChild(S.el("div", {
         class: "muted",
-        text: "Modell: " + (analysis.model || "–") + " · " + S.formatDuration(analysis.duration_ms),
+        text: "Provider: " + (analysis.provider || "–")
+          + " · Modell: " + (analysis.model || "–")
+          + " · " + S.formatDuration(analysis.duration_ms),
       }));
       container.appendChild(card);
     });
@@ -353,15 +447,84 @@
     } catch (error) { /* Verlauf ist optional */ }
   }
 
+  let promptTemplates = [];
+  let providers = [];
+
+  async function loadProviders() {
+    const providerSelect = document.getElementById("analysis-provider");
+    try {
+      const data = await S.api("/api/llm/providers");
+      providers = data.providers || [];
+      providerSelect.replaceChildren();
+      providers.forEach(function (provider) {
+        providerSelect.appendChild(S.el("option", {
+          value: provider.name,
+          text: provider.name + " (" + provider.type + ")"
+            + (provider.available ? "" : " – offline"),
+        }));
+      });
+      if (data.default_provider) providerSelect.value = data.default_provider;
+      await loadModels(providerSelect.value);
+    } catch (error) {
+      providerSelect.replaceChildren(S.el("option", { value: "", text: "kein Provider" }));
+      document.getElementById("analysis-hint").textContent =
+        "LLM-Provider konnten nicht geladen werden: " + error.message;
+    }
+  }
+
+  async function loadModels(providerName) {
+    const modelSelect = document.getElementById("analysis-model");
+    modelSelect.replaceChildren();
+    const provider = providers.find(function (item) { return item.name === providerName; });
+    const models = (provider && provider.models) || [];
+    models.forEach(function (model) {
+      modelSelect.appendChild(S.el("option", {
+        value: model.id,
+        text: model.id + (model.strength && model.strength !== "unbekannt" ? " · " + model.strength : ""),
+      }));
+    });
+    const fallback = provider && provider.default_model;
+    if (fallback && !models.some(function (item) { return item.id === fallback; })) {
+      modelSelect.appendChild(S.el("option", { value: fallback, text: fallback + " (Standard)" }));
+    }
+    if (fallback) modelSelect.value = fallback;
+  }
+
   async function loadPrompts() {
     if (promptsLoaded) return;
     try {
       const data = await S.api("/api/prompts");
       const select = document.getElementById("analysis-template");
       select.replaceChildren();
-      (data.prompts || []).forEach(function (prompt) {
+      promptTemplates = data.prompts || [];
+      promptTemplates.forEach(function (prompt) {
         const suffix = prompt.source === "custom" ? " (eigen)" : "";
         select.appendChild(S.el("option", { value: prompt.key, text: prompt.title + suffix }));
+      });
+      select.addEventListener("change", async function () {
+        const template = promptTemplates.find(function (item) { return item.key === select.value; });
+        if (!template) return;
+        if (template.provider) {
+          const providerSelect = document.getElementById("analysis-provider");
+          if (providers.some(function (item) { return item.name === template.provider; })) {
+            providerSelect.value = template.provider;
+            await loadModels(template.provider);
+          }
+        }
+        if (template.model) {
+          const modelSelect = document.getElementById("analysis-model");
+          if (!Array.from(modelSelect.options).some(function (item) { return item.value === template.model; })) {
+            modelSelect.appendChild(S.el("option", {
+              value: template.model,
+              text: template.model + " (Template)",
+            }));
+          }
+          modelSelect.value = template.model;
+        }
+        const categories = template.categories || [];
+        document.getElementById("analysis-hint").textContent = categories.length
+          ? "Kategorien: " + categories.join(", ")
+          : "";
       });
       promptsLoaded = true;
     } catch (error) {
@@ -393,7 +556,11 @@
     if (!select.value) { S.toast("Kein Template verfügbar.", "error"); return; }
     button.disabled = true;
     try {
-      await S.jsonPost("/api/sessions/" + sessionId + "/analyses", { template_key: select.value });
+      await S.jsonPost("/api/sessions/" + sessionId + "/analyses", {
+        template_key: select.value,
+        provider: document.getElementById("analysis-provider").value || null,
+        model: document.getElementById("analysis-model").value || null,
+      });
       S.toast("Auswertung gestartet.", "ok");
       load();
     } catch (error) {
@@ -404,9 +571,13 @@
   });
 
   document.getElementById("reprocess-button").addEventListener("click", async function () {
-    if (!window.confirm("Transkript verwerfen und neu verarbeiten?")) return;
+    const speakers = speakerHintValue();
+    const question = speakers > 0
+      ? "Mit Vorgabe " + speakers + " Sprecher neu verarbeiten (Transkript wird verworfen)?"
+      : "Automatisch neu verarbeiten (Transkript wird verworfen)?";
+    if (!window.confirm(question)) return;
     try {
-      await S.api("/api/sessions/" + sessionId + "/reprocess", { method: "POST" });
+      await S.jsonPost("/api/sessions/" + sessionId + "/reprocess", { speakers: speakers });
       S.toast("Neuverarbeitung gestartet.", "ok");
       load();
     } catch (error) { S.toast(error.message, "error"); }
@@ -420,6 +591,7 @@
     } catch (error) { S.toast(error.message, "error"); }
   });
 
+  loadProviders();
   loadPrompts();
   load();
 })();

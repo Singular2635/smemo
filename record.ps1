@@ -1,0 +1,111 @@
+# Smemo Aufnahme - startet bei Bedarf das Backend und nimmt sofort auf.
+#
+#   .\record.cmd                     Doppelklick: Mikro + System getrennt aufnehmen
+#   .\record.ps1 -Source mic         nur Mikrofon
+#   .\record.ps1 -Source system      nur Systemaudio
+#   .\record.ps1 -Devices            verfügbare Geräte anzeigen und beenden
+#   .\record.ps1 -Duration 600       nach 10 Minuten automatisch stoppen
+#   .\record.ps1 -Speakers 3         erwartete Sprecherzahl (hilft der Sprechertrennung)
+#
+# Beenden der Aufnahme: Strg+C (Chunks werden hochgeladen, Verarbeitung startet).
+param(
+    [ValidateSet("mic", "system", "split", "mixed")]
+    [string]$Source = "split",
+    [string]$Title = "",
+    [double]$Duration = 0,
+    [int]$Speakers = 0,
+    [switch]$NoLive,
+    [switch]$Devices,
+    [string]$Api = ""
+)
+
+$ErrorActionPreference = "Stop"
+Set-Location -LiteralPath $PSScriptRoot
+
+function Say($text) { Write-Host "   $text" }
+function Head($text) { Write-Host ""; Write-Host "== $text" -ForegroundColor Cyan }
+function Fail($text) { Write-Host ""; Write-Host "FEHLER: $text" -ForegroundColor Red; exit 1 }
+
+# --- Konfiguration lesen ------------------------------------------------------
+$envPath = Join-Path $PSScriptRoot ".env"
+$settings = @{}
+if (Test-Path -LiteralPath $envPath) {
+    foreach ($line in (Get-Content -LiteralPath $envPath)) {
+        if ($line -match "^\s*([A-Za-z_]+)=(.*)$") { $settings[$matches[1]] = $matches[2].Trim() }
+    }
+}
+$port = "8080"
+if ($settings["SMEMO_PORT"]) { $port = $settings["SMEMO_PORT"] }
+$token = ""
+if ($settings["SMEMO_API_TOKEN"]) { $token = $settings["SMEMO_API_TOKEN"] }
+if (-not $Api) { $Api = "http://127.0.0.1:" + $port }
+$Api = $Api.TrimEnd("/")
+$headers = @{}
+if ($token.Length -gt 0) { $headers["X-API-Token"] = $token }
+
+# --- 1) Backend bereit? -------------------------------------------------------
+Head "Backend pruefen"
+$healthy = $false
+for ($i = 0; $i -lt 3; $i++) {
+    try {
+        $health = Invoke-RestMethod -Uri ($Api + "/api/health") -TimeoutSec 3 -Headers $headers
+        if ($health.status -eq "ok") { $healthy = $true; break }
+    } catch {
+        Start-Sleep -Seconds 1
+    }
+}
+if (-not $healthy) {
+    Say "Backend antwortet nicht - starte es jetzt (kann beim ersten Mal dauern) ..."
+    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "start.ps1") -NoBrowser
+    if ($LASTEXITCODE -ne 0) { Fail "Backend konnte nicht gestartet werden." }
+}
+Say "Backend bereit: $Api"
+
+# --- 2) Aufnahme-Client -------------------------------------------------------
+Head "Aufnahme-Client pruefen"
+$clientPython = Join-Path $PSScriptRoot ".venv-client\Scripts\python.exe"
+if (-not (Test-Path -LiteralPath $clientPython)) {
+    $python = Get-Command python -ErrorAction SilentlyContinue
+    if ($null -eq $python) { Fail "Python nicht gefunden - bitte Python 3.10+ installieren." }
+    Say "Lege .venv-client an und installiere den Client (einmalig) ..."
+    & python -m venv (Join-Path $PSScriptRoot ".venv-client")
+    & $clientPython -m pip install --disable-pip-version-check --quiet --upgrade pip
+    & $clientPython -m pip install --disable-pip-version-check --quiet -e (Join-Path $PSScriptRoot "client")
+    if ($LASTEXITCODE -ne 0) { Fail "Client-Installation fehlgeschlagen." }
+}
+Say "Client bereit"
+
+if ($Devices) {
+    & $clientPython -m smemo_client devices
+    exit $LASTEXITCODE
+}
+
+# --- 3) Aufnehmen -------------------------------------------------------------
+if (-not $Title) {
+    $Title = "Aufnahme " + (Get-Date -Format "yyyy-MM-dd HH:mm")
+}
+
+Head "Aufnahme startet ($Source)"
+Say "Titel: $Title"
+if ($Speakers -gt 0) {
+    Say "Sprecher-Vorgabe: $Speakers (inkl. dir)"
+} else {
+    Say "Sprecher-Vorgabe: automatisch"
+}
+Say "Beenden mit Strg+C - danach startet die Verarbeitung automatisch."
+
+$clientArgs = @("-m", "smemo_client", "record", "--source", $Source, "--title", $Title, "--api", $Api)
+if ($token.Length -gt 0) { $clientArgs += @("--token", $token) }
+if (-not $NoLive) { $clientArgs += "--live" }
+if ($Duration -gt 0) { $clientArgs += @("--duration", "$Duration") }
+if ($Speakers -gt 0) { $clientArgs += @("--speakers", "$Speakers") }
+
+& $clientPython @clientArgs
+$exitCode = $LASTEXITCODE
+
+if ($exitCode -eq 0) {
+    Write-Host ""
+    Write-Host "   Aufnahme beendet. Ergebnisse: $Api" -ForegroundColor Green
+    Write-Host "   (Session-Seite zeigt Transkript, Sprecher und Auswertung.)"
+}
+exit $exitCode

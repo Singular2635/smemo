@@ -10,7 +10,7 @@ from typing import Any
 from .. import repository as repo
 from ..config import Settings
 from ..db import Database
-from ..llm import ChatMessage, LLMClient, LLMError
+from ..llm import ChatMessage, LLMError, LLMRouter, is_local_llm_url
 from ..prompts import load_prompts, render_prompt
 from ..utils import human_duration, ms_to_timestamp, utcnow_iso
 
@@ -24,7 +24,7 @@ SYSTEM_PROMPT = (
 
 
 class AnalysisService:
-    def __init__(self, settings: Settings, db: Database, llm: LLMClient) -> None:
+    def __init__(self, settings: Settings, db: Database, llm: LLMRouter) -> None:
         self.settings = settings
         self.db = db
         self.llm = llm
@@ -37,6 +37,7 @@ class AnalysisService:
         template_key: str,
         *,
         model: str | None = None,
+        provider: str | None = None,
         schedule: bool = True,
     ) -> dict[str, Any]:
         session = repo.get_session(self.db, session_id)
@@ -46,13 +47,26 @@ class AnalysisService:
         template = templates.get(template_key)
         if template is None:
             raise KeyError(f"Unbekanntes Prompt-Template '{template_key}'.")
-        active_model = model or self.settings.ollama_model
+
+        # Reihenfolge: explizite Auswahl > Template-Vorgabe > Standard-Provider
+        provider_name = self.llm.resolve_name(provider or template.provider or None)
+        info = self.llm.info(provider_name)
+        if info.url:
+            allowed, reason = is_local_llm_url(
+                info.url, allow_remote=self.settings.allow_remote_llm
+            )
+            if not allowed:
+                raise LLMError(reason)
+        active_model = (model or template.model or "").strip() or self.llm.default_model(
+            provider_name
+        )
         analysis = repo.create_analysis(
             self.db,
             session_id=session_id,
             template_key=template_key,
             title=template.title,
             model=active_model,
+            provider=provider_name,
         )
         repo.update_session(
             self.db, session_id, stage_message=f"KI-Auswertung läuft ({template.title}) ..."
@@ -87,6 +101,7 @@ class AnalysisService:
                     ChatMessage(role="system", content=SYSTEM_PROMPT),
                     ChatMessage(role="user", content=prompt),
                 ],
+                provider=analysis["provider"] or None,
                 model=analysis["model"] or None,
             )
         except (LLMError, KeyError) as exc:

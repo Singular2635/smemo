@@ -21,6 +21,7 @@ SESSION_FIELDS = {
     "live",
     "original_filename",
     "capture_source",
+    "speaker_count",
 }
 
 TRACK_FIELDS = {"role", "position", "pcm_path", "wav_path", "duration_ms", "chunk_seq"}
@@ -42,15 +43,16 @@ def create_session(
     capture_source: str = "",
     live: bool = False,
     original_filename: str = "",
+    speaker_count: int = 0,
 ) -> dict[str, Any]:
     now = utcnow_iso()
     identifier = session_id or new_id()
     db.execute(
         """
         INSERT INTO sessions (id, title, status, stage_message, error, language, source,
-                              capture_source, live, duration_ms, original_filename,
-                              diarization_used, created_at, updated_at)
-        VALUES (?, ?, ?, '', '', ?, ?, ?, ?, 0, ?, 0, ?, ?)
+                              capture_source, live, speaker_count, duration_ms,
+                              original_filename, diarization_used, created_at, updated_at)
+        VALUES (?, ?, ?, '', '', ?, ?, ?, ?, ?, 0, ?, 0, ?, ?)
         """,
         (
             identifier,
@@ -60,6 +62,7 @@ def create_session(
             source,
             capture_source,
             int(bool(live)),
+            max(0, int(speaker_count or 0)),
             original_filename,
             now,
             now,
@@ -426,15 +429,16 @@ def create_analysis(
     template_key: str,
     title: str,
     model: str,
+    provider: str = "",
 ) -> dict[str, Any]:
     identifier = new_id()
     db.execute(
         """
-        INSERT INTO analyses (id, session_id, template_key, title, model, status,
+        INSERT INTO analyses (id, session_id, template_key, title, model, provider, status,
                               content, error, duration_ms, created_at)
-        VALUES (?, ?, ?, ?, ?, 'running', '', '', 0, ?)
+        VALUES (?, ?, ?, ?, ?, ?, 'running', '', '', 0, ?)
         """,
-        (identifier, session_id, template_key, title, model, utcnow_iso()),
+        (identifier, session_id, template_key, title, model, provider, utcnow_iso()),
     )
     return get_analysis(db, identifier) or {}
 
@@ -492,17 +496,24 @@ def create_custom_prompt(
     title: str,
     description: str,
     body: str,
+    provider: str = "",
+    model: str = "",
+    categories: str = "",
 ) -> None:
     db.execute(
         """
-        INSERT INTO custom_prompts (key, title, description, body, created_at)
-        VALUES (?, ?, ?, ?, ?)
+        INSERT INTO custom_prompts (key, title, description, body, provider, model,
+                                    categories, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(key) DO UPDATE SET
             title = excluded.title,
             description = excluded.description,
-            body = excluded.body
+            body = excluded.body,
+            provider = excluded.provider,
+            model = excluded.model,
+            categories = excluded.categories
         """,
-        (key, title, description, body, utcnow_iso()),
+        (key, title, description, body, provider, model, categories, utcnow_iso()),
     )
 
 

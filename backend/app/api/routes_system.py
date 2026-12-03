@@ -80,9 +80,12 @@ async def system_info(request: Request) -> dict:
     ctx = context(request)
     settings = ctx.settings
     statuses = ctx.engines.statuses()
-    llm_health = await ctx.llm.health()
+    llm_health_map = await ctx.llm.health_all()
+    default_provider = ctx.llm.default_provider
+    llm_health = llm_health_map.get(default_provider) or await ctx.llm.health(None)
+    default_info = ctx.llm.info(None)
     llm_allowed, llm_reason = is_local_llm_url(
-        settings.ollama_base_url, allow_remote=settings.allow_remote_llm
+        default_info.url or settings.ollama_base_url, allow_remote=settings.allow_remote_llm
     )
     return {
         "version": app_version,
@@ -113,11 +116,20 @@ async def system_info(request: Request) -> dict:
             for kind, item in statuses.items()
         },
         "llm": {
-            "backend": ctx.llm.name,
+            "backend": default_provider,
+            "provider_type": ctx.llm.provider_type(default_provider),
             "available": llm_health.available,
             "detail": llm_health.detail,
             "models": llm_health.models,
-            "active_model": llm_health.active_model,
+            "active_model": llm_health.active_model or default_info.default_model,
+            "providers": [
+                {
+                    **ctx.llm.info(name).as_dict(),
+                    "available": bool(status.available),
+                    "detail": status.detail,
+                }
+                for name, status in llm_health_map.items()
+            ],
         },
         "llm_url_allowed": llm_allowed,
         "llm_url_reason": llm_reason,

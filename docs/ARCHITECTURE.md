@@ -37,7 +37,7 @@
 | API/UI | `backend/app` | REST-API, Server-gerenderte Seiten, Orchestrierung, Storage, Exporte |
 | Pipeline | `backend/app/pipeline` | STT → Diarization → Speaker-Mapping → LLM-Auswertung |
 | Engines | `backend/app/engines` | `STTEngine`, `DiarizationEngine`, `SpeakerEmbeddingEngine` + Registry |
-| LLM | `backend/app/llm` | `LLMClient`-Protokoll, Ollama-Client, Local-Only-Guard |
+| LLM | `backend/app/llm` | `LLMClient`-Protokoll, Ollama + OpenAI-kompatibler Client, Provider-Router, Modell-Katalog, Local-Only-Guard |
 | Exporte | `backend/app/exporters` | Markdown/TXT/JSON/SRT, Registry-basiert |
 | Prompts | `backend/app/prompts/*.md` | Datei-basierte Templates + DB-Custom-Prompts |
 | Client | `client/smemo_client` | Aufnahme-Backends (`soundcard`, `sounddevice`, `file`), Chunk-Upload, CLI |
@@ -81,15 +81,25 @@ Beim Start markiert das Backend unterbrochene Jobs als `failed` (keine Zombie-Se
 
 ### D) LLM-Auswertung
 
-`POST /api/sessions/{id}/analyses {template_key}` → Prompt wird aus dem Template gebaut
-(`{{transcript}}`, `{{title}}`, `{{date}}`, `{{duration}}`, `{{participants}}`,
-`{{language}}`), an `POST /api/chat` von Ollama geschickt (`stream=false`) und als
-`analyses`-Zeile gespeichert. Die UI pollt den Status.
+`POST /api/sessions/{id}/analyses {template_key, provider?, model?}` → Provider/Modell
+werden aufgelöst (explizite Auswahl > Template-Vorgabe > Standard-Provider), der Prompt
+aus dem Template gebaut (`{{transcript}}`, `{{title}}`, `{{date}}`, `{{duration}}`,
+`{{participants}}`, `{{language}}`, `{{categories}}`) und über den **LLM-Router** an
+Ollama (`/api/chat`) oder einen OpenAI-kompatiblen Endpunkt (`/chat/completions`,
+z. B. OpenRouter) geschickt. Ergebnis + Provider + Modell landen in `analyses`.
+
+Der Router (`llm/router.py`) kennt Provider-Typen (`ollama`, `openai`, `mock`), liefert
+je Provider eine Modellliste mit Stärke-Einordnung (`llm/catalog.py`) und erzwingt den
+Local-Only-Guard: Remote-URLs nur mit `SMEMO_ALLOW_REMOTE_LLM=true`.
 
 ## 4. Sprechererkennung (Diarization + Mapping)
 
 1. **Segmentierung** mit `pyannote-segmentation-3.0` (sherpa-onnx, ONNX, öffentlich).
 2. **Clustering** über `3dspeaker`-ERes2Net-Embeddings (`FastClusteringConfig`).
+   Die erwartete Sprecherzahl kommt aus der Session (`sessions.speaker_count`,
+   0 = automatisch). Ist sie gesetzt, wird `num_clusters` fest vorgegeben; bei
+   getrennten Spuren (Mikrofon + System) zählt die Mikrofon-Spur als „Ich“ und wird
+   abgezogen. Pro Clusterzahl wird eine Pipeline-Instanz gecacht.
 3. **Gruppierung** (`pipeline/speaker_groups.py`): Cluster mit Cosine-Ähnlichkeit
    ≥ `SMEMO_SPEAKER_MERGE_THRESHOLD` werden zu **einer Person** zusammengeführt –
    auch über Spuren hinweg (z. B. gleiche Stimme in mehreren Abschnitten).
@@ -110,6 +120,12 @@ Beim Start markiert das Backend unterbrochene Jobs als `failed` (keine Zombie-Se
 
 Alle Änderungen liegen in SQLite (Cluster-Zeilen je Spur, Segmente, Profile) und sind
 beim erneuten Öffnen der Session unverändert vorhanden.
+
+Wiedergabe: `GET /api/sessions/{id}/audio` liefert ohne `track` einen **Mixdown**
+aller Spuren (`work/<id>/mix.wav`, bei Bedarf neu gebaut), mit `track=mix` dasselbe
+und mit `track=<track_id>` eine einzelne Spur. Aufgenommene Spuren starten
+gleichzeitig, daher ist die Addition sampleweise zulässig; bei Übersteuerung wird auf
+99 % Pegel skaliert.
 
 Ohne Modelle (`SMEMO_DIARIZATION_ENGINE=none`) oder bei nicht-sprachlichem Audio
 liefert die Pipeline weiterhin ein Transkript mit einem Sammel-Sprecher.

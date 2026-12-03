@@ -118,3 +118,32 @@ def load_mono_16k(path: Path) -> np.ndarray:
     """Lädt beliebiges Audio als 16 kHz mono float32."""
     samples, rate = read_audio(path)
     return resample_linear(samples, rate, SAMPLE_RATE)
+
+
+def mix_audio_files(paths: list[Path], target: Path, sample_rate: int = SAMPLE_RATE) -> Path:
+    """Mischt mehrere Spuren zu einer Wiedergabedatei (gleiche Startzeit vorausgesetzt).
+
+    Die Spuren einer Aufnahme starten gleichzeitig; sie werden daher einfach
+    sampleweise addiert. Übersteuert die Summe, wird sie auf 99 % Pegel
+    herunterskaliert, damit die Wiedergabe nicht klirrt.
+    """
+    arrays: list[np.ndarray] = []
+    for path in paths:
+        try:
+            samples = load_mono_16k(Path(path))
+        except ValueError:
+            continue
+        if samples.size:
+            arrays.append(samples)
+    if not arrays:
+        raise ValueError("Keine Audiodaten zum Mischen vorhanden.")
+
+    length = max(array.size for array in arrays)
+    mixed = np.zeros(length, dtype=np.float32)
+    for array in arrays:
+        mixed[: array.size] += array
+    peak = float(np.max(np.abs(mixed))) if mixed.size else 0.0
+    if peak > 0.99:
+        mixed = mixed * (0.99 / peak)
+    return write_wav(target, mixed, sample_rate)
+

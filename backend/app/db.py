@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     duration_ms      INTEGER NOT NULL DEFAULT 0,
     original_filename TEXT NOT NULL DEFAULT '',
     diarization_used INTEGER NOT NULL DEFAULT 0,
+    speaker_count    INTEGER NOT NULL DEFAULT 0,
     created_at       TEXT NOT NULL,
     updated_at       TEXT NOT NULL,
     completed_at     TEXT
@@ -90,6 +91,7 @@ CREATE TABLE IF NOT EXISTS analyses (
     template_key  TEXT NOT NULL,
     title         TEXT NOT NULL DEFAULT '',
     model         TEXT NOT NULL DEFAULT '',
+    provider      TEXT NOT NULL DEFAULT '',
     status        TEXT NOT NULL DEFAULT 'running',
     content       TEXT NOT NULL DEFAULT '',
     error         TEXT NOT NULL DEFAULT '',
@@ -103,6 +105,9 @@ CREATE TABLE IF NOT EXISTS custom_prompts (
     title       TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
     body        TEXT NOT NULL,
+    provider    TEXT NOT NULL DEFAULT '',
+    model       TEXT NOT NULL DEFAULT '',
+    categories  TEXT NOT NULL DEFAULT '',
     created_at  TEXT NOT NULL
 );
 
@@ -177,8 +182,24 @@ class Database:
         session_columns = {row["name"] for row in self.query("PRAGMA table_info(sessions)")}
         if "progress" not in session_columns:
             self.execute("ALTER TABLE sessions ADD COLUMN progress INTEGER NOT NULL DEFAULT 0")
+        # Vorgabe für die Sprecherzahl (0 = automatisch erkennen).
+        if "speaker_count" not in session_columns:
+            self.execute(
+                "ALTER TABLE sessions ADD COLUMN speaker_count INTEGER NOT NULL DEFAULT 0"
+            )
         # Bestehende, abgeschlossene Sessions gelten als vollständig.
         self.execute("UPDATE sessions SET progress = 100 WHERE status = 'completed' AND progress = 0")
+
+        analysis_columns = {row["name"] for row in self.query("PRAGMA table_info(analyses)")}
+        if "provider" not in analysis_columns:
+            self.execute("ALTER TABLE analyses ADD COLUMN provider TEXT NOT NULL DEFAULT ''")
+
+        prompt_columns = {row["name"] for row in self.query("PRAGMA table_info(custom_prompts)")}
+        for column in ("provider", "model", "categories"):
+            if column not in prompt_columns:
+                self.execute(
+                    f"ALTER TABLE custom_prompts ADD COLUMN {column} TEXT NOT NULL DEFAULT ''"
+                )
 
     # -- Async-Brücke --------------------------------------------------------
     async def run(self, func: Callable[..., T], *args: Any, **kwargs: Any) -> T:

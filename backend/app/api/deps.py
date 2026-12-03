@@ -9,7 +9,7 @@ from fastapi import Request
 from ..config import Settings
 from ..db import Database
 from ..engines import Engines
-from ..llm import LLMClient
+from ..llm import LLMRouter
 from ..pipeline import AnalysisService, LiveTranscriber, PipelineRunner
 from ..storage import Storage
 
@@ -20,7 +20,7 @@ class AppContext:
     storage: Storage
     db: Database
     engines: Engines
-    llm: LLMClient
+    llm: LLMRouter
     analysis: AnalysisService
     runner: PipelineRunner
     live: LiveTranscriber

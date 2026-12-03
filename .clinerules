@@ -1,0 +1,10 @@
+# Arbeitsregeln für Cline
+
+## Umgang mit Dateien und `read_files`
+- Lies dieselbe Datei nicht wiederholt komplett mit `read_files`, wenn der Inhalt bereits im aktuellen Kontext vorhanden ist oder ein Leseversuch fehlgeschlagen ist.
+- Wenn eine Datei sehr groß ist, lies sie nicht blind erneut, sondern suche gezielt nach relevanten Begriffen, Funktionsnamen oder Zeilenbereichen.
+- Wenn du nach zwei Leseversuchen an derselben Stelle nicht weiterkommst, stoppe das Lesen, fasse den aktuellen Stand kurz zusammen und schlage den nächsten Schritt vor.
+
+## Projektstruktur
+- Ignoriere Build-Artefakte, Abhängigkeiten und große generierte Dateien.
+- Arbeite Schritt für Schritt mit klaren Änderungen statt pauschaler Wiederholungen.

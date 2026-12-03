@@ -9,6 +9,10 @@
     <button type="button" class="button ghost" id="info-refresh">Aktualisieren</button>
   </div>
   <div id="engine-list" class="status-grid"><p class="muted">Lade Status …</p></div>
+  <details class="details" open>
+    <summary>LLM-Provider und Modelle (nach Stärke)</summary>
+    <div id="llm-provider-list"></div>
+  </details>
   <details class="details">
     <summary>Konfiguration (aus Umgebungsvariablen)</summary>
     <pre id="config-dump" class="codeblock">…</pre>
@@ -43,7 +47,10 @@
   <p class="muted">
     Builtin-Templates liegen als <code>.md</code> in <code>backend/app/prompts</code>.
     Eigene Templates kannst du hier anlegen – sie brauchen den Platzhalter
-    <code>{{ '{{transcript}}' }}</code>.
+    <code>{{ '{{transcript}}' }}</code>. Über <b>Kategorien</b> gibst du die gewünschten
+    Abschnitte vor (eine pro Zeile); im Prompt kannst du sie mit
+    <code>{{ '{{categories}}' }}</code> einsetzen, sonst werden sie automatisch
+    angehängt. <b>Provider/Modell</b> legt fest, welches LLM diesen Schritt rechnet.
   </p>
   <form id="prompt-form" class="form">
     <div class="grid-3">
@@ -55,6 +62,20 @@
       </label>
       <label>Beschreibung
         <input type="text" id="prompt-description" maxlength="300" placeholder="optional" />
+      </label>
+    </div>
+    <div class="grid-3">
+      <label>Provider (optional)
+        <select id="prompt-provider"><option value="">Standard-Provider</option></select>
+      </label>
+      <label>Modell (optional)
+        <input type="text" id="prompt-model" list="prompt-model-list" maxlength="120"
+               placeholder="z. B. qwen2.5:14b" />
+        <datalist id="prompt-model-list"></datalist>
+      </label>
+      <label>Kategorien (eine pro Zeile)
+        <textarea id="prompt-categories" class="codearea" rows="3"
+                  placeholder="Kernaussagen&#10;Entscheidungen&#10;Risiken"></textarea>
       </label>
     </div>
     <label>Prompt

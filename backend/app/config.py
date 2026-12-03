@@ -12,7 +12,7 @@ from pathlib import Path
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 DEFAULT_AUDIO_EXTENSIONS: tuple[str, ...] = (
     "wav",
@@ -88,12 +88,20 @@ class Settings(BaseSettings):
     owner_label: str = "Ich"
 
     # --- LLM ----------------------------------------------------------------
-    llm_backend: str = "ollama"  # ollama | mock
+    llm_backend: str = "ollama"  # ollama | openai | mock (Default-Provider-Typ)
+    llm_provider: str = "local"  # Name des Standard-Providers
     ollama_url: str = "http://127.0.0.1:11434"
     ollama_model: str = "llama3.1:8b"
     ollama_timeout_seconds: float = 300.0
     ollama_num_ctx: int = 8192
     ollama_temperature: float = 0.2
+    # Zweiter, OpenAI-kompatibler Provider (z. B. OpenRouter, LM Studio, vLLM).
+    # API-Key ausschließlich über Umgebung/.env – nie im Code.
+    remote_llm_url: str = ""
+    remote_llm_model: str = ""
+    remote_llm_api_key: str = ""
+    remote_llm_name: str = "remote"
+    remote_llm_timeout_seconds: float = 180.0
     allow_remote_llm: bool = False
     auto_analyze_template: str = ""
     transcript_max_chars: int = 60_000
@@ -161,6 +169,14 @@ class Settings(BaseSettings):
     @property
     def ollama_base_url(self) -> str:
         return self.ollama_url.rstrip("/")
+
+    @property
+    def remote_llm_base_url(self) -> str:
+        return self.remote_llm_url.rstrip("/")
+
+    @property
+    def remote_llm_enabled(self) -> bool:
+        return bool(self.remote_llm_url.strip())
 
     @property
     def max_upload_bytes(self) -> int:

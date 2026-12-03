@@ -162,6 +162,9 @@ tbody tr:hover { background: rgba(91, 157, 255, 0.06); }
 .status-card strong { display: block; margin-bottom: 4px; }
 
 .audio-player { width: 100%; margin: 12px 0; }
+#player-bar { align-items: center; gap: 10px; }
+#player-bar .audio-player { flex: 1 1 320px; width: auto; margin: 12px 0; }
+#player-bar label.inline-check { margin: 12px 0; }
 
 
 .transcript { display: flex; flex-direction: column; gap: 4px; max-height: 600px; overflow-y: auto; }
@@ -202,6 +205,11 @@ button.transcript-time:hover { color: var(--accent); }
   justify-content: center;
 }
 .play-button:hover { border-color: var(--accent); background: rgba(91, 157, 255, 0.12); }
+.play-button.is-playing {
+  border-color: var(--accent-2);
+  background: rgba(255, 138, 91, 0.18);
+  color: var(--accent-2);
+}
 .transcript-speaker { font-weight: 600; font-size: 13px; overflow-wrap: anywhere; }
 .transcript-row.partial { opacity: 0.6; font-style: italic; }
 select.speaker-select {

@@ -61,11 +61,18 @@ class SmemoApiClient:
         source: str,
         live: bool,
         language: str = "",
+        speakers: int = 0,
     ) -> dict[str, Any]:
         return self._request(
             "POST",
             "/api/capture/sessions",
-            json={"title": title, "source": source, "live": live, "language": language},
+            json={
+                "title": title,
+                "source": source,
+                "live": live,
+                "language": language,
+                "speakers": max(0, int(speakers or 0)),
+            },
         ).json()
 
     def upload_chunk(
@@ -113,6 +120,7 @@ class SmemoApiClient:
         title: str = "",
         language: str = "",
         auto_analyze: bool = False,
+        speakers: int = 0,
     ) -> dict[str, Any]:
         path = Path(path)
         if not path.is_file():
@@ -121,6 +129,7 @@ class SmemoApiClient:
             files = {"file": (path.name, handle, "application/octet-stream")}
             data = {"title": title, "language": language}
             data["auto_analyze"] = "true" if auto_analyze else "false"
+            data["speakers"] = str(max(0, int(speakers or 0)))
             return self._request("POST", "/api/sessions", files=files, data=data).json()
 
     def close(self) -> None:

@@ -39,6 +39,8 @@ class RecordOptions:
     simulate: Path | None = None
     upload: bool = True
     backend: str = "soundcard"
+    # Erwartete Sprecherzahl inklusive der aufnehmenden Person (0 = automatisch).
+    speakers: int = 0
 
 
 @dataclass
@@ -152,6 +154,7 @@ class Recorder:
                 source=self.options.source,
                 live=self.options.live,
                 language=self.options.language,
+                speakers=self.options.speakers,
             )
         return {
             "session_id": time.strftime("local-%Y%m%d-%H%M%S"),

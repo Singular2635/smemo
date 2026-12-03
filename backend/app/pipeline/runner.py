@@ -111,6 +111,7 @@ class PipelineRunner:
         if session is None:
             return
         language = (session.get("language") or "").strip() or None
+        speaker_hint = max(0, int(session.get("speaker_count") or 0))
         repo.add_event(self.db, session_id, "Pipeline gestartet.")
         repo.update_session(
             self.db,
@@ -180,7 +181,9 @@ class PipelineRunner:
             stage_message="Sprecher werden erkannt und zugeordnet ...",
             progress=70,
         )
-        rows, diarization_used = await asyncio.to_thread(self._build_rows, session_id, transcribed)
+        rows, diarization_used = await asyncio.to_thread(
+            self._build_rows, session_id, transcribed, speaker_hint
+        )
 
         repo.update_session(
             self.db, session_id, progress=92, stage_message="Ergebnisse werden gespeichert ..."
@@ -261,12 +264,18 @@ class PipelineRunner:
         self,
         session_id: str,
         transcribed: list[tuple[PreparedTrack, list[TranscriptSegment]]],
+        speaker_hint: int = 0,
     ) -> tuple[list[dict[str, Any]], bool]:
         """Sprecher erkennen, gruppieren und DB-Zeilen für Segmente/Cluster bauen.
 
         Ablauf: Diarization je Spur -> Cluster-Embeddings -> Cluster zu Personen
         zusammenführen (gleiche Stimme = gleicher Sprecher) -> kurze Cluster
         glätten -> Namen/Profile zuordnen -> persistieren.
+
+        ``speaker_hint`` ist die vom Nutzer vorgegebene Gesamtzahl der Sprecher
+        (0 = automatisch). Bei getrennten Spuren (Mikrofon + System) zählt die
+        Mikrofon-Spur als „Ich“, daher wird die Vorgabe für die Fremdspur um
+        eins reduziert.
         """
         rows: list[dict[str, Any]] = []
         drafts: list[ClusterDraft] = []
@@ -274,6 +283,18 @@ class PipelineRunner:
         profiles = self._load_profiles()
         embedding_ready = self.engines.embedding.status().available
         diarization_ready = self.engines.diarization.status().available
+        track_hint = self._track_speaker_hint(speaker_hint, transcribed)
+        if speaker_hint > 0:
+            repo.add_event(
+                self.db,
+                session_id,
+                f"Sprecher-Vorgabe: {speaker_hint} gesamt"
+                + (
+                    f" -> {track_hint} Stimmen auf der Fremdspur."
+                    if track_hint
+                    else " (keine diarisierbare Fremdspur – Vorgabe wirkt nur auf System/Datei)."
+                ),
+            )
 
         # Alte Cluster entfernen, damit Neuverarbeitung keine Karteileichen hinterlässt.
         repo.delete_clusters(self.db, session_id)
@@ -283,7 +304,7 @@ class PipelineRunner:
             track_id = str(track["id"])
             role = str(track["role"])
             turns, samples = self._diarize_track(
-                session_id, item, segments, role, diarization_ready
+                session_id, item, segments, role, diarization_ready, track_hint
             )
             if turns:
                 diarization_used = True
@@ -435,6 +456,29 @@ class PipelineRunner:
         groups.sort(key=lambda group: (group.first_start, -group.duration_ms))
         return groups
 
+    def _track_speaker_hint(
+        self,
+        speaker_hint: int,
+        transcribed: list[tuple[PreparedTrack, list[TranscriptSegment]]],
+    ) -> int | None:
+        """Leitet aus der Gesamt-Vorgabe die erwartete Clusterzahl der Fremdspur ab.
+
+        Die Mikrofon-Spur gehört der aufnehmenden Person; wird sie mit
+        aufgenommen, ist sie in der Gesamtzahl enthalten und wird für die
+        verbleibende Fremdspur abgezogen.
+        """
+        if speaker_hint <= 0:
+            return None
+        diarized_tracks = sum(
+            1 for item, _ in transcribed if str(item.track["role"]) in DIARIZED_ROLES
+        )
+        if diarized_tracks == 0:
+            return None
+        has_owner = any(str(item.track["role"]) == "microphone" for item, _ in transcribed)
+        if has_owner and diarized_tracks == 1:
+            return max(1, speaker_hint - 1)
+        return max(1, speaker_hint)
+
     def _diarize_track(
         self,
         session_id: str,
@@ -442,13 +486,16 @@ class PipelineRunner:
         segments: list[TranscriptSegment],
         role: str,
         diarization_ready: bool,
+        num_speakers: int | None = None,
     ) -> tuple[list[DiarizationTurn], np.ndarray | None]:
         """Diarization je Spur; Fehler werden protokolliert, nicht fatal behandelt."""
         if role not in DIARIZED_ROLES or len(segments) <= 1 or not diarization_ready:
             return [], None
         try:
             samples = load_mono_16k(prepared.wav)
-            turns = self.engines.diarization.diarize(samples, SAMPLE_RATE)
+            turns = self.engines.diarization.diarize(
+                samples, SAMPLE_RATE, num_speakers=num_speakers
+            )
             return turns, samples
         except (EngineError, ValueError) as exc:
             repo.add_event(

@@ -9,7 +9,11 @@
       <h1 id="session-title">Aufnahme</h1>
       <div class="row">
         <span class="badge" id="session-status">…</span>
-        <button type="button" class="button ghost" id="reprocess-button">Neu verarbeiten</button>
+        <label class="inline-check" title="Erwartete Sprecherzahl inkl. dir (leer = automatisch)">
+          Sprecher
+          <input type="number" id="speaker-hint" min="0" max="20" step="1" placeholder="auto" />
+        </label>
+        <button type="button" class="button ghost" id="reprocess-button" title="Mit dieser Sprecherzahl neu verarbeiten">Neu verarbeiten</button>
         <button type="button" class="button danger" id="delete-button">Löschen</button>
       </div>
     </div>
@@ -36,7 +40,12 @@
 
     <p class="error-line hidden" id="error-line"></p>
 
-    <audio id="audio-player" class="audio-player" controls preload="none"></audio>
+    <div class="row wrap" id="player-bar">
+      <audio id="audio-player" class="audio-player" controls preload="none"></audio>
+      <label class="inline-check" title="Audiospur für die Wiedergabe">Spur
+        <select id="audio-track" class="speaker-select"></select>
+      </label>
+    </div>
 
     <div class="row wrap" id="export-bar">
       <span class="muted">Export:</span>
@@ -49,6 +58,10 @@
 
   <section class="panel">
     <h2>Speaker</h2>
+    <p class="muted">
+      Stimmt die Zuordnung nicht? Zahl oben bei „Sprecher“ eintragen und „Neu verarbeiten“ –
+      oder hier „Stimme merken“, damit die Person künftig automatisch erkannt wird.
+    </p>
     <div id="speaker-list" class="speaker-list"><p class="muted">Keine Sprecher erkannt.</p></div>
   </section>
 
@@ -63,7 +76,9 @@
   <section class="panel">
     <h2>KI-Auswertung</h2>
     <form id="analysis-form" class="row wrap">
-      <select id="analysis-template"></select>
+      <select id="analysis-template" title="Auswertung (Prompt-Template)"></select>
+      <select id="analysis-provider" class="speaker-select" title="LLM-Provider"></select>
+      <select id="analysis-model" class="speaker-select" title="Modell (nach Stärke sortiert)"></select>
       <button type="submit" class="button primary" id="analysis-button">Auswerten</button>
       <span class="muted" id="analysis-hint"></span>
     </form>
