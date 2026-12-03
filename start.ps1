@@ -3,12 +3,15 @@
 #   .\start.ps1 -NoBuild        ohne Neubau starten
 #   .\start.ps1 -SkipModelPull  Ollama-Modell nicht automatisch laden
 #   .\start.ps1 -NoBrowser      Browser nicht oeffnen
+#   .\start.ps1 -Gui            nach dem Start das Aufnahme-Fenster oeffnen
+#   .\start.ps1 -Record         nach dem Start direkt aufnehmen (Konsole)
 param(
     [switch]$NoBuild,
     [switch]$SkipModelPull,
     [switch]$SkipModelDownload,
     [switch]$NoBrowser,
     [switch]$Record,
+    [switch]$Gui,
     [ValidateSet("mic", "system", "split", "mixed")]
     [string]$Source = "split"
 )
@@ -180,6 +183,13 @@ if ($generatedToken.Length -gt 0) {
 Write-Host "   Logs:   docker compose logs -f api" -ForegroundColor DarkGray
 Write-Host "   Stoppen: docker compose down" -ForegroundColor DarkGray
 if (-not $NoBrowser) { Start-Process $baseUrl }
+
+if ($Gui) {
+    Write-Host ""
+    Write-Host "== Aufnahme-Fenster starten ==" -ForegroundColor Cyan
+    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "gui.ps1") -NoBackend
+    exit $LASTEXITCODE
+}
 
 if ($Record) {
     Write-Host ""

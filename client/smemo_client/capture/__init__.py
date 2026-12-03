@@ -6,7 +6,7 @@ in ``BACKENDS`` eintragen – Recorder/CLI bleiben unverändert.
 
 from __future__ import annotations
 
-from .base import CaptureBackend, CaptureStream, DeviceInfo, MixedStream
+from .base import CaptureBackend, CaptureStream, DeviceInfo, MixedStream, MixStream
 from .file_backend import FileBackend
 from .soundcard_backend import SoundCardBackend
 from .sounddevice_backend import SoundDeviceBackend
@@ -49,6 +49,7 @@ __all__ = [
     "CaptureStream",
     "DeviceInfo",
     "MixedStream",
+    "MixStream",
     "describe_backends",
     "create_backend",
 ]

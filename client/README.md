@@ -39,6 +39,37 @@ python -m smemo_client upload C:\pfad\meeting.m4a --title "Kunde XY" --speakers 
 python -m smemo_client record --simulate C:\pfad\test.wav --source mic --duration 6
 ```
 
+## Aufnahme-Fenster (GUI)
+
+```powershell
+python -m smemo_client gui            # Fenster mit Quellenauswahl und Pegeln
+python -m smemo_client gui --no-preview   # ohne automatische Pegel-Vorschau
+```
+
+Das Fenster (`smemo_client/gui.py`, Tkinter mit Sun-Valley-Design) verbindet sich
+automatisch mit dem Backend (startet es bei Bedarf über `start.ps1`), listet Mikrofone,
+Ausgänge und Anwendungen und bietet:
+
+* **Hinzufügen** von Mikrofonen, **Ausgängen** (Loopback) und **Programmen**
+  (Prozess-Audio, nur Windows – erkennt z. B. Teams); mehrere Einträge je Gruppe
+  werden gemischt, Mikrofon und System/Programm bleiben getrennte Spuren,
+* **Pegelanzeige** je Quelle als runder Balken mit Spitzenhalter und dB-Wert
+  (Vorhören im Leerlauf, live während der Aufnahme),
+* **Start / Pause / Stopp** inklusive Titel, Sprache, Sprecherzahl und Live-Vorschau,
+* helles/dunkles Design: `SMEMO_GUI_THEME=dark`.
+
+Beim Doppelklick-Start übernimmt `gui.cmd`/`gui.ps1` im Projektordner die Einrichtung
+(`.venv-client`, Backend, Token, optionales `proc-tap` für Programm-Audio).
+
+### Programm-Audio (nur Windows)
+
+```powershell
+.\.venv-client\Scripts\python.exe -m pip install "client[apps]"   # proc-tap
+```
+
+`proc-tap` nutzt WASAPI-Process-Loopback (Windows 10 2004+, 48 kHz/Stereo wird auf
+16 kHz/Mono gewandelt). Fehlt das Paket, blendet die GUI nur die Programm-Auswahl aus.
+
 ## Token
 
 Der Token wird per `--token` oder Umgebungsvariable `SMEMO_TOKEN` übergeben:

@@ -7,6 +7,8 @@
 #   .\record.ps1 -Duration 600       nach 10 Minuten automatisch stoppen
 #   .\record.ps1 -Speakers 3         erwartete Sprecherzahl (hilft der Sprechertrennung)
 #
+# Mit Fenster (Start/Pause/Stopp, Pegel, Geräteauswahl): .\gui.cmd bzw. .\gui.ps1
+#
 # Beenden der Aufnahme: Strg+C (Chunks werden hochgeladen, Verarbeitung startet).
 param(
     [ValidateSet("mic", "system", "split", "mixed")]

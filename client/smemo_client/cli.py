@@ -61,6 +61,16 @@ def build_parser() -> argparse.ArgumentParser:
     upload.add_argument("--api", default="http://127.0.0.1:8080")
     upload.add_argument("--token", default=None)
 
+    gui = subparsers.add_parser(
+        "gui",
+        help="Grafisches Fenster (Mikrofon/Ausgang/Programm, Pegel, Start/Pause/Stopp)",
+    )
+    gui.add_argument(
+        "--no-preview",
+        action="store_true",
+        help="Pegel-Vorschau im Leerlauf nicht automatisch starten",
+    )
+
     return parser
 
 
@@ -143,6 +153,8 @@ def main(argv: list[str] | None = None) -> int:
         return _handle_record(args)
     if args.command == "upload":
         return _handle_upload(args)
+    if args.command == "gui":
+        return _handle_gui(args)
     parser.print_help()
     return 2
 
@@ -161,6 +173,16 @@ def _handle_health(args: argparse.Namespace) -> int:
     finally:
         api.close()
     return 0
+
+
+def _handle_gui(args: argparse.Namespace) -> int:
+    try:
+        from .gui import main as gui_main
+    except Exception as exc:  # noqa: BLE001 - Tkinter kann fehlen (Server/CI)
+        print(f"FEHLER: GUI nicht verfügbar ({exc}).", file=sys.stderr)
+        return 1
+    argv = ["--no-preview"] if getattr(args, "no_preview", False) else []
+    return gui_main(argv)
 
 
 def _handle_upload(args: argparse.Namespace) -> int:
