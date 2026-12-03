@@ -2,8 +2,54 @@
 
 from __future__ import annotations
 
+import numpy as np
 
-def _upload(client, wav_bytes, seconds: float = 14.0, title: str = "Test-Meeting") -> dict:
+from app.engines.base import EngineStatus
+
+
+class _DistinctEmbedding:
+    """Test-Engine: jede Stimme bekommt ein klar unterscheidbares Embedding."""
+
+    name = "test-distinct"
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def status(self) -> EngineStatus:
+        return EngineStatus(self.name, True, "Test-Embedding (distinkt)", "embedding")
+
+    def embed(self, samples: np.ndarray, sample_rate: int) -> np.ndarray | None:
+        self.calls += 1
+        vector = np.zeros(8, dtype=np.float32)
+        vector[self.calls % 8] = 1.0
+        return vector
+
+
+class _SameVoiceEmbedding:
+    """Test-Engine: alle Abschnitte klingen gleich -> Cluster müssen verschmelzen."""
+
+    name = "test-same"
+
+    def status(self) -> EngineStatus:
+        return EngineStatus(self.name, True, "Test-Embedding (gleich)", "embedding")
+
+    def embed(self, samples: np.ndarray, sample_rate: int) -> np.ndarray | None:
+        return np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+
+
+def _use_embedding(client, engine) -> None:
+    client.app.state.context.engines.embedding = engine
+
+
+def _upload(
+    client,
+    wav_bytes,
+    seconds: float = 14.0,
+    title: str = "Test-Meeting",
+    embedding=None,
+) -> dict:
+    if embedding is not None:
+        _use_embedding(client, embedding)
     response = client.post(
         "/api/sessions",
         files={"file": ("meeting.wav", wav_bytes(seconds), "audio/wav")},
@@ -14,7 +60,7 @@ def _upload(client, wav_bytes, seconds: float = 14.0, title: str = "Test-Meeting
 
 
 def test_upload_pipeline_completes(client, wav_bytes, wait_for) -> None:
-    created = _upload(client, wav_bytes)
+    created = _upload(client, wav_bytes, embedding=_DistinctEmbedding())
     session_id = created["session"]["id"]
     final = wait_for(client, session_id)
     session = final["session"]
@@ -27,6 +73,17 @@ def test_upload_pipeline_completes(client, wav_bytes, wait_for) -> None:
     assert "Sprecher 1" in labels
     assert "Sprecher 2" in labels
     assert final["clusters"], "Cluster sollten für erkannte Sprecher entstehen"
+
+
+def test_similar_voices_are_merged_to_one_speaker(client, wav_bytes, wait_for) -> None:
+    """Gleiche Stimme in mehreren Clustern -> eine Person (neue Gruppierung)."""
+    created = _upload(client, wav_bytes, embedding=_SameVoiceEmbedding())
+    session_id = created["session"]["id"]
+    final = wait_for(client, session_id)
+    assert final["session"]["status"] == "completed", final["session"].get("error")
+    labels = {segment["speaker_label"] for segment in final["segments"]}
+    assert labels == {"Sprecher 1"}
+
 
 
 def test_audio_and_export_endpoints(client, wav_bytes, wait_for) -> None:
@@ -61,7 +118,7 @@ def test_audio_and_export_endpoints(client, wav_bytes, wait_for) -> None:
 
 
 def test_speaker_rename_updates_segments(client, wav_bytes, wait_for) -> None:
-    created = _upload(client, wav_bytes)
+    created = _upload(client, wav_bytes, embedding=_DistinctEmbedding())
     session_id = created["session"]["id"]
     final = wait_for(client, session_id)
     cluster = final["clusters"][0]
@@ -73,6 +130,75 @@ def test_speaker_rename_updates_segments(client, wav_bytes, wait_for) -> None:
     updated = response.json()
     labels = {segment["speaker_label"] for segment in updated["segments"]}
     assert "Alex" in labels
+
+
+def test_speaker_rename_can_remember_voice(client, wav_bytes, wait_for) -> None:
+    created = _upload(client, wav_bytes, embedding=_DistinctEmbedding())
+    session_id = created["session"]["id"]
+    final = wait_for(client, session_id)
+    cluster = final["clusters"][0]
+
+    response = client.patch(
+        f"/api/sessions/{session_id}/speakers/{cluster['id']}",
+        json={"label": "Alex", "remember": True},
+    )
+    assert response.status_code == 200, response.text
+    profile_ids = {item["profile_id"] for item in response.json()["clusters"] if item["profile_id"]}
+    assert profile_ids, "Sprecher sollte mit einem Voice-Profil verknüpft sein"
+
+    profiles = client.get("/api/profiles").json()["profiles"]
+    assert any(profile["name"] == "Alex" for profile in profiles)
+
+
+def test_segment_speaker_can_be_reassigned(client, wav_bytes, wait_for) -> None:
+    created = _upload(client, wav_bytes, embedding=_DistinctEmbedding())
+    session_id = created["session"]["id"]
+    final = wait_for(client, session_id)
+    segments = final["segments"]
+    clusters = final["clusters"]
+    target_cluster = clusters[1]
+    segment = segments[0]
+
+    response = client.patch(
+        f"/api/sessions/{session_id}/segments/{segment['id']}",
+        json={"cluster_id": target_cluster["id"]},
+    )
+    assert response.status_code == 200, response.text
+    updated = next(
+        item for item in response.json()["segments"] if item["id"] == segment["id"]
+    )
+    assert updated["speaker_key"] == target_cluster["cluster_key"]
+    assert updated["speaker_label"] == target_cluster["label"]
+
+    # Unbekannter Sprecher -> 404
+    missing = client.patch(
+        f"/api/sessions/{session_id}/segments/{segment['id']}",
+        json={"cluster_id": "f" * 32},
+    )
+    assert missing.status_code == 404
+
+
+def test_speakers_can_be_merged(client, wav_bytes, wait_for) -> None:
+    created = _upload(client, wav_bytes, embedding=_DistinctEmbedding())
+    session_id = created["session"]["id"]
+    final = wait_for(client, session_id)
+    source, target = final["clusters"][0], final["clusters"][1]
+
+    response = client.post(
+        f"/api/sessions/{session_id}/speakers/merge",
+        json={"source_cluster_id": source["id"], "target_cluster_id": target["id"]},
+    )
+    assert response.status_code == 200, response.text
+    updated = response.json()
+    assert all(segment["speaker_key"] == target["cluster_key"] for segment in updated["segments"])
+    assert source["label"] not in {segment["speaker_label"] for segment in updated["segments"]}
+    assert {item["cluster_key"] for item in updated["clusters"]} == {target["cluster_key"]}
+
+    same = client.post(
+        f"/api/sessions/{session_id}/speakers/merge",
+        json={"source_cluster_id": target["id"], "target_cluster_id": target["id"]},
+    )
+    assert same.status_code == 400
 
 
 def test_reprocess_and_delete(client, wav_bytes, wait_for) -> None:

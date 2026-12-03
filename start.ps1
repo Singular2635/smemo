@@ -1,0 +1,179 @@
+# Smemo Startskript - startet alles ohne Rueckfragen (Doppelklick auf start.cmd).
+#   .\start.ps1                 baut (cached) + startet + oeffnet Browser
+#   .\start.ps1 -NoBuild        ohne Neubau starten
+#   .\start.ps1 -SkipModelPull  Ollama-Modell nicht automatisch laden
+#   .\start.ps1 -NoBrowser      Browser nicht oeffnen
+param(
+    [switch]$NoBuild,
+    [switch]$SkipModelPull,
+    [switch]$SkipModelDownload,
+    [switch]$NoBrowser
+)
+
+$ErrorActionPreference = "Stop"
+Set-Location -LiteralPath $PSScriptRoot
+
+function Say($text) { Write-Host "   $text" }
+function Head($text) { Write-Host ""; Write-Host "== $text" -ForegroundColor Cyan }
+function Fail($text) { Write-Host ""; Write-Host "FEHLER: $text" -ForegroundColor Red; exit 1 }
+
+function Test-Docker {
+    docker info > $null 2>&1
+    if ($LASTEXITCODE -eq 0) { return $true }
+    return $false
+}
+
+# --- 1) Docker ---------------------------------------------------------------
+Head "Docker pruefen"
+$dockerCmd = Get-Command docker -ErrorAction SilentlyContinue
+if ($null -eq $dockerCmd) { Fail "Docker CLI nicht gefunden - bitte Docker Desktop installieren." }
+
+if (-not (Test-Docker)) {
+    $desktop = "C:\Program Files\Docker\Docker\Docker Desktop.exe"
+    if (Test-Path -LiteralPath $desktop) {
+        Say "Docker laeuft nicht - starte Docker Desktop ..."
+        Start-Process -FilePath $desktop
+        for ($i = 0; $i -lt 60; $i++) {
+            Start-Sleep -Seconds 4
+            if (Test-Docker) { break }
+        }
+    }
+    if (-not (Test-Docker)) { Fail "Docker ist nicht bereit (Docker Desktop starten)." }
+}
+Say "Docker bereit"
+
+# --- 2) Konfiguration --------------------------------------------------------
+Head "Konfiguration pruefen"
+$envPath = Join-Path $PSScriptRoot ".env"
+$examplePath = Join-Path $PSScriptRoot ".env.example"
+
+if (-not (Test-Path -LiteralPath $envPath)) {
+    if (-not (Test-Path -LiteralPath $examplePath)) { Fail ".env.example fehlt." }
+    Copy-Item -LiteralPath $examplePath -Destination $envPath
+    Say ".env aus .env.example erstellt"
+}
+
+$lines = Get-Content -LiteralPath $envPath
+$generatedToken = ""
+$tokenLine = -1
+for ($i = 0; $i -lt $lines.Count; $i++) {
+    if ($lines[$i] -like "SMEMO_API_TOKEN=*") {
+        $tokenLine = $i
+        $value = $lines[$i].Substring(16).Trim()
+        if ($value.Length -eq 0) {
+            $chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+            $rng = New-Object System.Security.Cryptography.RNGCryptoServiceProvider
+            $bytes = New-Object byte[] 48
+            $rng.GetBytes($bytes)
+            $builder = New-Object System.Text.StringBuilder
+            foreach ($byte in $bytes) {
+                [void]$builder.Append($chars[$byte % $chars.Length])
+            }
+            $generatedToken = $builder.ToString()
+            $lines[$tokenLine] = "SMEMO_API_TOKEN=" + $generatedToken
+            Set-Content -LiteralPath $envPath -Value $lines
+            Say "Zufaelligen API-Token erzeugt und in .env gespeichert"
+        }
+        break
+    }
+}
+
+$settings = @{}
+foreach ($line in (Get-Content -LiteralPath $envPath)) {
+    if ($line -match "^\s*([A-Za-z_]+)=(.*)$") {
+        $settings[$matches[1]] = $matches[2].Trim()
+    }
+}
+$port = "8080"
+if ($settings.ContainsKey("SMEMO_PORT") -and $settings["SMEMO_PORT"].Length -gt 0) { $port = $settings["SMEMO_PORT"] }
+$model = "llama3.1:8b"
+if ($settings.ContainsKey("SMEMO_OLLAMA_MODEL") -and $settings["SMEMO_OLLAMA_MODEL"].Length -gt 0) { $model = $settings["SMEMO_OLLAMA_MODEL"] }
+$token = ""
+if ($settings.ContainsKey("SMEMO_API_TOKEN")) { $token = $settings["SMEMO_API_TOKEN"] }
+$baseUrl = "http://127.0.0.1:" + $port
+
+# --- 3) Container ------------------------------------------------------------
+Head "Container starten"
+if ($NoBuild) {
+    docker compose up -d
+} else {
+    docker compose up -d --build
+}
+if ($LASTEXITCODE -ne 0) { Fail "docker compose up fehlgeschlagen (docker compose logs)." }
+Say "Container gestartet"
+
+# --- 4) Health ---------------------------------------------------------------
+Head "Auf Bereitschaft warten"
+$headers = @{}
+if ($token.Length -gt 0) { $headers["X-API-Token"] = $token }
+
+$ready = $false
+for ($i = 0; $i -lt 90; $i++) {
+    try {
+        $health = Invoke-RestMethod -Uri ($baseUrl + "/api/health") -TimeoutSec 3 -Headers $headers
+        if ($health.status -eq "ok") { $ready = $true; break }
+    } catch {
+        Start-Sleep -Seconds 2
+    }
+}
+if (-not $ready) { Fail "API antwortet nicht unter $baseUrl (docker compose logs api)." }
+Say "API antwortet"
+
+# --- 5) Modelle --------------------------------------------------------------
+Head "Sprecher-Modelle pruefen"
+$segmentation = Join-Path $PSScriptRoot "models\sherpa\segmentation\*.onnx"
+$embedding = Join-Path $PSScriptRoot "models\sherpa\embedding\*.onnx"
+$hasModels = (Test-Path -Path $segmentation) -and (Test-Path -Path $embedding)
+
+if ($hasModels) {
+    Say "vorhanden"
+} elseif ($SkipModelDownload) {
+    Say "uebersprungen - Sprechertrennung bleibt inaktiv"
+} elseif ($null -eq (Get-Command python -ErrorAction SilentlyContinue)) {
+    Say "Python nicht gefunden - bitte scripts\fetch_models.py manuell ausfuehren"
+} else {
+    Say "lade Modelle (einmalig, ca. 35 MB) ..."
+    python (Join-Path $PSScriptRoot "scripts\fetch_models.py")
+}
+
+Head ("LLM-Modell pruefen (" + $model + ")")
+$ollamaReady = $false
+$modelList = ""
+for ($i = 0; $i -lt 30; $i++) {
+    $modelList = docker compose exec -T ollama ollama list 2>$null
+    if ($LASTEXITCODE -eq 0) { $ollamaReady = $true; break }
+    Start-Sleep -Seconds 3
+}
+
+if (-not $ollamaReady) {
+    Say "Ollama antwortet nicht - KI-Auswertung bleibt vorerst deaktiviert"
+} else {
+    $modelPresent = $false
+    foreach ($row in $modelList) {
+        if ($row -like ($model + "*")) { $modelPresent = $true }
+        if ($row -like ("*" + $model + "*")) { $modelPresent = $true }
+    }
+    if ($modelPresent) {
+        Say "vorhanden"
+    } elseif ($SkipModelPull) {
+        Say "fehlt - Download uebersprungen"
+    } else {
+        Say ("fehlt - lade " + $model + " (einmalig, mehrere GB) ...")
+        docker compose exec -T ollama ollama pull $model
+    }
+}
+
+# --- 6) Abschluss ------------------------------------------------------------
+Head "Fertig"
+Write-Host ""
+Write-Host ("   Smemo laeuft: " + $baseUrl) -ForegroundColor Green
+if ($generatedToken.Length -gt 0) {
+    Write-Host ("   Neuer API-Token (.env): " + $generatedToken) -ForegroundColor Yellow
+    Write-Host ("   Login: " + $baseUrl + "/login")
+    Write-Host '   Client: $env:SMEMO_TOKEN="<Token>"'
+}
+Write-Host "   Logs:   docker compose logs -f api" -ForegroundColor DarkGray
+Write-Host "   Stoppen: docker compose down" -ForegroundColor DarkGray
+if (-not $NoBrowser) { Start-Process $baseUrl }
+exit 0
+

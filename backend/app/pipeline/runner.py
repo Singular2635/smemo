@@ -26,9 +26,15 @@ from ..engines import DiarizationTurn, EngineError, Engines, TranscriptSegment
 from ..storage import Storage
 from ..utils import utcnow_iso
 from .analysis import AnalysisService
+from .speaker_groups import (
+    ClusterDraft,
+    SpeakerGroup,
+    combine_embeddings,
+    merge_drafts,
+    smooth_groups,
+)
 from .speakers import (
     assign_speakers,
-    assignment_stats,
     best_profile_match,
     collect_cluster_audio,
     ordered_speakers,
@@ -235,40 +241,29 @@ class PipelineRunner:
         session_id: str,
         transcribed: list[tuple[PreparedTrack, list[TranscriptSegment]]],
     ) -> tuple[list[dict[str, Any]], bool]:
-        """Sprecher zuordnen und DB-Zeilen für Segmente/Cluster bauen."""
+        """Sprecher erkennen, gruppieren und DB-Zeilen für Segmente/Cluster bauen.
+
+        Ablauf: Diarization je Spur -> Cluster-Embeddings -> Cluster zu Personen
+        zusammenführen (gleiche Stimme = gleicher Sprecher) -> kurze Cluster
+        glätten -> Namen/Profile zuordnen -> persistieren.
+        """
         rows: list[dict[str, Any]] = []
+        drafts: list[ClusterDraft] = []
         diarization_used = False
         profiles = self._load_profiles()
         embedding_ready = self.engines.embedding.status().available
         diarization_ready = self.engines.diarization.status().available
 
+        # Alte Cluster entfernen, damit Neuverarbeitung keine Karteileichen hinterlässt.
+        repo.delete_clusters(self.db, session_id)
+
         for item, segments in transcribed:
             track = item.track
             track_id = str(track["id"])
             role = str(track["role"])
-
-            turns: list[DiarizationTurn] = []
-            samples: np.ndarray | None = None
-            if role in DIARIZED_ROLES and len(segments) > 1 and diarization_ready:
-                try:
-                    samples = load_mono_16k(item.wav)
-                    turns = self.engines.diarization.diarize(samples, SAMPLE_RATE)
-                except (EngineError, ValueError) as exc:
-                    repo.add_event(
-                        self.db,
-                        session_id,
-                        f"Sprechertrennung fehlgeschlagen ({role}): {exc}",
-                        "warning",
-                    )
-                    turns = []
-                    samples = None
-                except Exception as exc:  # noqa: BLE001
-                    logger.exception("Diarization-Fehler")
-                    repo.add_event(
-                        self.db, session_id, f"Sprechertrennung fehlgeschlagen: {exc}", "warning"
-                    )
-                    turns = []
-                    samples = None
+            turns, samples = self._diarize_track(
+                session_id, item, segments, role, diarization_ready
+            )
             if turns:
                 diarization_used = True
             elif role in DIARIZED_ROLES:
@@ -280,69 +275,140 @@ class PipelineRunner:
                 )
 
             assignments = assign_speakers(segments, turns)
-            keys = ordered_speakers(assignments)
-            stats = assignment_stats(assignments)
+            if not assignments:
+                continue
+            audio_by_speaker: dict[str, np.ndarray] = {}
+            if turns and samples is not None and embedding_ready:
+                try:
+                    audio_by_speaker = collect_cluster_audio(assignments, samples, SAMPLE_RATE)
+                except ValueError:
+                    audio_by_speaker = {}
 
-            matches: dict[str, dict[str, Any]] = {}
-            embedding_paths: dict[str, str] = {}
-            if turns and samples is not None and embedding_ready and profiles:
-                for key, audio in collect_cluster_audio(assignments, samples, SAMPLE_RATE).items():
+            for key in ordered_speakers(assignments):
+                embedding: np.ndarray | None = None
+                audio = audio_by_speaker.get(key)
+                if audio is not None and audio.size > 0:
                     try:
-                        vector = self.engines.embedding.embed(audio, SAMPLE_RATE)
+                        embedding = self.engines.embedding.embed(audio, SAMPLE_RATE)
                     except Exception as exc:  # noqa: BLE001
-                        logger.warning("Embedding fehlgeschlagen: %s", exc)
-                        continue
-                    if vector is None:
-                        continue
-                    target = self.storage.cluster_embedding_path(session_id, f"{track_id}_{key}")
-                    try:
-                        np.save(target, vector)
-                        embedding_paths[key] = self.storage.relative(target)
-                    except OSError as exc:
-                        logger.warning("Embedding konnte nicht gespeichert werden: %s", exc)
-                    match = best_profile_match(
-                        vector, profiles, self.settings.speaker_match_threshold
+                        logger.warning("Embedding fehlgeschlagen (%s): %s", key, exc)
+                member_assignments = [
+                    assignment for assignment in assignments if assignment.speaker == key
+                ]
+                drafts.append(
+                    ClusterDraft(
+                        track_id=track_id,
+                        role=role,
+                        key=key,
+                        assignments=member_assignments,
+                        embedding=embedding,
                     )
-                    if match is not None:
-                        matches[key] = match
+                )
 
-            labels: dict[str, str] = {}
-            used_labels: set[str] = set()
-            for index, key in enumerate(keys, start=1):
-                label = self.settings.owner_label if role == "microphone" else f"Sprecher {index}"
-                if key in matches:
-                    label = str(matches[key]["name"])
-                candidate = label
-                suffix = 2
-                while candidate in used_labels:
-                    candidate = f"{label} ({suffix})"
-                    suffix += 1
-                labels[key] = candidate
-                used_labels.add(candidate)
+        groups = self._group_speakers(drafts)
+
+        labels_used: set[str] = set()
+        speaker_number = 0
+        for group in groups:
+            group.key = f"S{len(labels_used) + 1}"
+            group.embedding = combine_embeddings([draft.embedding for draft in group.drafts])
+            match = None
+            if group.embedding is not None and profiles:
+                match = best_profile_match(
+                    group.embedding, profiles, self.settings.speaker_match_threshold
+                )
+            if match is not None:
+                base_label = str(match["name"])
+                profile_id: str | None = str(match["id"])
+            elif group.is_owner:
+                base_label = self.settings.owner_label
+                profile_id = None
+            else:
+                speaker_number += 1
+                base_label = f"Sprecher {speaker_number}"
+                profile_id = None
+
+            label = base_label
+            suffix = 2
+            while label in labels_used:
+                label = f"{base_label} ({suffix})"
+                suffix += 1
+            labels_used.add(label)
+
+            embedding_path: str | None = None
+            if group.embedding is not None:
+                target = self.storage.cluster_embedding_path(session_id, group.key)
+                try:
+                    np.save(target, group.embedding)
+                    embedding_path = self.storage.relative(target)
+                except OSError as exc:
+                    logger.warning("Embedding konnte nicht gespeichert werden: %s", exc)
+
+            for draft in group.drafts:
                 repo.upsert_cluster(
                     self.db,
                     session_id=session_id,
-                    track_id=track_id,
-                    cluster_key=key,
-                    label=candidate,
-                    profile_id=str(matches[key]["id"]) if key in matches else None,
-                    embedding_path=embedding_paths.get(key),
-                    segment_count=int(stats.get(key, {}).get("count", 0)),
-                    duration_ms=int(stats.get(key, {}).get("duration_ms", 0)),
+                    track_id=draft.track_id,
+                    cluster_key=group.key,
+                    label=label,
+                    profile_id=profile_id,
+                    embedding_path=embedding_path,
+                    segment_count=len(draft.assignments),
+                    duration_ms=draft.duration_ms,
                 )
-
-            for assignment in assignments:
-                rows.append(
-                    {
-                        "track_id": track_id,
-                        "start_ms": int(round(assignment.segment.start * 1000)),
-                        "end_ms": int(round(assignment.segment.end * 1000)),
-                        "text": assignment.segment.text,
-                        "speaker_key": assignment.speaker,
-                        "speaker_label": labels.get(assignment.speaker, assignment.speaker),
-                        "is_partial": False,
-                    }
-                )
+                for assignment in draft.assignments:
+                    rows.append(
+                        {
+                            "track_id": draft.track_id,
+                            "start_ms": int(round(assignment.segment.start * 1000)),
+                            "end_ms": int(round(assignment.segment.end * 1000)),
+                            "text": assignment.segment.text,
+                            "speaker_key": group.key,
+                            "speaker_label": label,
+                            "is_partial": False,
+                        }
+                    )
 
         rows.sort(key=lambda row: (row["start_ms"], row["end_ms"]))
         return rows, diarization_used
+
+    def _group_speakers(self, drafts: list[ClusterDraft]) -> list[SpeakerGroup]:
+        """Cluster zu Personen bündeln (gleiche Stimme) und kurze Cluster glätten."""
+        if not drafts:
+            return []
+        groups = merge_drafts(drafts, threshold=self.settings.speaker_merge_threshold)
+        groups = smooth_groups(groups, min_duration_ms=self.settings.min_speaker_segment_ms)
+        groups = [group for group in groups if group.assignments]
+        groups.sort(key=lambda group: (group.first_start, -group.duration_ms))
+        return groups
+
+    def _diarize_track(
+        self,
+        session_id: str,
+        prepared: PreparedTrack,
+        segments: list[TranscriptSegment],
+        role: str,
+        diarization_ready: bool,
+    ) -> tuple[list[DiarizationTurn], np.ndarray | None]:
+        """Diarization je Spur; Fehler werden protokolliert, nicht fatal behandelt."""
+        if role not in DIARIZED_ROLES or len(segments) <= 1 or not diarization_ready:
+            return [], None
+        try:
+            samples = load_mono_16k(prepared.wav)
+            turns = self.engines.diarization.diarize(samples, SAMPLE_RATE)
+            return turns, samples
+        except (EngineError, ValueError) as exc:
+            repo.add_event(
+                self.db,
+                session_id,
+                f"Sprechertrennung fehlgeschlagen ({role}): {exc}",
+                "warning",
+            )
+            return [], None
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Diarization-Fehler")
+            repo.add_event(
+                self.db, session_id, f"Sprechertrennung fehlgeschlagen: {exc}", "warning"
+            )
+            return [], None
+

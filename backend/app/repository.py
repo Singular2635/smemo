@@ -272,19 +272,90 @@ def update_cluster(
     label: str | None = None,
     profile_id: str | None = None,
 ) -> None:
+    """Benennt eine Person um – inklusive aller Spur-Zeilen und Segmente.
+
+    Ein Sprecher kann über mehrere Clustereinträge verfügen (eine Zeile je Spur,
+    gleicher ``cluster_key``). Umbenennen wirkt deshalb auf die gesamte Person.
+    """
     cluster = get_cluster(db, cluster_id)
     if cluster is None:
         return
     new_label = cluster["label"] if label is None else label
     new_profile = cluster["profile_id"] if profile_id is None else profile_id
     db.execute(
-        "UPDATE speaker_clusters SET label = ?, profile_id = ? WHERE id = ?",
-        (new_label, new_profile, cluster_id),
+        "UPDATE speaker_clusters SET label = ?, profile_id = ? WHERE session_id = ? AND cluster_key = ?",
+        (new_label, new_profile, cluster["session_id"], cluster["cluster_key"]),
     )
     db.execute(
-        "UPDATE segments SET speaker_label = ? WHERE session_id = ? AND track_id = ? AND speaker_key = ?",
-        (new_label, cluster["session_id"], cluster["track_id"], cluster["cluster_key"]),
+        "UPDATE segments SET speaker_label = ? WHERE session_id = ? AND speaker_key = ?",
+        (new_label, cluster["session_id"], cluster["cluster_key"]),
     )
+
+
+def delete_clusters(db: Database, session_id: str) -> None:
+    """Entfernt alle Sprecher-Cluster einer Session (vor Neuverarbeitung)."""
+    db.execute("DELETE FROM speaker_clusters WHERE session_id = ?", (session_id,))
+
+
+def merge_clusters(
+    db: Database,
+    *,
+    session_id: str,
+    source_key: str,
+    target_key: str,
+    target_label: str,
+) -> None:
+    """Führt zwei Personen zusammen: Segmente umhängen, Quell-Cluster löschen."""
+    db.execute(
+        "UPDATE segments SET speaker_key = ?, speaker_label = ? "
+        "WHERE session_id = ? AND speaker_key = ?",
+        (target_key, target_label, session_id, source_key),
+    )
+    db.execute(
+        "DELETE FROM speaker_clusters WHERE session_id = ? AND cluster_key = ?",
+        (session_id, source_key),
+    )
+    db.execute(
+        "UPDATE speaker_clusters SET segment_count = ("
+        "  SELECT COUNT(*) FROM segments g WHERE g.session_id = speaker_clusters.session_id"
+        "  AND g.speaker_key = speaker_clusters.cluster_key"
+        "), duration_ms = ("
+        "  SELECT COALESCE(SUM(g.end_ms - g.start_ms), 0) FROM segments g"
+        "  WHERE g.session_id = speaker_clusters.session_id"
+        "  AND g.speaker_key = speaker_clusters.cluster_key"
+        ") WHERE session_id = ? AND cluster_key = ?",
+        (session_id, target_key),
+    )
+
+
+# --- Segmente: Sprecher pro Abschnitt korrigieren ---------------------------
+def get_segment(db: Database, segment_id: int) -> dict[str, Any] | None:
+    return db.query_one("SELECT * FROM segments WHERE id = ?", (segment_id,))
+
+
+def update_segment_speaker(
+    db: Database,
+    *,
+    session_id: str,
+    segment_id: int,
+    speaker_key: str,
+    speaker_label: str,
+) -> bool:
+    segment = get_segment(db, segment_id)
+    if segment is None or segment["session_id"] != session_id:
+        return False
+    db.execute(
+        "UPDATE segments SET speaker_key = ?, speaker_label = ? WHERE id = ?",
+        (speaker_key, speaker_label, segment_id),
+    )
+    db.execute(
+        "UPDATE speaker_clusters SET segment_count = ("
+        "  SELECT COUNT(*) FROM segments g WHERE g.session_id = speaker_clusters.session_id"
+        "  AND g.speaker_key = speaker_clusters.cluster_key"
+        ") WHERE session_id = ?",
+        (session_id,),
+    )
+    return True
 
 
 # --- Voice-Profile ----------------------------------------------------------
@@ -312,6 +383,33 @@ def list_profiles(db: Database) -> list[dict[str, Any]]:
 
 def get_profile(db: Database, profile_id: str) -> dict[str, Any] | None:
     return db.query_one("SELECT * FROM voice_profiles WHERE id = ?", (profile_id,))
+
+
+def find_profile_by_name(db: Database, name: str) -> dict[str, Any] | None:
+    return db.query_one(
+        "SELECT * FROM voice_profiles WHERE lower(name) = lower(?) ORDER BY created_at LIMIT 1",
+        (name.strip(),),
+    )
+
+
+def update_profile_embedding(
+    db: Database,
+    profile_id: str,
+    *,
+    embedding_path: str,
+    sample_seconds: float | None = None,
+) -> None:
+    if sample_seconds is None:
+        db.execute(
+            "UPDATE voice_profiles SET embedding_path = ? WHERE id = ?",
+            (embedding_path, profile_id),
+        )
+    else:
+        db.execute(
+            "UPDATE voice_profiles SET embedding_path = ?, sample_seconds = ? WHERE id = ?",
+            (embedding_path, float(sample_seconds), profile_id),
+        )
+
 
 
 def delete_profile(db: Database, profile_id: str) -> None:

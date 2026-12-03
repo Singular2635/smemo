@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 from urllib.parse import quote
 
+import numpy as np
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
@@ -15,6 +16,7 @@ from .. import repository as repo
 from ..audio import SAMPLE_RATE, decode_to_wav16k
 from ..audio.decode import DecodeError
 from ..exporters import FORMATS, export_session
+from ..profiles import remember_voice
 from ..security import store_upload, validate_upload_name
 from ..storage import is_valid_session_id
 from .deps import context
@@ -31,6 +33,17 @@ class SessionPatch(BaseModel):
 class SpeakerPatch(BaseModel):
     label: str = Field(min_length=1, max_length=80)
     profile_id: str | None = None
+    # Stimme unter diesem Namen merken -> automatische Zuordnung in künftigen Aufnahmen
+    remember: bool = False
+
+
+class SegmentPatch(BaseModel):
+    cluster_id: str = Field(min_length=8, max_length=64)
+
+
+class SpeakerMerge(BaseModel):
+    source_cluster_id: str = Field(min_length=8, max_length=64)
+    target_cluster_id: str = Field(min_length=8, max_length=64)
 
 
 def _require_session(request: Request, session_id: str) -> dict:
@@ -228,6 +241,7 @@ async def export(request: Request, session_id: str, format: str = Query("markdow
 async def patch_speaker(
     request: Request, session_id: str, cluster_id: str, payload: SpeakerPatch
 ) -> dict:
+    """Sprecher umbenennen – optional Stimme für künftige Aufnahmen merken."""
     _require_session(request, session_id)
     ctx = context(request)
     cluster = repo.get_cluster(ctx.db, cluster_id)
@@ -235,11 +249,144 @@ async def patch_speaker(
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Sprecher nicht gefunden.")
     if payload.profile_id is not None and repo.get_profile(ctx.db, payload.profile_id) is None:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="Voice-Profil unbekannt.")
+
+    label = payload.label.strip()[:80]
+    profile_id = payload.profile_id
+    if payload.remember and profile_id is None:
+        existing_profile = (
+            repo.get_profile(ctx.db, str(cluster["profile_id"])) if cluster.get("profile_id") else None
+        )
+        same_name = (
+            existing_profile is not None
+            and str(existing_profile["name"]).strip().lower() == label.lower()
+        )
+        if same_name:
+            # Schon als Profil gemerkt und gleicher Name -> nichts neu mitteln.
+            profile_id = str(existing_profile["id"])
+        else:
+            vector = None
+            if cluster.get("embedding_path"):
+                try:
+                    vector = np.load(ctx.storage.resolve(cluster["embedding_path"]))
+                except (OSError, ValueError):
+                    vector = None
+            if vector is not None:
+                duration_ms = sum(
+                    int(item.get("duration_ms") or 0)
+                    for item in repo.list_clusters(ctx.db, session_id)
+                    if item["cluster_key"] == cluster["cluster_key"]
+                )
+                profile = remember_voice(
+                    ctx.db,
+                    ctx.storage,
+                    name=label,
+                    vector=vector,
+                    sample_seconds=duration_ms / 1000.0,
+                )
+                if profile is not None:
+                    profile_id = str(profile["id"])
+                    repo.add_event(
+                        ctx.db,
+                        session_id,
+                        f"Stimme als Profil '{label}' gespeichert (gilt für künftige Aufnahmen).",
+                    )
+            else:
+                repo.add_event(
+                    ctx.db,
+                    session_id,
+                    "Stimme konnte nicht gemerkt werden (kein Embedding vorhanden).",
+                    "warning",
+                )
+
     repo.update_cluster(
         ctx.db,
         cluster_id,
-        label=payload.label.strip()[:80],
-        profile_id=payload.profile_id,
+        label=label,
+        profile_id=profile_id,
     )
     return session_detail(request, session_id)
+
+
+@router.patch("/{session_id}/segments/{segment_id}")
+async def patch_segment(
+    request: Request, session_id: str, segment_id: int, payload: SegmentPatch
+) -> dict:
+    """Ordnet einen einzelnen Abschnitt einer anderen Person zu."""
+    _require_session(request, session_id)
+    ctx = context(request)
+    cluster = repo.get_cluster(ctx.db, payload.cluster_id)
+    if cluster is None or cluster["session_id"] != session_id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Sprecher nicht gefunden.")
+    updated = repo.update_segment_speaker(
+        ctx.db,
+        session_id=session_id,
+        segment_id=segment_id,
+        speaker_key=cluster["cluster_key"],
+        speaker_label=cluster["label"],
+    )
+    if not updated:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Abschnitt nicht gefunden.")
+    return session_detail(request, session_id)
+
+
+@router.post("/{session_id}/speakers/merge")
+async def merge_speakers(request: Request, session_id: str, payload: SpeakerMerge) -> dict:
+    """Führt zwei erkannte Sprecher zu einer Person zusammen (gleiche Stimme)."""
+    _require_session(request, session_id)
+    ctx = context(request)
+    source = repo.get_cluster(ctx.db, payload.source_cluster_id)
+    target = repo.get_cluster(ctx.db, payload.target_cluster_id)
+    if source is None or target is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Sprecher nicht gefunden.")
+    if source["session_id"] != session_id or target["session_id"] != session_id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Sprecher nicht gefunden.")
+    if source["cluster_key"] == target["cluster_key"]:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="Beide Sprecher sind identisch.")
+
+    repo.merge_clusters(
+        ctx.db,
+        session_id=session_id,
+        source_key=source["cluster_key"],
+        target_key=target["cluster_key"],
+        target_label=target["label"],
+    )
+
+    # Embeddings zusammenführen, damit die Person später wiedererkannt wird.
+    vectors: list[np.ndarray] = []
+    for candidate in (source, target):
+        if not candidate.get("embedding_path"):
+            continue
+        try:
+            vectors.append(np.load(ctx.storage.resolve(candidate["embedding_path"])))
+        except (OSError, ValueError):
+            continue
+    if vectors:
+        merged = np.mean(np.stack(vectors), axis=0)
+        norm = float(np.linalg.norm(merged))
+        if norm > 0:
+            target_path = ctx.storage.cluster_embedding_path(session_id, target["cluster_key"])
+            np.save(target_path, merged / norm)
+            ctx.db.execute(
+                "UPDATE speaker_clusters SET embedding_path = ? "
+                "WHERE session_id = ? AND cluster_key = ?",
+                (ctx.storage.relative(target_path), session_id, target["cluster_key"]),
+            )
+            if target.get("profile_id"):
+                profile = repo.get_profile(ctx.db, target["profile_id"])
+                if profile is not None:
+                    remember_voice(
+                        ctx.db,
+                        ctx.storage,
+                        name=profile["name"],
+                        vector=merged / norm,
+                        sample_seconds=float(profile.get("sample_seconds") or 0.0),
+                    )
+
+    repo.add_event(
+        ctx.db,
+        session_id,
+        f"Sprecher '{source['label']}' wurde '{target['label']}' zugeordnet.",
+    )
+    return session_detail(request, session_id)
+
 
