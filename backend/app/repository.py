@@ -15,6 +15,8 @@ SESSION_FIELDS = {
     "progress",
     "error",
     "language",
+    "detected_language",
+    "language_report",
     "duration_ms",
     "diarization_used",
     "completed_at",

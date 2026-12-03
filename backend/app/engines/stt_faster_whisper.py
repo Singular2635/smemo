@@ -15,8 +15,11 @@ import threading
 from collections.abc import Callable
 from pathlib import Path
 
+import numpy as np
+
 from ..audio import load_mono_16k
 from ..config import Settings
+from ..languages import initial_prompt, normalize_language, whisper_language
 from .base import EngineError, EngineStatus, TranscriptSegment
 
 logger = logging.getLogger(__name__)
@@ -85,7 +88,9 @@ class FasterWhisperSTT:
         on_segment: Callable[[TranscriptSegment], None] | None = None,
     ) -> list[TranscriptSegment]:
         model = self._load_model()
-        requested_language = (language or self.settings.whisper_language or "").strip() or None
+        requested_language = normalize_language(language or self.settings.whisper_language or "")
+        whisper_code = whisper_language(requested_language)
+        prompt = initial_prompt(requested_language)
 
         try:
             audio = load_mono_16k(Path(wav_path))
@@ -100,7 +105,8 @@ class FasterWhisperSTT:
             try:
                 iterator, _info = model.transcribe(
                     audio,
-                    language=requested_language,
+                    language=whisper_code,
+                    initial_prompt=prompt,
                     beam_size=max(1, self.settings.whisper_beam_size),
                     vad_filter=True,
                     condition_on_previous_text=False,
@@ -123,4 +129,76 @@ class FasterWhisperSTT:
                 logger.exception("faster-whisper-Transkription fehlgeschlagen")
                 raise EngineError(f"Transkription fehlgeschlagen: {exc}") from exc
         return segments
+
+    # -- Spracherkennung -----------------------------------------------------
+    def detect_languages(self, wav_path: Path) -> dict[str, float]:
+        """Sprachwahrscheinlichkeiten über bis zu drei 30-s-Fenster.
+
+        Whisper liefert je Fenster den wahrscheinlichsten Code; pro Code wird das
+        Maximum über alle Fenster genommen. Fehler sind hier nie fatal – die
+        Transkription bleibt das Wichtigste.
+        """
+        try:
+            audio = load_mono_16k(Path(wav_path))
+        except ValueError as exc:
+            logger.warning("Spracherkennung: Audio nicht lesbar (%s)", exc)
+            return {}
+        if audio.size == 0:
+            return {}
+        model = self._load_model()
+        probabilities: dict[str, float] = {}
+        with self._transcribe_lock:
+            for chunk in self._language_windows(audio):
+                try:
+                    values = self._detect_window(model, chunk)
+                except Exception as exc:  # noqa: BLE001 - Erkennung ist optional
+                    logger.warning("Spracherkennung fehlgeschlagen: %s", exc)
+                    return probabilities
+                for code, probability in values.items():
+                    probabilities[code] = max(
+                        probabilities.get(code, 0.0), float(probability)
+                    )
+        return probabilities
+
+    @staticmethod
+    def _language_windows(audio: np.ndarray, window_seconds: int = 30) -> list[np.ndarray]:
+        """Anfang, Mitte und Ende der Aufnahme (max. 3 Fenster à 30 s)."""
+        window = window_seconds * 16_000
+        if audio.size <= window:
+            return [audio]
+        starts = [0, max(0, (audio.size - window) // 2), audio.size - window]
+        return [audio[start : start + window] for start in dict.fromkeys(starts)]
+
+    def _detect_window(self, model, chunk: np.ndarray) -> dict[str, float]:
+        detect = getattr(model, "detect_language", None)
+        if detect is not None:
+            try:
+                return self._unpack_detection(detect(audio=chunk, vad_filter=True))
+            except TypeError:
+                return self._unpack_detection(detect(chunk))
+        _segments, info = model.transcribe(
+            chunk,
+            language=None,
+            beam_size=1,
+            vad_filter=True,
+            condition_on_previous_text=False,
+        )
+        code = str(getattr(info, "language", "") or "")
+        probability = float(getattr(info, "language_probability", 0.0) or 0.0)
+        return {code: probability} if code else {}
+
+    @staticmethod
+    def _unpack_detection(result: object) -> dict[str, float]:
+        """Verschiedene Rückgabeformen von ``detect_language`` vereinheitlichen."""
+        if isinstance(result, dict):
+            return {str(code): float(value) for code, value in result.items()}
+        if isinstance(result, (tuple, list)):
+            if len(result) >= 3 and isinstance(result[2], (dict, list, tuple)):
+                entries = result[2]
+                if isinstance(entries, dict):
+                    return {str(code): float(value) for code, value in entries.items()}
+                return {str(code): float(probability) for code, probability in entries}
+            if len(result) >= 2 and isinstance(result[0], str):
+                return {str(result[0]): float(result[1])}
+        return {}
 

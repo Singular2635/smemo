@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from .. import repository as repo
 from ..audio import SAMPLE_RATE, pcm16_duration_ms
+from ..languages import normalize_language
 from ..storage import is_valid_session_id
 from .deps import context
 from .routes_sessions import session_detail
@@ -63,7 +64,7 @@ async def create_capture(request: Request, payload: CaptureCreate) -> dict:
         source="capture",
         capture_source=payload.source,
         live=payload.live,
-        language=payload.language.strip() or ctx.settings.whisper_language,
+        language=normalize_language(payload.language),
         speaker_count=payload.speakers,
     )
     session_id = session["id"]

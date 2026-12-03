@@ -11,6 +11,7 @@ Ablauf pro Session:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from dataclasses import dataclass
@@ -24,6 +25,7 @@ from ..audio import SAMPLE_RATE, build_wav_from_pcm, load_mono_16k, pcm16_durati
 from ..config import Settings
 from ..db import Database
 from ..engines import DiarizationTurn, EngineError, Engines, TranscriptSegment
+from ..languages import build_report, describe_report, normalize_language
 from ..storage import Storage
 from ..utils import utcnow_iso
 from .analysis import AnalysisService
@@ -110,7 +112,7 @@ class PipelineRunner:
         session = repo.get_session(self.db, session_id)
         if session is None:
             return
-        language = (session.get("language") or "").strip() or None
+        language = normalize_language(session.get("language") or "") or None
         speaker_hint = max(0, int(session.get("speaker_count") or 0))
         repo.add_event(self.db, session_id, "Pipeline gestartet.")
         repo.update_session(
@@ -177,6 +179,14 @@ class PipelineRunner:
         repo.update_session(
             self.db,
             session_id,
+            stage_message="Sprache wird erkannt ...",
+            progress=69,
+        )
+        await asyncio.to_thread(self._language_report, session_id, transcribed, language or "")
+
+        repo.update_session(
+            self.db,
+            session_id,
             status="diarizing",
             stage_message="Sprecher werden erkannt und zugeordnet ...",
             progress=70,
@@ -215,6 +225,55 @@ class PipelineRunner:
                 repo.add_event(
                     self.db, session_id, f"Auto-Analyse nicht gestartet: {exc}", "warning"
                 )
+
+    def _language_report(
+        self,
+        session_id: str,
+        transcribed: list[tuple[PreparedTrack, list[TranscriptSegment]]],
+        requested: str,
+    ) -> dict[str, Any]:
+        """Sprachen je Spur erkennen, Dialekt einschätzen und speichern.
+
+        Die Audio-Erkennung (Whisper) liefert Sprachwahrscheinlichkeiten; die
+        Mundart-Einschätzung (Deutsch vs. Schweizerdeutsch) läuft zusätzlich über
+        typische Wortmarker im Transkript. Fehler sind nie fatal.
+        """
+        probabilities: dict[str, float] = {}
+        per_track: dict[str, dict[str, float]] = {}
+        for item, segments in transcribed:
+            if not segments:
+                continue
+            role = str(item.track["role"])
+            try:
+                values = self.engines.stt.detect_languages(item.wav)
+            except Exception as exc:  # noqa: BLE001 - Erkennung ist optional
+                logger.warning("Spracherkennung (%s) fehlgeschlagen: %s", role, exc)
+                continue
+            if not values:
+                continue
+            per_track[role] = {str(code): float(value) for code, value in values.items()}
+            for code, value in per_track[role].items():
+                probabilities[code] = max(probabilities.get(code, 0.0), value)
+
+        texts = [segment.text for _item, segments in transcribed for segment in segments]
+        report = build_report(
+            requested=requested,
+            probabilities=probabilities,
+            texts=texts,
+            tracks=per_track,
+        )
+        detected = str(report.get("resolved") or "")
+        repo.update_session(
+            self.db,
+            session_id,
+            detected_language=detected,
+            language_report=json.dumps(report, ensure_ascii=False),
+        )
+        if detected:
+            repo.add_event(
+                self.db, session_id, f"Sprache erkannt: {describe_report(report)}"
+            )
+        return report
 
     def _prepare_tracks(self, session_id: str) -> list[PreparedTrack]:
         prepared: list[PreparedTrack] = []

@@ -58,6 +58,11 @@ Ausgänge und Anwendungen und bietet:
 * **Start / Pause / Stopp** inklusive Titel, Sprache, Sprecherzahl und Live-Vorschau,
 * helles/dunkles Design: `SMEMO_GUI_THEME=dark`.
 
+Sprache: „automatisch erkennen“ (Standard), Deutsch, **Schweizerdeutsch (Mundart)**,
+Englisch, Französisch, Italienisch, … `gsw` wird serverseitig auf Deutsch mit
+Mundart-Prompt abgebildet; die erkannte Sprache samt Dialekt-Einschätzung steht
+danach auf der Session-Seite.
+
 Beim Doppelklick-Start übernimmt `gui.cmd`/`gui.ps1` im Projektordner die Einrichtung
 (`.venv-client`, Backend, Token, optionales `proc-tap` für Programm-Audio).
 

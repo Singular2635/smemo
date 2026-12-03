@@ -38,21 +38,24 @@ from .recorder import Recorder, RecordOptions
 
 POLL_MS = 100
 PREVIEW_DELAY_MS = 350
-LANGUAGES = (
-    "automatisch",
-    "de",
-    "en",
-    "es",
-    "fr",
-    "it",
-    "nl",
-    "pl",
-    "pt",
-    "ru",
-    "tr",
-    "uk",
-    "zh",
+LANGUAGES: tuple[tuple[str, str], ...] = (
+    ("automatisch erkennen", ""),
+    ("Deutsch", "de"),
+    ("Schweizerdeutsch (Mundart)", "gsw"),
+    ("Englisch", "en"),
+    ("Französisch", "fr"),
+    ("Italienisch", "it"),
+    ("Spanisch", "es"),
+    ("Portugiesisch", "pt"),
+    ("Niederländisch", "nl"),
+    ("Polnisch", "pl"),
+    ("Türkisch", "tr"),
+    ("Russisch", "ru"),
+    ("Ukrainisch", "uk"),
+    ("Chinesisch", "zh"),
 )
+LANGUAGE_LABELS = tuple(label for label, _code in LANGUAGES)
+LANGUAGE_CODES = {label: code for label, code in LANGUAGES}
 MIC_DEFAULT_LABEL = "Standard-Mikrofon (automatisch)"
 SYSTEM_DEFAULT_LABEL = "Standard-Ausgang (Loopback, automatisch)"
 KIND_COLORS = {"mic": "#8b5cf6", "system": "#0ea5e9", "app": "#f59e0b"}
@@ -590,17 +593,17 @@ class SmemoGui:
 
         field_label("Titel")
         self.title_var = tk.StringVar(value="Aufnahme " + time.strftime("%Y-%m-%d %H:%M"))
-        ttk.Entry(row, textvariable=self.title_var, width=28).pack(side="left", padx=(0, 14))
+        ttk.Entry(row, textvariable=self.title_var, width=24).pack(side="left", padx=(0, 12))
 
         field_label("Sprache")
-        self.language_var = tk.StringVar(value=LANGUAGES[0])
+        self.language_var = tk.StringVar(value=LANGUAGE_LABELS[0])
         ttk.Combobox(
             row,
             textvariable=self.language_var,
-            values=LANGUAGES,
+            values=LANGUAGE_LABELS,
             state="readonly",
-            width=12,
-        ).pack(side="left", padx=(0, 14))
+            width=24,
+        ).pack(side="left", padx=(0, 12))
 
         field_label("Sprecher")
         self.speakers_var = tk.IntVar(value=0)
@@ -907,9 +910,7 @@ class SmemoGui:
 
         self._stop_preview()
         self._reset_levels()
-        language = self.language_var.get().strip()
-        if language == LANGUAGES[0]:
-            language = ""
+        language = LANGUAGE_CODES.get(self.language_var.get().strip(), "")
         try:
             speakers = max(0, int(self.speakers_var.get() or 0))
         except (tk.TclError, ValueError):

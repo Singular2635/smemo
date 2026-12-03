@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 from pathlib import Path
 from typing import Any
@@ -17,6 +18,7 @@ from .. import repository as repo
 from ..audio import SAMPLE_RATE, decode_to_wav16k, mix_audio_files
 from ..audio.decode import DecodeError
 from ..exporters import FORMATS, export_session
+from ..languages import label, normalize_language
 from ..profiles import remember_voice
 from ..security import store_upload, validate_upload_name
 from ..storage import is_valid_session_id
@@ -50,6 +52,20 @@ class SpeakerMerge(BaseModel):
 class ReprocessRequest(BaseModel):
     # Neue Vorgabe für die Sprecherzahl (0 = automatisch erkennen).
     speakers: int | None = Field(default=None, ge=0, le=20)
+    # Neue Sprachvorgabe (leer/„auto“ = automatisch erkennen, z. B. „gsw“).
+    language: str | None = Field(default=None, max_length=16)
+
+
+def _language_report(session: dict[str, Any]) -> dict[str, Any]:
+    """Sprachbericht aus der DB-Zeile als Dict (robust gegen alte Daten)."""
+    raw = session.get("language_report")
+    if isinstance(raw, dict):
+        return raw
+    try:
+        parsed = json.loads(raw or "")
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
 
 
 def _clamp_speakers(value: int) -> int:
@@ -86,6 +102,7 @@ def session_detail(request: Request, session_id: str) -> dict:
     tracks = repo.list_tracks(ctx.db, session_id)
     return {
         "session": session,
+        "language_report": _language_report(session),
         "tracks": [
             {
                 "id": track["id"],
@@ -126,7 +143,7 @@ async def create_session(
         title=(title or "").strip()[:200] or fallback_title,
         status="uploaded",
         source="upload",
-        language=(language or "").strip() or settings.whisper_language,
+        language=normalize_language(language),
         original_filename=display_name,
         speaker_count=_clamp_speakers(speakers),
     )
@@ -214,6 +231,16 @@ async def reprocess(
             session_id,
             "Sprecher-Vorgabe geändert: "
             + ("automatisch." if payload.speakers == 0 else f"{payload.speakers} Sprecher."),
+        )
+    if payload is not None and payload.language is not None:
+        normalized = normalize_language(payload.language)
+        repo.update_session(ctx.db, session_id, language=normalized)
+        repo.add_event(
+            ctx.db,
+            session_id,
+            "Sprache geändert: "
+            + (label(normalized) if normalized else "automatisch erkennen")
+            + ".",
         )
     repo.delete_segments(ctx.db, session_id)
     repo.update_session(
