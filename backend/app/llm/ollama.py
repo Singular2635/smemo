@@ -1,0 +1,105 @@
+"""Ollama-Client (``/api/tags`` und ``/api/chat``).
+
+Das Modell bleibt lokal: der Client spricht ausschließlich mit dem konfigurierten
+Ollama-Server (Default: Container ``smemo-ollama`` bzw. ``127.0.0.1:11434``).
+"""
+
+from __future__ import annotations
+
+import httpx
+
+from ..config import Settings
+from .base import ChatMessage, LLMError, LLMStatus
+from .guard import is_local_llm_url
+
+
+class OllamaClient:
+    name = "ollama"
+
+    def __init__(self, settings: Settings, client: httpx.AsyncClient | None = None) -> None:
+        self.settings = settings
+        self.base_url = settings.ollama_base_url
+        self._owns_client = client is None
+        self._client = client or httpx.AsyncClient(
+            base_url=self.base_url,
+            timeout=httpx.Timeout(settings.ollama_timeout_seconds, connect=10.0),
+            headers={"accept": "application/json"},
+        )
+
+    # -- intern --------------------------------------------------------------
+    def _guard(self) -> tuple[bool, str]:
+        return is_local_llm_url(self.base_url, allow_remote=self.settings.allow_remote_llm)
+
+    # -- Health/Modelle ------------------------------------------------------
+    async def list_models(self) -> list[str]:
+        response = await self._client.get("/api/tags")
+        response.raise_for_status()
+        payload = response.json()
+        models = payload.get("models") or []
+        return [str(entry.get("name", "")) for entry in models if entry.get("name")]
+
+    async def health(self) -> LLMStatus:
+        allowed, reason = self._guard()
+        if not allowed:
+            return LLMStatus(self.name, False, reason, [], self.settings.ollama_model)
+        try:
+            models = await self.list_models()
+        except httpx.HTTPError as exc:
+            return LLMStatus(
+                self.name,
+                False,
+                f"Ollama unter {self.base_url} nicht erreichbar ({exc.__class__.__name__}).",
+                [],
+                self.settings.ollama_model,
+            )
+        except ValueError as exc:
+            return LLMStatus(self.name, False, f"Ungültige Antwort von Ollama: {exc}", [], self.settings.ollama_model)
+
+        active = self.settings.ollama_model
+        if models and active not in models:
+            detail = f"Modell '{active}' fehlt – 'ollama pull {active}' ausführen."
+            return LLMStatus(self.name, True, detail, models, active)
+        return LLMStatus(self.name, True, f"{len(models)} lokale Modell(e) verfügbar.", models, active)
+
+    # -- Chat ----------------------------------------------------------------
+    async def chat(
+        self,
+        messages: list[ChatMessage],
+        *,
+        model: str | None = None,
+        temperature: float | None = None,
+        num_ctx: int | None = None,
+    ) -> str:
+        allowed, reason = self._guard()
+        if not allowed:
+            raise LLMError(reason)
+        payload = {
+            "model": model or self.settings.ollama_model,
+            "messages": [{"role": message.role, "content": message.content} for message in messages],
+            "stream": False,
+            "options": {
+                "temperature": (
+                    self.settings.ollama_temperature if temperature is None else temperature
+                ),
+                "num_ctx": self.settings.ollama_num_ctx if num_ctx is None else num_ctx,
+            },
+        }
+        try:
+            response = await self._client.post("/api/chat", json=payload)
+        except httpx.HTTPError as exc:
+            raise LLMError(f"Ollama nicht erreichbar: {exc.__class__.__name__}: {exc}") from exc
+        if response.status_code >= 400:
+            detail = response.text[:500].strip()
+            raise LLMError(f"Ollama-Fehler {response.status_code}: {detail}")
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise LLMError(f"Ungültige JSON-Antwort von Ollama: {exc}") from exc
+        content = (data.get("message") or {}).get("content", "")
+        if not content.strip():
+            raise LLMError("Ollama lieferte eine leere Antwort.")
+        return content.strip()
+
+    async def aclose(self) -> None:
+        if self._owns_client:
+            await self._client.aclose()

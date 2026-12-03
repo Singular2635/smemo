@@ -1,0 +1,177 @@
+"""SQLite-Persistenz (eine Datei, WAL, thread-lokale Verbindungen).
+
+Bewusst ohne ORM: das Schema ist klein, die Zugriffe sind einfache Queries und
+SQLite ist als „Local-First“-Store genau richtig für eine Einzelplatz-App.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import sqlite3
+import threading
+from collections.abc import Callable, Iterable, Sequence
+from pathlib import Path
+from typing import Any, TypeVar
+
+T = TypeVar("T")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS sessions (
+    id               TEXT PRIMARY KEY,
+    title            TEXT NOT NULL,
+    status           TEXT NOT NULL,
+    stage_message    TEXT NOT NULL DEFAULT '',
+    error            TEXT NOT NULL DEFAULT '',
+    language         TEXT NOT NULL DEFAULT '',
+    source           TEXT NOT NULL DEFAULT 'upload',
+    capture_source   TEXT NOT NULL DEFAULT '',
+    live             INTEGER NOT NULL DEFAULT 0,
+    duration_ms      INTEGER NOT NULL DEFAULT 0,
+    original_filename TEXT NOT NULL DEFAULT '',
+    diarization_used INTEGER NOT NULL DEFAULT 0,
+    created_at       TEXT NOT NULL,
+    updated_at       TEXT NOT NULL,
+    completed_at     TEXT
+);
+
+CREATE TABLE IF NOT EXISTS tracks (
+    id          TEXT PRIMARY KEY,
+    session_id  TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    role        TEXT NOT NULL,
+    position    INTEGER NOT NULL DEFAULT 0,
+    pcm_path    TEXT,
+    wav_path    TEXT,
+    sample_rate INTEGER NOT NULL DEFAULT 16000,
+    channels    INTEGER NOT NULL DEFAULT 1,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    chunk_seq   INTEGER NOT NULL DEFAULT 0,
+    created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tracks_session ON tracks(session_id);
+
+CREATE TABLE IF NOT EXISTS segments (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id    TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    track_id      TEXT NOT NULL,
+    start_ms      INTEGER NOT NULL,
+    end_ms        INTEGER NOT NULL,
+    text          TEXT NOT NULL,
+    speaker_key   TEXT NOT NULL DEFAULT '',
+    speaker_label TEXT NOT NULL DEFAULT '',
+    is_partial    INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_segments_session ON segments(session_id, start_ms);
+
+CREATE TABLE IF NOT EXISTS speaker_clusters (
+    id              TEXT PRIMARY KEY,
+    session_id      TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    track_id        TEXT NOT NULL,
+    cluster_key     TEXT NOT NULL,
+    label           TEXT NOT NULL,
+    profile_id      TEXT,
+    embedding_path  TEXT,
+    segment_count   INTEGER NOT NULL DEFAULT 0,
+    duration_ms     INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(session_id, track_id, cluster_key)
+);
+
+CREATE TABLE IF NOT EXISTS voice_profiles (
+    id             TEXT PRIMARY KEY,
+    name           TEXT NOT NULL,
+    embedding_path TEXT NOT NULL,
+    sample_seconds REAL NOT NULL DEFAULT 0,
+    created_at     TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS analyses (
+    id            TEXT PRIMARY KEY,
+    session_id    TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    template_key  TEXT NOT NULL,
+    title         TEXT NOT NULL DEFAULT '',
+    model         TEXT NOT NULL DEFAULT '',
+    status        TEXT NOT NULL DEFAULT 'running',
+    content       TEXT NOT NULL DEFAULT '',
+    error         TEXT NOT NULL DEFAULT '',
+    duration_ms   INTEGER NOT NULL DEFAULT 0,
+    created_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_analyses_session ON analyses(session_id, created_at);
+
+CREATE TABLE IF NOT EXISTS custom_prompts (
+    key         TEXT PRIMARY KEY,
+    title       TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    body        TEXT NOT NULL,
+    created_at  TEXT NOT NULL
+);
+
+
+
+CREATE TABLE IF NOT EXISTS events (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    level      TEXT NOT NULL DEFAULT 'info',
+    message    TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_events_session ON events(session_id, id);
+"""
+
+
+class Database:
+    """Dünner Wrapper um sqlite3 mit pro Thread eigener Verbindung."""
+
+    def __init__(self, path: Path | str) -> None:
+        self.path = Path(path)
+        self._local = threading.local()
+
+    # -- Verbindung ----------------------------------------------------------
+    def connection(self) -> sqlite3.Connection:
+        conn: sqlite3.Connection | None = getattr(self._local, "connection", None)
+        if conn is None:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(self.path), timeout=30.0)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("PRAGMA busy_timeout=30000")
+            self._local.connection = conn
+        return conn
+
+    def close(self) -> None:
+        conn: sqlite3.Connection | None = getattr(self._local, "connection", None)
+        if conn is not None:
+            conn.close()
+            self._local.connection = None
+
+    # -- Queries -------------------------------------------------------------
+    def execute(self, sql: str, params: Sequence[Any] = ()) -> int:
+        conn = self.connection()
+        with conn:
+            cursor = conn.execute(sql, params)
+            return int(cursor.lastrowid or 0)
+
+    def execute_many(self, sql: str, rows: Iterable[Sequence[Any]]) -> None:
+        conn = self.connection()
+        with conn:
+            conn.executemany(sql, list(rows))
+
+    def query(self, sql: str, params: Sequence[Any] = ()) -> list[dict[str, Any]]:
+        cursor = self.connection().execute(sql, params)
+        return [dict(row) for row in cursor.fetchall()]
+
+    def query_one(self, sql: str, params: Sequence[Any] = ()) -> dict[str, Any] | None:
+        row = self.connection().execute(sql, params).fetchone()
+        return dict(row) if row is not None else None
+
+    def init_schema(self) -> None:
+        conn = self.connection()
+        with conn:
+            conn.executescript(SCHEMA)
+
+    # -- Async-Brücke --------------------------------------------------------
+    async def run(self, func: Callable[..., T], *args: Any, **kwargs: Any) -> T:
+        """Führt eine synchrone DB-Funktion im Threadpool aus (Event-Loop bleibt frei)."""
+        return await asyncio.to_thread(func, *args, **kwargs)
+

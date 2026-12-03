@@ -1,0 +1,51 @@
+{% extends "base.html" %}
+{% block title %}Aufnahmen – Smemo{% endblock %}
+{% block scripts %}<script src="/static/page-index.js" defer></script>{% endblock %}
+
+{% block content %}
+<section class="panel">
+  <h1>Aufnahme hochladen</h1>
+  <p class="muted">
+    WAV, MP3, M4A, FLAC, OGG, WebM oder MP4. Die Datei wird lokal nach 16 kHz mono
+    konvertiert, transkribiert und – wenn Modelle vorhanden sind – Sprecher:innen zugeordnet.
+  </p>
+
+  <form id="upload-form" class="form" autocomplete="off">
+    <div class="dropzone" id="dropzone" tabindex="0" role="button">
+      <input type="file" id="file-input" name="file" accept="audio/*,.m4a,.mp3,.wav,.flac,.ogg,.webm,.mp4" hidden />
+      <p class="dropzone-title">Datei hierher ziehen oder klicken</p>
+      <p class="muted" id="file-label">keine Datei ausgewählt</p>
+    </div>
+    <div class="grid-3">
+      <label>Titel
+        <input type="text" id="title-input" name="title" placeholder="z. B. Weekly Sync" maxlength="200" />
+      </label>
+      <label>Sprache
+        <select id="language-input" name="language">
+          <option value="">automatisch</option>
+          <option value="de">Deutsch</option>
+          <option value="en">Englisch</option>
+          <option value="fr">Französisch</option>
+          <option value="es">Spanisch</option>
+          <option value="it">Italienisch</option>
+        </select>
+      </label>
+      <label class="checkbox-label">
+        <input type="checkbox" id="auto-analyze-input" name="auto_analyze" />
+        Automatisch auswerten
+      </label>
+    </div>
+    <button type="submit" class="button primary" id="upload-button">Hochladen &amp; transkribieren</button>
+  </form>
+</section>
+
+<section class="panel">
+  <div class="panel-head">
+    <h2>Aufnahmen</h2>
+    <button type="button" class="button ghost" id="refresh-button">Aktualisieren</button>
+  </div>
+  <div id="session-table" class="table-wrap">
+    <p class="muted">Lade Aufnahmen …</p>
+  </div>
+</section>
+{% endblock %}

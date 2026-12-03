@@ -1,0 +1,415 @@
+"""DB-Repository: alle SQL-Zugriffe an einer Stelle (sync, im Threadpool genutzt)."""
+
+from __future__ import annotations
+
+import uuid
+from typing import Any
+
+from .db import Database
+from .utils import utcnow_iso
+
+SESSION_FIELDS = {
+    "title",
+    "status",
+    "stage_message",
+    "error",
+    "language",
+    "duration_ms",
+    "diarization_used",
+    "completed_at",
+    "live",
+    "original_filename",
+    "capture_source",
+}
+
+TRACK_FIELDS = {"role", "position", "pcm_path", "wav_path", "duration_ms", "chunk_seq"}
+
+
+def new_id() -> str:
+    return uuid.uuid4().hex
+
+
+# --- Sessions ---------------------------------------------------------------
+def create_session(
+    db: Database,
+    *,
+    title: str,
+    status: str,
+    source: str,
+    session_id: str | None = None,
+    language: str = "",
+    capture_source: str = "",
+    live: bool = False,
+    original_filename: str = "",
+) -> dict[str, Any]:
+    now = utcnow_iso()
+    identifier = session_id or new_id()
+    db.execute(
+        """
+        INSERT INTO sessions (id, title, status, stage_message, error, language, source,
+                              capture_source, live, duration_ms, original_filename,
+                              diarization_used, created_at, updated_at)
+        VALUES (?, ?, ?, '', '', ?, ?, ?, ?, 0, ?, 0, ?, ?)
+        """,
+        (
+            identifier,
+            title,
+            status,
+            language,
+            source,
+            capture_source,
+            int(bool(live)),
+            original_filename,
+            now,
+            now,
+        ),
+    )
+    return get_session(db, identifier) or {}
+
+
+def get_session(db: Database, session_id: str) -> dict[str, Any] | None:
+    return db.query_one("SELECT * FROM sessions WHERE id = ?", (session_id,))
+
+
+def list_sessions(db: Database, limit: int = 200) -> list[dict[str, Any]]:
+    return db.query(
+        """
+        SELECT s.*,
+               (SELECT COUNT(*) FROM segments g WHERE g.session_id = s.id AND g.is_partial = 0) AS segment_count,
+               (SELECT COUNT(*) FROM analyses a WHERE a.session_id = s.id) AS analysis_count
+        FROM sessions s
+        ORDER BY s.created_at DESC
+        LIMIT ?
+        """,
+        (limit,),
+    )
+
+
+def update_session(db: Database, session_id: str, **fields: Any) -> None:
+    updates = {key: value for key, value in fields.items() if key in SESSION_FIELDS}
+    if not updates:
+        return
+    updates["updated_at"] = utcnow_iso()
+    assignments = ", ".join(f"{key} = ?" for key in updates)
+    db.execute(
+        f"UPDATE sessions SET {assignments} WHERE id = ?",
+        (*updates.values(), session_id),
+    )
+
+
+def delete_session(db: Database, session_id: str) -> None:
+    db.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+
+
+# --- Tracks -----------------------------------------------------------------
+def add_track(
+    db: Database,
+    *,
+    session_id: str,
+    role: str,
+    position: int,
+    pcm_path: str | None = None,
+    wav_path: str | None = None,
+    sample_rate: int = 16_000,
+    channels: int = 1,
+    duration_ms: int = 0,
+    track_id: str | None = None,
+) -> dict[str, Any]:
+    identifier = track_id or new_id()
+    db.execute(
+        """
+        INSERT INTO tracks (id, session_id, role, position, pcm_path, wav_path,
+                            sample_rate, channels, duration_ms, chunk_seq, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+        """,
+        (
+            identifier,
+            session_id,
+            role,
+            position,
+            pcm_path,
+            wav_path,
+            sample_rate,
+            channels,
+            duration_ms,
+            utcnow_iso(),
+        ),
+    )
+    return db.query_one("SELECT * FROM tracks WHERE id = ?", (identifier,)) or {}
+
+
+def list_tracks(db: Database, session_id: str) -> list[dict[str, Any]]:
+    return db.query(
+        "SELECT * FROM tracks WHERE session_id = ? ORDER BY position, created_at",
+        (session_id,),
+    )
+
+
+def get_track(db: Database, track_id: str) -> dict[str, Any] | None:
+    return db.query_one("SELECT * FROM tracks WHERE id = ?", (track_id,))
+
+
+def update_track(db: Database, track_id: str, **fields: Any) -> None:
+    updates = {key: value for key, value in fields.items() if key in TRACK_FIELDS}
+    if not updates:
+        return
+    assignments = ", ".join(f"{key} = ?" for key in updates)
+    db.execute(f"UPDATE tracks SET {assignments} WHERE id = ?", (*updates.values(), track_id))
+
+
+
+# --- Segmente ---------------------------------------------------------------
+def delete_segments(db: Database, session_id: str, *, partial_only: bool = False) -> None:
+    if partial_only:
+        db.execute("DELETE FROM segments WHERE session_id = ? AND is_partial = 1", (session_id,))
+    else:
+        db.execute("DELETE FROM segments WHERE session_id = ?", (session_id,))
+
+
+def insert_segments(db: Database, session_id: str, rows: list[dict[str, Any]]) -> None:
+    if not rows:
+        return
+    db.execute_many(
+        """
+        INSERT INTO segments (session_id, track_id, start_ms, end_ms, text,
+                              speaker_key, speaker_label, is_partial)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        [
+            (
+                session_id,
+                row["track_id"],
+                int(row["start_ms"]),
+                int(row["end_ms"]),
+                row["text"],
+                row.get("speaker_key", ""),
+                row.get("speaker_label", ""),
+                int(bool(row.get("is_partial", False))),
+            )
+            for row in rows
+        ],
+    )
+
+
+def list_segments(
+    db: Database,
+    session_id: str,
+    *,
+    include_partial: bool = False,
+) -> list[dict[str, Any]]:
+    condition = "" if include_partial else " AND is_partial = 0"
+    return db.query(
+        f"SELECT * FROM segments WHERE session_id = ?{condition} ORDER BY start_ms, end_ms",
+        (session_id,),
+    )
+
+
+# --- Sprecher-Cluster -------------------------------------------------------
+def upsert_cluster(
+    db: Database,
+    *,
+    session_id: str,
+    track_id: str,
+    cluster_key: str,
+    label: str,
+    profile_id: str | None = None,
+    embedding_path: str | None = None,
+    segment_count: int = 0,
+    duration_ms: int = 0,
+) -> str:
+    existing = db.query_one(
+        "SELECT id FROM speaker_clusters WHERE session_id = ? AND track_id = ? AND cluster_key = ?",
+        (session_id, track_id, cluster_key),
+    )
+    if existing:
+        db.execute(
+            """
+            UPDATE speaker_clusters
+               SET label = ?, profile_id = ?, embedding_path = ?,
+                   segment_count = ?, duration_ms = ?
+             WHERE id = ?
+            """,
+            (label, profile_id, embedding_path, segment_count, duration_ms, existing["id"]),
+        )
+        return str(existing["id"])
+    identifier = new_id()
+    db.execute(
+        """
+        INSERT INTO speaker_clusters (id, session_id, track_id, cluster_key, label,
+                                      profile_id, embedding_path, segment_count, duration_ms)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            identifier,
+            session_id,
+            track_id,
+            cluster_key,
+            label,
+            profile_id,
+            embedding_path,
+            segment_count,
+            duration_ms,
+        ),
+    )
+    return identifier
+
+
+def list_clusters(db: Database, session_id: str) -> list[dict[str, Any]]:
+    return db.query(
+        "SELECT * FROM speaker_clusters WHERE session_id = ? ORDER BY track_id, cluster_key",
+        (session_id,),
+    )
+
+
+def get_cluster(db: Database, cluster_id: str) -> dict[str, Any] | None:
+    return db.query_one("SELECT * FROM speaker_clusters WHERE id = ?", (cluster_id,))
+
+
+def update_cluster(
+    db: Database,
+    cluster_id: str,
+    *,
+    label: str | None = None,
+    profile_id: str | None = None,
+) -> None:
+    cluster = get_cluster(db, cluster_id)
+    if cluster is None:
+        return
+    new_label = cluster["label"] if label is None else label
+    new_profile = cluster["profile_id"] if profile_id is None else profile_id
+    db.execute(
+        "UPDATE speaker_clusters SET label = ?, profile_id = ? WHERE id = ?",
+        (new_label, new_profile, cluster_id),
+    )
+    db.execute(
+        "UPDATE segments SET speaker_label = ? WHERE session_id = ? AND track_id = ? AND speaker_key = ?",
+        (new_label, cluster["session_id"], cluster["track_id"], cluster["cluster_key"]),
+    )
+
+
+# --- Voice-Profile ----------------------------------------------------------
+def add_profile(
+    db: Database,
+    *,
+    name: str,
+    embedding_path: str,
+    sample_seconds: float = 0.0,
+) -> dict[str, Any]:
+    identifier = new_id()
+    db.execute(
+        """
+        INSERT INTO voice_profiles (id, name, embedding_path, sample_seconds, created_at)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        (identifier, name, embedding_path, float(sample_seconds), utcnow_iso()),
+    )
+    return db.query_one("SELECT * FROM voice_profiles WHERE id = ?", (identifier,)) or {}
+
+
+def list_profiles(db: Database) -> list[dict[str, Any]]:
+    return db.query("SELECT * FROM voice_profiles ORDER BY created_at DESC")
+
+
+def get_profile(db: Database, profile_id: str) -> dict[str, Any] | None:
+    return db.query_one("SELECT * FROM voice_profiles WHERE id = ?", (profile_id,))
+
+
+def delete_profile(db: Database, profile_id: str) -> None:
+    db.execute("DELETE FROM voice_profiles WHERE id = ?", (profile_id,))
+    db.execute("UPDATE speaker_clusters SET profile_id = NULL WHERE profile_id = ?", (profile_id,))
+
+
+# --- Analysen ---------------------------------------------------------------
+def create_analysis(
+    db: Database,
+    *,
+    session_id: str,
+    template_key: str,
+    title: str,
+    model: str,
+) -> dict[str, Any]:
+    identifier = new_id()
+    db.execute(
+        """
+        INSERT INTO analyses (id, session_id, template_key, title, model, status,
+                              content, error, duration_ms, created_at)
+        VALUES (?, ?, ?, ?, ?, 'running', '', '', 0, ?)
+        """,
+        (identifier, session_id, template_key, title, model, utcnow_iso()),
+    )
+    return get_analysis(db, identifier) or {}
+
+
+def get_analysis(db: Database, analysis_id: str) -> dict[str, Any] | None:
+    return db.query_one("SELECT * FROM analyses WHERE id = ?", (analysis_id,))
+
+
+def list_analyses(db: Database, session_id: str) -> list[dict[str, Any]]:
+    return db.query(
+        "SELECT * FROM analyses WHERE session_id = ? ORDER BY created_at",
+        (session_id,),
+    )
+
+
+def finish_analysis(
+    db: Database,
+    analysis_id: str,
+    *,
+    status: str,
+    content: str = "",
+    error: str = "",
+    duration_ms: int = 0,
+) -> None:
+    db.execute(
+        "UPDATE analyses SET status = ?, content = ?, error = ?, duration_ms = ? WHERE id = ?",
+        (status, content, error, int(duration_ms), analysis_id),
+    )
+
+
+def delete_analysis(db: Database, analysis_id: str) -> None:
+    db.execute("DELETE FROM analyses WHERE id = ?", (analysis_id,))
+
+
+# --- Events (Statusverlauf für UI/Diagnose) ---------------------------------
+def add_event(db: Database, session_id: str, message: str, level: str = "info") -> None:
+    db.execute(
+        "INSERT INTO events (session_id, level, message, created_at) VALUES (?, ?, ?, ?)",
+        (session_id, level, message[:2000], utcnow_iso()),
+    )
+
+
+def list_events(db: Database, session_id: str, limit: int = 100) -> list[dict[str, Any]]:
+    return db.query(
+        "SELECT * FROM events WHERE session_id = ? ORDER BY id DESC LIMIT ?",
+        (session_id, limit),
+    )
+
+
+# --- Benutzerdefinierte Prompt-Templates ------------------------------------
+def create_custom_prompt(
+    db: Database,
+    *,
+    key: str,
+    title: str,
+    description: str,
+    body: str,
+) -> None:
+    db.execute(
+        """
+        INSERT INTO custom_prompts (key, title, description, body, created_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET
+            title = excluded.title,
+            description = excluded.description,
+            body = excluded.body
+        """,
+        (key, title, description, body, utcnow_iso()),
+    )
+
+
+def list_custom_prompts(db: Database) -> list[dict[str, Any]]:
+    return db.query("SELECT * FROM custom_prompts ORDER BY key")
+
+
+def delete_custom_prompt(db: Database, key: str) -> None:
+    db.execute("DELETE FROM custom_prompts WHERE key = ?", (key,))

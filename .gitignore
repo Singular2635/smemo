@@ -1,0 +1,30 @@
+# --- runtime data (never commit) -------------------------------------------
+data/
+models/
+recordings/
+
+# --- secrets ---------------------------------------------------------------
+.env
+*.secret
+*.token
+
+# --- python ----------------------------------------------------------------
+.venv/
+.venv-client/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/
+
+# --- editors / os ----------------------------------------------------------
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.log
+_probe*
+_setup*

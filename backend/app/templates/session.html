@@ -1,0 +1,59 @@
+{% extends "base.html" %}
+{% block title %}Aufnahme – Smemo{% endblock %}
+{% block scripts %}<script src="/static/page-session.js" defer></script>{% endblock %}
+
+{% block content %}
+<div id="session-root" data-session-id="{{ session_id }}">
+  <section class="panel">
+    <div class="panel-head">
+      <h1 id="session-title">Aufnahme</h1>
+      <div class="row">
+        <span class="badge" id="session-status">…</span>
+        <button type="button" class="button ghost" id="reprocess-button">Neu verarbeiten</button>
+        <button type="button" class="button danger" id="delete-button">Löschen</button>
+      </div>
+    </div>
+    <p class="muted" id="session-meta"></p>
+    <p class="status-line hidden" id="stage-line"></p>
+    <p class="error-line hidden" id="error-line"></p>
+
+    <audio id="audio-player" class="audio-player" controls preload="none"></audio>
+
+    <div class="row wrap" id="export-bar">
+      <span class="muted">Export:</span>
+      <a class="button ghost" data-format="markdown" href="#">Markdown</a>
+      <a class="button ghost" data-format="text" href="#">TXT</a>
+      <a class="button ghost" data-format="json" href="#">JSON</a>
+      <a class="button ghost" data-format="srt" href="#">SRT</a>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>Speaker</h2>
+    <div id="speaker-list" class="speaker-list"><p class="muted">Keine Sprecher erkannt.</p></div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <h2>Transkript</h2>
+      <span class="muted" id="segment-count"></span>
+    </div>
+    <div id="transcript" class="transcript"><p class="muted">Lade Transkript …</p></div>
+  </section>
+
+  <section class="panel">
+    <h2>KI-Auswertung</h2>
+    <form id="analysis-form" class="row wrap">
+      <select id="analysis-template"></select>
+      <button type="submit" class="button primary" id="analysis-button">Auswerten</button>
+      <span class="muted" id="analysis-hint"></span>
+    </form>
+    <div id="analysis-list" class="analysis-list"></div>
+  </section>
+
+  <section class="panel">
+    <h2>Verlauf</h2>
+    <ul id="event-list" class="event-list"><li class="muted">keine Ereignisse</li></ul>
+  </section>
+</div>
+{% endblock %}

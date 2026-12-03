@@ -1,0 +1,134 @@
+# Architektur
+
+## 1. Überblick
+
+```
+┌───────────────────────────── Host (Windows/macOS/Linux) ─────────────────────────────┐
+│                                                                                      │
+│  Browser  ─────────┐                                                                 │
+│                    ├─ HTTP 127.0.0.1:8080 ──►  smemo-api (Docker, FastAPI)           │
+│  smemo-client ─────┘                              │            │                      │
+│  (nativ, Python)                                  │            └─ HTTP ──► smemo-ollama│
+│   Mikrofon/WASAPI-Loopback                        │                        (Docker)   │
+│                                                   ▼                                  │
+│                                        data/  (Bind-Mount)                           │
+│                                        ├─ smemo.sqlite3                              │
+│                                        ├─ raw/<session>/*.pcm, upload.<ext>          │
+│                                        ├─ work/<session>/*.wav (16 kHz mono)         │
+│                                        ├─ exports/, profiles/*.npy, tmp/             │
+│                                        └─ …                                          │
+│                                        models/ (Volume): whisper/, sherpa/            │
+└──────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+**Warum diese Aufteilung?**
+
+* Docker gibt reproduzierbare Abhängigkeiten (ffmpeg, Python, ONNX-Runtimes) und
+  isoliert das Backend (non-root, read-only FS, `no-new-privileges`).
+* **Systemaudio** ist aus Containern nicht erreichbar (Docker Desktop läuft in WSL2
+  ohne Audio-Geräte). Also übernimmt ein **nativer Client** Aufnahme und Chunk-Upload.
+* Ollama als eigener Container (offizielles Image) auf `127.0.0.1:11434`; das Backend
+  spricht intern `http://ollama:11434` (Compose-Netz), nach außen ist nur localhost offen.
+
+## 2. Komponenten
+
+| Komponente | Ort | Verantwortung |
+|---|---|---|
+| API/UI | `backend/app` | REST-API, Server-gerenderte Seiten, Orchestrierung, Storage, Exporte |
+| Pipeline | `backend/app/pipeline` | STT → Diarization → Speaker-Mapping → LLM-Auswertung |
+| Engines | `backend/app/engines` | `STTEngine`, `DiarizationEngine`, `SpeakerEmbeddingEngine` + Registry |
+| LLM | `backend/app/llm` | `LLMClient`-Protokoll, Ollama-Client, Local-Only-Guard |
+| Exporte | `backend/app/exporters` | Markdown/TXT/JSON/SRT, Registry-basiert |
+| Prompts | `backend/app/prompts/*.md` | Datei-basierte Templates + DB-Custom-Prompts |
+| Client | `client/smemo_client` | Aufnahme-Backends (`soundcard`, `sounddevice`, `file`), Chunk-Upload, CLI |
+| Daten | `data/` | SQLite + Dateien (klare Trennung Roh/Verarbeitet/Export/Profile) |
+
+## 3. Datenfluss
+
+### A) Datei-Upload
+
+1. `POST /api/sessions` (multipart) → Endungs-Allowlist **und** Magic-Byte-Sniffing,
+   Größenlimit, Ablage unter generiertem Namen (`raw/<id>/upload.<ext>`).
+2. Dekodierung nach `work/<id>/<track>.wav` (16 kHz mono) mit ffmpeg, Fallback
+   `soundfile`/`wave` (Testbetrieb ohne ffmpeg).
+3. Session-Status `queued` → Pipeline-Task startet.
+
+### B) Live-Aufnahme (Client)
+
+1. Client: `POST /api/capture/sessions` mit `source=mic|system|mixed|split`.
+   Backend legt Session (`status=capturing`) und eine Spur je Quelle an.
+2. Client streamt PCM: `POST /api/capture/sessions/{id}/chunks?track=&seq=`
+   (int16 LE, mono, 16 kHz, 5-s-Chunks). Das Backend hängt an `raw/<id>/<track>.pcm` an,
+   prüft die Sequenznummer (409 bei Lücke/Duplikat) und berechnet die Dauer.
+3. Optional `live=true`: jeder Chunk wird zusätzlich als Vorschau transkribiert
+   (`segments.is_partial=1`), damit die UI mitschreibt.
+4. `POST .../finish` → Status `queued`, Pipeline baut aus den PCM-Dateien WAVs und startet
+   die vollständige Verarbeitung (Vorschau-Segmente werden ersetzt).
+
+### C) Pipeline (pro Session)
+
+```
+preparing → transcribing → diarizing → completed
+                │              │
+                │              ├── Diarization je „fremder“ Spur (system/mixed/upload)
+                │              ├── Cluster-Embeddings + Abgleich mit Voice-Profilen
+                │              └── Segmente mit Sprecher-Label speichern
+                └── STT je Spur (Mikrofon-Spur = „Ich“, keine Diarization nötig)
+```
+
+Fehler werden als `status=failed` + `error` + Event gespeichert (kein stiller Abbruch).
+Beim Start markiert das Backend unterbrochene Jobs als `failed` (keine Zombie-Sessions).
+
+### D) LLM-Auswertung
+
+`POST /api/sessions/{id}/analyses {template_key}` → Prompt wird aus dem Template gebaut
+(`{{transcript}}`, `{{title}}`, `{{date}}`, `{{duration}}`, `{{participants}}`,
+`{{language}}`), an `POST /api/chat` von Ollama geschickt (`stream=false`) und als
+`analyses`-Zeile gespeichert. Die UI pollt den Status.
+
+## 4. Sprechererkennung (Diarization + Mapping)
+
+1. **Segmentierung** mit `pyannote-segmentation-3.0` (sherpa-onnx, ONNX, öffentlich).
+2. **Clustering** über `3dspeaker`-ERes2Net-Embeddings (`FastClusteringConfig`).
+3. **Mapping auf Transkript**: Segment ↔ Turn mit maximaler zeitlicher Überlappung
+   (`pipeline/speakers.py`); kleine Lücken werden zusammengefasst.
+4. **Voice-Profile**: Für jeden Cluster wird aus den längsten Segmenten ein Embedding
+   berechnet (max. 3 × 6 s) und gegen gespeicherte Profile per Cosine-Similarity geprüft
+   (Schwelle `SMEMO_SPEAKER_MATCH_THRESHOLD`). Treffer → Name statt „Sprecher N“.
+5. **Enrollment**: Profil aus einer Audiodatei (`POST /api/profiles`) oder direkt aus einem
+   erkannten Sprecher (`POST /api/sessions/{id}/speakers/{cluster}/enroll`).
+
+Ohne Modelle (`SMEMO_DIARIZATION_ENGINE=none`) oder bei nicht-sprachlichem Audio
+liefert die Pipeline weiterhin ein Transkript mit einem Sammel-Sprecher.
+
+## 5. Erweiterungspunkte
+
+| Erweiterung | Vorgehen |
+|---|---|
+| Neue STT-Engine | `engines/stt_*.py` mit `STTEngine`-Protokoll + Alias in `engines/__init__.py` |
+| Neue Diarization | `engines/diar_*.py` + Alias; Fallback `none` bleibt verfügbar |
+| Neues LLM-Backend | `llm/<name>.py` mit `LLMClient` + Eintrag in `llm.LLM_ALIASES` |
+| Neues Exportformat | Funktion in `exporters/formats.py` + Eintrag in `EXPORTERS`/`FORMATS` |
+| Neuer Prompt | `backend/app/prompts/<name>.md` (Datei) oder UI (DB) |
+| Neue Audioquelle | Client-Backend in `capture/` implementieren + `BACKENDS`-Eintrag |
+
+## 6. Technische Entscheidungen
+
+* **SQLite statt Server-DB**: Einzelplatz, ACID, keine Installation; WAL-Modus erlaubt
+  parallele Reads während der Pipeline-Schreibvorgänge.
+* **Kein Frontend-Build**: Jinja2 + Vanilla-JS; kein Node im Backend-Image nötig,
+  CSP-freundlich (keine Inline-Skripte/-Styles).
+* **16 kHz mono float32** als internes Format: kleinster gemeinsamer Nenner von
+  faster-whisper und sherpa-onnx.
+* **Ein Worker**: Pipeline läuft serialisiert (ein `asyncio.Lock`), damit CPU-Modelle
+  nicht parallel um Kerne konkurrieren. Horizontale Skalierung ist bewusst nicht Teil
+  des Prototyps.
+* **PCM-Chunks statt WAV-Uploads** im Live-Betrieb: kein Container-Header-Handling,
+  einfache Sequenzprüfung, jederzeit lokal rekonstruierbar.
+* **numpy-Array statt Dateipfad an faster-whisper**: faster-whisper dekodiert Pfade
+  intern mit PyAV; PyAV ≥ 19 hat den Parameter `metadata_errors` entfernt, den
+  faster-whisper 1.2.x noch übergibt (`TypeError: open() got an unexpected keyword
+  argument 'metadata_errors'`). Deshalb dekodiert Smemo selbst zu 16 kHz mono und
+  übergibt ein `float32`-Array – PyAV ist damit nicht im Hot-Path. Zusätzlich ist
+  `av>=11,<14` gepinnt (siehe `backend/requirements.txt`).
+

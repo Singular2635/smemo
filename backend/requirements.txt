@@ -1,0 +1,17 @@
+fastapi>=0.115,<1.0
+uvicorn[standard]>=0.30,<1.0
+jinja2>=3.1,<4.0
+python-multipart>=0.0.9
+pydantic>=2.7,<3.0
+pydantic-settings>=2.3,<3.0
+httpx>=0.27,<1.0
+numpy>=1.26,<3.0
+soundfile>=0.12,<1.0
+faster-whisper>=1.0,<1.3
+# PyAV dekodiert Dateien/Streams für faster-whisper. Ab PyAV 19 wurde der
+# Parameter `metadata_errors` entfernt, den faster-whisper 1.2.x noch übergibt
+# (TypeError: open() got an unexpected keyword argument 'metadata_errors').
+# Smemo übergibt zwar numpy-Arrays (PyAV-frei), der Pin schützt aber den
+# Datei-Pfad und andere Aufrufer.
+av>=11,<14
+sherpa-onnx>=1.10,<2.0

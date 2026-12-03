@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="de">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{% block title %}Smemo{% endblock %}</title>
+    <link rel="stylesheet" href="/static/app.css" />
+    <script src="/static/app.js" defer></script>
+    {% block scripts %}{% endblock %}
+  </head>
+  <body data-page="{{ page }}">
+    <header class="topbar">
+      <a class="brand" href="/">Smemo<span class="brand-dot">·</span><small>lokal</small></a>
+      <nav class="nav">
+        <a href="/" class="nav-link">Aufnahmen</a>
+        <a href="/capture" class="nav-link">Aufnehmen</a>
+        <a href="/settings" class="nav-link">Einstellungen</a>
+      </nav>
+      <div class="topbar-right">
+        {% if mock_pipeline %}<span class="badge badge-warn" title="Mock-Modus aktiv">Demo</span>{% endif %}
+        <span class="badge" id="status-badge">bereit</span>
+        <a href="/login" class="nav-link hidden" id="login-link">Anmelden</a>
+      </div>
+    </header>
+
+    <main class="container">
+      {% block content %}{% endblock %}
+    </main>
+
+    <footer class="footer">
+      <span>Smemo {{ app_version }} · alle Daten bleiben auf diesem Rechner</span>
+      <a href="/settings">Systemstatus</a>
+    </footer>
+
+    <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
+  </body>
+</html>

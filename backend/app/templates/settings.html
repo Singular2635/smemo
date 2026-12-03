@@ -1,0 +1,67 @@
+{% extends "base.html" %}
+{% block title %}Einstellungen – Smemo{% endblock %}
+{% block scripts %}<script src="/static/page-settings.js" defer></script>{% endblock %}
+
+{% block content %}
+<section class="panel">
+  <div class="panel-head">
+    <h1>Systemstatus</h1>
+    <button type="button" class="button ghost" id="info-refresh">Aktualisieren</button>
+  </div>
+  <div id="engine-list" class="status-grid"><p class="muted">Lade Status …</p></div>
+  <details class="details">
+    <summary>Konfiguration (aus Umgebungsvariablen)</summary>
+    <pre id="config-dump" class="codeblock">…</pre>
+  </details>
+</section>
+
+<section class="panel">
+  <h2>Stimmprofile</h2>
+  <p class="muted">
+    Ein Profil ist ein Sprecher-Embedding deiner Stimme. Erkannte Sprecher:innen werden
+    automatisch zugeordnet, wenn die Ähnlichkeit über der Schwelle liegt.
+  </p>
+  <form id="profile-form" class="form">
+    <div class="grid-3">
+      <label>Name
+        <input type="text" id="profile-name" maxlength="80" placeholder="z. B. Alex" />
+      </label>
+      <label>Sprachprobe (3–20 s)
+        <input type="file" id="profile-file" accept="audio/*,.wav,.mp3,.m4a,.flac,.ogg" />
+      </label>
+      <label class="checkbox-label">
+        <span>&nbsp;</span>
+        <button type="submit" class="button primary" id="profile-button">Profil anlegen</button>
+      </label>
+    </div>
+  </form>
+  <div id="profile-list" class="table-wrap"><p class="muted">Keine Profile.</p></div>
+</section>
+
+<section class="panel">
+  <h2>Prompt-Templates</h2>
+  <p class="muted">
+    Builtin-Templates liegen als <code>.md</code> in <code>backend/app/prompts</code>.
+    Eigene Templates kannst du hier anlegen – sie brauchen den Platzhalter
+    <code>{{ '{{transcript}}' }}</code>.
+  </p>
+  <form id="prompt-form" class="form">
+    <div class="grid-3">
+      <label>Key
+        <input type="text" id="prompt-key" maxlength="40" placeholder="z. B. marketing_review" />
+      </label>
+      <label>Titel
+        <input type="text" id="prompt-title" maxlength="120" placeholder="Marketing Review" />
+      </label>
+      <label>Beschreibung
+        <input type="text" id="prompt-description" maxlength="300" placeholder="optional" />
+      </label>
+    </div>
+    <label>Prompt
+      <textarea id="prompt-body" class="codearea" rows="8"></textarea>
+    </label>
+    <button type="submit" class="button primary" id="prompt-button">Template speichern</button>
+  </form>
+  <div id="prompt-list" class="table-wrap"><p class="muted">Lade Templates …</p></div>
+</section>
+{% endblock %}
