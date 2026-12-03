@@ -12,6 +12,7 @@ SESSION_FIELDS = {
     "title",
     "status",
     "stage_message",
+    "progress",
     "error",
     "language",
     "duration_ms",

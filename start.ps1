@@ -171,6 +171,8 @@ if ($generatedToken.Length -gt 0) {
     Write-Host ("   Neuer API-Token (.env): " + $generatedToken) -ForegroundColor Yellow
     Write-Host ("   Login: " + $baseUrl + "/login")
     Write-Host '   Client: $env:SMEMO_TOKEN="<Token>"'
+} elseif ($token.Length -gt 0) {
+    Write-Host ("   Login: " + $baseUrl + "/login  (Token anzeigen: .\scripts\show-token.ps1)") -ForegroundColor DarkGray
 }
 Write-Host "   Logs:   docker compose logs -f api" -ForegroundColor DarkGray
 Write-Host "   Stoppen: docker compose down" -ForegroundColor DarkGray

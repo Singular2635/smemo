@@ -68,12 +68,12 @@
 ### C) Pipeline (pro Session)
 
 ```
-preparing → transcribing → diarizing → completed
+preparing (3 %) → transcribing (8–68 %) → diarizing (70 %) → speichern (92 %) → completed (100 %)
                 │              │
                 │              ├── Diarization je „fremder“ Spur (system/mixed/upload)
-                │              ├── Cluster-Embeddings + Abgleich mit Voice-Profilen
+                │              ├── Cluster-Gruppierung + Glättung, Profil-Abgleich
                 │              └── Segmente mit Sprecher-Label speichern
-                └── STT je Spur (Mikrofon-Spur = „Ich“, keine Diarization nötig)
+                └── STT je Spur (Mikrofon-Spur = „Ich“); Fortschritt aus Whisper-Zeitstempeln
 ```
 
 Fehler werden als `status=failed` + `error` + Event gespeichert (kein stiller Abbruch).

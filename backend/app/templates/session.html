@@ -14,7 +14,26 @@
       </div>
     </div>
     <p class="muted" id="session-meta"></p>
-    <p class="status-line hidden" id="stage-line"></p>
+
+    <div id="progress-panel" class="progress-panel hidden" aria-live="polite">
+      <div class="progress-head">
+        <span class="spinner" id="progress-spinner"></span>
+        <strong id="progress-title">Verarbeitung läuft …</strong>
+        <span class="badge badge-warn" id="progress-percent"></span>
+      </div>
+      <div class="progress-bar" id="progress-bar">
+        <div class="progress-fill" id="progress-fill"></div>
+      </div>
+      <ol class="stepper" id="progress-steps">
+        <li data-step="preparing">Audio vorbereiten</li>
+        <li data-step="transcribing">Transkribieren</li>
+        <li data-step="diarizing">Sprecher erkennen</li>
+        <li data-step="analyzing">KI-Auswertung</li>
+        <li data-step="completed">Fertig</li>
+      </ol>
+      <p class="muted" id="progress-detail"></p>
+    </div>
+
     <p class="error-line hidden" id="error-line"></p>
 
     <audio id="audio-player" class="audio-player" controls preload="none"></audio>

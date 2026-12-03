@@ -6,12 +6,18 @@
 <section class="panel narrow">
   <h1>Anmelden</h1>
   <p class="muted">
-    Diese Instanz verlangt einen API-Token (<code>SMEMO_API_TOKEN</code>). Der Token wird
-    als HttpOnly-Cookie gespeichert und bleibt 12 Stunden gültig.
+    Diese Instanz verlangt einen API-Token. Er steht in der Datei <code>.env</code>
+    im Smemo-Ordner, Zeile <code>SMEMO_API_TOKEN=…</code> – das Startskript hat ihn
+    beim ersten Lauf automatisch erzeugt.
+  </p>
+  <p class="muted">
+    Anzeigen: <code>.\scripts\show-token.ps1</code> &nbsp;·&nbsp; der Token gilt als
+    HttpOnly-Cookie 12 Stunden.
   </p>
   <form id="login-form" class="form">
     <label>Token
-      <input type="password" id="token-input" autocomplete="current-password" required />
+      <input type="password" id="token-input" autocomplete="current-password" required
+             placeholder="z. B. pHlMeCn3fBd3…" />
     </label>
     <button type="submit" class="button primary">Anmelden</button>
   </form>

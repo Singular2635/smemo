@@ -66,12 +66,15 @@
     ].join(" · ");
 
     const stageLine = document.getElementById("stage-line");
-    stageLine.textContent = session.stage_message || "";
-    stageLine.classList.toggle("hidden", !session.stage_message);
+    if (stageLine) {
+      stageLine.textContent = session.stage_message || "";
+      stageLine.classList.toggle("hidden", !session.stage_message);
+    }
 
     const errorLine = document.getElementById("error-line");
     errorLine.textContent = session.error || "";
     errorLine.classList.toggle("hidden", !session.error);
+    renderProgress(data);
 
     const audioTrack = (data.tracks || []).find(function (track) { return track.has_wav; });
     if (audioTrack && !player.src) player.src = "/api/sessions/" + sessionId + "/audio";
@@ -81,6 +84,82 @@
       link.href = "/api/sessions/" + sessionId + "/export?format=" + link.dataset.format;
     });
     document.getElementById("segment-count").textContent = (data.segments || []).length + " Segmente";
+  }
+
+  const STAGE_ORDER = ["preparing", "transcribing", "diarizing", "analyzing", "completed"];
+
+  function renderProgress(data) {
+    const session = data.session;
+    const analyses = data.analyses || [];
+    const runningAnalysis = analyses.filter(function (item) {
+      return item.status === "running";
+    }).slice(-1)[0];
+    const panel = document.getElementById("progress-panel");
+    if (!panel) return;
+
+    const status = session.status;
+    const busyStatuses = ["uploaded", "queued", "preparing", "transcribing", "diarizing", "capturing"];
+    const active = busyStatuses.indexOf(status) !== -1 || Boolean(runningAnalysis);
+    if (!active) {
+      panel.classList.add("hidden");
+      return;
+    }
+    panel.classList.remove("hidden");
+
+    const progress = Number(session.progress || 0);
+    const fill = document.getElementById("progress-fill");
+    const bar = document.getElementById("progress-bar");
+    const percent = document.getElementById("progress-percent");
+    const title = document.getElementById("progress-title");
+    const detail = document.getElementById("progress-detail");
+
+    let step = "preparing";
+    let headline = "Verarbeitung läuft …";
+    let subline = session.stage_message || "";
+
+    if (status === "capturing") {
+      step = "transcribing";
+      headline = "Aufnahme läuft …";
+      subline = "Audio wird live übertragen – Abschnitte erscheinen automatisch.";
+    } else if (status === "uploaded" || status === "queued") {
+      step = "preparing";
+      headline = "In Warteschlange …";
+    } else if (status === "preparing") {
+      step = "preparing";
+      headline = "Audio wird vorbereitet …";
+    } else if (status === "transcribing") {
+      step = "transcribing";
+      headline = "Transkription läuft …";
+      subline = subline || "Audio: " + S.formatDuration(session.duration_ms);
+    } else if (status === "diarizing") {
+      step = "diarizing";
+      headline = "Sprecher werden erkannt …";
+      subline = subline || "Stimmen werden gruppiert und Profilen zugeordnet.";
+    } else if (status === "completed" && runningAnalysis) {
+      step = "analyzing";
+      headline = "KI-Auswertung läuft …";
+      subline = runningAnalysis.title || runningAnalysis.template_key || "";
+    }
+
+    title.textContent = headline;
+    detail.textContent = subline;
+    percent.textContent = step === "analyzing" ? "…" : progress + " %";
+
+    if (step === "analyzing" || status === "capturing") {
+      bar.classList.add("indeterminate");
+      fill.style.width = "100%";
+    } else {
+      bar.classList.remove("indeterminate");
+      fill.style.width = Math.max(2, Math.min(100, progress)) + "%";
+    }
+
+    const currentIndex = STAGE_ORDER.indexOf(step);
+    const allDone = status === "completed" && !runningAnalysis;
+    document.querySelectorAll("#progress-steps li").forEach(function (item) {
+      const index = STAGE_ORDER.indexOf(item.dataset.step);
+      item.classList.toggle("done", allDone || index < currentIndex);
+      item.classList.toggle("active", !allDone && index === currentIndex);
+    });
   }
 
   function speakerIndex(data) {
@@ -300,7 +379,7 @@
       renderAnalyses(data);
       loadEvents();
       const runningAnalysis = (data.analyses || []).some(function (item) { return item.status === "running"; });
-      if (S.isActive(data.session.status) || runningAnalysis) pollTimer = window.setTimeout(load, 3000);
+      if (S.isActive(data.session.status) || runningAnalysis) pollTimer = window.setTimeout(load, 1500);
     } catch (error) {
       S.toast(error.message, "error");
       document.getElementById("transcript").replaceChildren(S.el("p", { class: "error-line", text: error.message }));

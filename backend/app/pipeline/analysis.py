@@ -54,6 +54,9 @@ class AnalysisService:
             title=template.title,
             model=active_model,
         )
+        repo.update_session(
+            self.db, session_id, stage_message=f"KI-Auswertung läuft ({template.title}) ..."
+        )
         if schedule:
             task = asyncio.create_task(self.run(analysis["id"]))
             self._tasks.add(task)
@@ -94,6 +97,7 @@ class AnalysisService:
                 error=str(exc),
                 duration_ms=int((time.monotonic() - started) * 1000),
             )
+            repo.update_session(self.db, session_id, stage_message="")
             repo.add_event(self.db, session_id, f"LLM-Auswertung fehlgeschlagen: {exc}", "error")
             return
         except Exception as exc:  # noqa: BLE001 - Job darf den Server nicht killen
@@ -105,6 +109,7 @@ class AnalysisService:
                 error=f"Unerwarteter Fehler: {exc}",
                 duration_ms=int((time.monotonic() - started) * 1000),
             )
+            repo.update_session(self.db, session_id, stage_message="")
             return
 
         repo.finish_analysis(
@@ -114,6 +119,7 @@ class AnalysisService:
             content=content,
             duration_ms=int((time.monotonic() - started) * 1000),
         )
+        repo.update_session(self.db, session_id, stage_message="")
         repo.add_event(self.db, session_id, f"Auswertung '{template.title}' fertig.")
 
     # -- Helfer --------------------------------------------------------------

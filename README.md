@@ -141,6 +141,15 @@ und sehr kurze Cluster dem zeitlich nächsten Sprecher zugeschlagen
 (`SMEMO_MIN_SPEAKER_SEGMENT_MS`, Default 800 ms). Die Mikrofon-Spur wird dabei nie
 mit Remote-Spuren verschmolzen.
 
+## 4c. Fortschritt während der Verarbeitung
+
+Die Session-Seite zeigt einen **Fortschrittsbalken mit Prozentwert und Schritt-Kette**
+(„Audio vorbereiten → Transkribieren → Sprecher erkennen → KI-Auswertung → Fertig“).
+Der Transkriptions-Fortschritt ist **echt**: er kommt aus den Whisper-Zeitstempeln
+(`Segment-Ende / Audiolänge`), nicht aus einer Schätzung. Während der Live-Aufnahme
+läuft der Balken unbestimmt („Aufnahme läuft …“), bei der LLM-Auswertung ebenfalls.
+In der Übersichtsliste gibt es zusätzlich einen Mini-Balken je Aufnahme.
+
 ## 5. Verifikation (konkrete Tests)
 
 ```powershell

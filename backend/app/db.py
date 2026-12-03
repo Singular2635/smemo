@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     title            TEXT NOT NULL,
     status           TEXT NOT NULL,
     stage_message    TEXT NOT NULL DEFAULT '',
+    progress         INTEGER NOT NULL DEFAULT 0,
     error            TEXT NOT NULL DEFAULT '',
     language         TEXT NOT NULL DEFAULT '',
     source           TEXT NOT NULL DEFAULT 'upload',
@@ -169,6 +170,15 @@ class Database:
         conn = self.connection()
         with conn:
             conn.executescript(SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        """Ergänzt Spalten, die in älteren Datenbanken noch fehlen."""
+        session_columns = {row["name"] for row in self.query("PRAGMA table_info(sessions)")}
+        if "progress" not in session_columns:
+            self.execute("ALTER TABLE sessions ADD COLUMN progress INTEGER NOT NULL DEFAULT 0")
+        # Bestehende, abgeschlossene Sessions gelten als vollständig.
+        self.execute("UPDATE sessions SET progress = 100 WHERE status = 'completed' AND progress = 0")
 
     # -- Async-Brücke --------------------------------------------------------
     async def run(self, func: Callable[..., T], *args: Any, **kwargs: Any) -> T:

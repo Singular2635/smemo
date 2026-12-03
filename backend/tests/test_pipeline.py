@@ -62,12 +62,14 @@ def _upload(
 def test_upload_pipeline_completes(client, wav_bytes, wait_for) -> None:
     created = _upload(client, wav_bytes, embedding=_DistinctEmbedding())
     session_id = created["session"]["id"]
+    assert int(created["session"]["progress"]) < 100
     final = wait_for(client, session_id)
     session = final["session"]
 
     assert session["status"] == "completed", session.get("error")
     assert session["duration_ms"] > 10_000
     assert session["diarization_used"] == 1
+    assert session["progress"] == 100
     assert len(final["segments"]) >= 3
     labels = {segment["speaker_label"] for segment in final["segments"]}
     assert "Sprecher 1" in labels

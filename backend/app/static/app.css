@@ -237,6 +237,89 @@ label.inline-check {
 .event-list li.error { border-color: var(--danger); }
 
 .status-line { color: var(--accent); font-size: 13px; }
+
+/* --- Fortschritt / Verarbeitungsstatus ----------------------------------- */
+.progress-panel {
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+  margin: 12px 0 16px;
+}
+.progress-head { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+.progress-head strong { font-size: 14px; }
+.progress-head .badge { margin-left: auto; }
+.spinner {
+  width: 14px;
+  height: 14px;
+  border: 2px solid rgba(91, 157, 255, 0.25);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: spin 0.9s linear infinite;
+  flex: 0 0 auto;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+
+.progress-bar {
+  height: 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+  position: relative;
+}
+.progress-fill {
+  height: 100%;
+  width: 0;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent), var(--accent-2));
+  transition: width 0.4s ease;
+}
+.progress-bar.indeterminate .progress-fill {
+  width: 40% !important;
+  animation: slide 1.3s ease-in-out infinite;
+}
+@keyframes slide {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(280%); }
+}
+
+.stepper {
+  list-style: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  margin: 12px 0 4px;
+  padding: 0;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.stepper li { position: relative; padding-left: 18px; }
+.stepper li::before {
+  content: "○";
+  position: absolute;
+  left: 0;
+  color: var(--border);
+}
+.stepper li.active { color: var(--accent); }
+.stepper li.active::before { content: "◐"; color: var(--accent); }
+.stepper li.done { color: var(--accent-2); }
+.stepper li.done::before { content: "●"; color: var(--accent-2); }
+
+.mini-progress {
+  height: 4px;
+  width: 120px;
+  margin-top: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+.mini-fill {
+  height: 100%;
+  width: 0;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 0.4s ease;
+}
 .error-line { color: var(--danger); font-size: 13px; white-space: pre-wrap; }
 .steps { margin: 12px 0; padding-left: 20px; }
 .copy-label { gap: 8px; }
