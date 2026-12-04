@@ -338,6 +338,22 @@ In der Übersichtsliste gibt es zusätzlich einen Mini-Balken je Aufnahme.
 > ein Versions-Token (`?v=…`), damit der Browser nicht die alte JS-/CSS-Datei
 > aus dem Cache nimmt.
 
+## 4f. Aufnahmen filtern, sortieren und Benutzer-Zuordnung
+
+Über der Aufnahmen-Tabelle gibt es eine Filterleiste (`/`, nur per API/JS geladen):
+
+* **Titel-Suche** (`q`): Volltext (Teilsuche, Groß-/Kleinschreibung egal) im Titel.
+* **Von / Bis** (`created_from`, `created_to`): Datumsbereich (YYYY-MM-DD, inklusive).
+* **Benutzer** (`user`): nur für Admins sichtbar; filtert nach Besitzer-Konto.
+* **Sortierung** (`sort` + `direction`): `created_at`, `title`, `user`, `duration`,
+  `status` – auf- oder absteigend. „Zurücksetzen“ leert alle Filter.
+* Die Tabelle hat für Admins eine **Spalte „Benutzer“** (`owner_name`); jede
+  Aufnahme ist genau einem Konto zugeordnet (Altbestand ohne Konto zeigt „–“).
+* API: `GET /api/sessions?q=…&created_from=…&created_to=…&user=…&sort=…&direction=…`
+  – Sortier-/Datumsangaben werden serverseitig validiert (Whitelist, kein SQL-Injection-Risiko).
+  Benutzer sehen weiterhin **nur eigene** Aufnahmen; der `user`-Filter wird bei
+  Nicht-Admins ignoriert.
+
 ## 5. Verifikation (konkrete Tests)
 
 ```powershell
@@ -401,12 +417,45 @@ Ab Version 0.4 gibt es **Benutzerkonten** (Standard, `SMEMO_MULTI_USER=true`):
 * **Benutzer** sehen ausschließlich **ihre eigenen** Aufnahmen (serverseitig erzwungen).
 * Passwörter werden mit **Argon2id** gehasht; die Anmeldung läuft über ein
   HttpOnly-Session-Cookie (bzw. `Authorization: Bearer` für CLI/App) mit CSRF-Schutz.
+* **Zugangs-Token (Gate):** Ist `SMEMO_API_TOKEN` gesetzt (Launcher erzeugt ihn),
+  verlangt die Oberfläche **zuerst** diesen Token unter `/gate` – ohne ihn ist
+  weder die Login-Seite noch `POST /api/auth/login` erreichbar. Im Cookie liegt
+  nur der **SHA-256-Digest** (`smemo_gate`, HttpOnly), nie der Token selbst.
+  Danach ist die **Benutzer-Anmeldung Pflicht**: ein Gate-Cookie allein liefert
+  keine Daten (`/api/*` → 401). CLI/Recorder nutzen `X-API-Token` weiterhin als
+  Gate **und** Break-Glass-Zugang.
 * Der bisherige `SMEMO_API_TOKEN` bleibt als **Break-Glass-Zugang** (Admin) gültig.
 
 **Master-Key (wichtig!):** Für die Verschlüsselung wird beim ersten Start
 `data/keys/master.key` erzeugt (oder `SMEMO_MASTER_KEY_FILE` / Docker-Secret).
 Diese Datei **getrennt von `data/` sichern** – ohne sie sind verschlüsselte Daten
 später nicht mehr lesbar.
+
+**Wenn der Master-Key fehlt (kein Backup):** Smemo startet automatisch mit einem
+**neuen** Key und läuft normal weiter – mit folgenden Folgen:
+
+* **Verloren:** alle Stufe-2-verschlüsselten **Dateien** (`raw/`, `work/`,
+  Embeddings, `profiles/`). Audio-Wiedergabe antwortet mit `409`, die Pipeline
+  markiert betroffene Aufnahmen als `failed` („Audio kann nicht entschlüsselt
+  werden …“), Sprecher-Profile werden übersprungen. Das Log enthält beim Start
+  eine `ERROR`-Zeile mit Beispielpfad.
+* **Erhalten:** die **Datenbank-Inhalte** (Titel, Transkripte, Analysen,
+  Sprecher-Labels, Verlauf) – sie liegen unverschlüsselt in `smemo.sqlite3`.
+  Exporte (PDF/Markdown/TXT/JSON/SRT) funktionieren weiter.
+* **Benutzer:** Login/Passwörter bleiben gültig (Argon2-Hashes, unabhängig vom
+  Master-Key). Die pro Benutzer verpackten **DEKs** (`users.dek_wrapped`) sind
+  jedoch nicht mehr entpackbar; da damit noch keine Daten verschlüsselt werden,
+  lassen sie sich gefahrlos neu ausstellen:
+  ```powershell
+  docker compose stop api
+  python scripts/repair_keys.py      # DEKs neu + Bericht lesbarer Dateien
+  docker compose start api
+  ```
+
+**Einstellungen/Systemstatus** (`/settings`, `/api/system/info`) sind im
+Mehrbenutzer-Betrieb **nur für Admins** erreichbar (normale Benutzer bekommen
+eine Weiterleitung bzw. `403`); im Token-Betrieb (`multi_user=false`) bleiben
+sie wie bisher offen.
 
 ```powershell
 # Passwort auf dem Host setzen/zurücksetzen (Server vorher stoppen!):
@@ -417,9 +466,13 @@ docker compose start api
 python scripts/set_password.py --user admin --password "MeinSicheresPasswort123"
 ```
 
-> Stand: Verschlüsselung ist als **Stufe 1** aktiv (Master-Key, KEK, Benutzer-DEK,
-> Feld-Sealing). Die Verschlüsselung von Audio-Dateien und Transkriptfeldern folgt
-> als nächste Stufe – bis dahin `data/` mit BitLocker/FileVault/LUKS schützen.
+> Stand: Verschlüsselung ist als **Stufe 2** aktiv. Stufe 1 = Master-Key, KEK,
+> Benutzer-DEK und Feld-Sealing; Stufe 2 = **Audio-Dateien und Sprecher-Embeddings
+> liegen verschlüsselt auf der Platte** (AES-256-GCM, Schlüssel aus dem Master-Key,
+> abschaltbar mit `encrypt_files=false`). Bestand nachträglich versiegeln:
+> `docker compose stop api` → `python scripts/encrypt_files.py` →
+> `docker compose start api`. Transkript-Texte in der DB folgen als Stufe 3;
+> bis dahin `data/` zusätzlich mit BitLocker/FileVault/LUKS schützen.
 
 ## 6. Sicherheit & Datenschutz
 

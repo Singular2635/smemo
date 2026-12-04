@@ -18,6 +18,7 @@ logger = logging.getLogger(__name__)
 MASTER_KEY_BYTES = 32
 DEK_BYTES = 32
 KEK_INFO = b"smemo/kek/v1"
+FILE_KEY_INFO = b"smemo/files/v1"
 ENVELOPE_VERSION = 1
 
 
@@ -45,6 +46,10 @@ class Keyring:
         self.create = bool(create)
         self._master: bytes | None = None
         self._kek: bytes | None = None
+        self._file_key: bytes | None = None
+        # True, wenn beim Laden ein NEUER Master-Key angelegt wurde. Dann sind
+        # bereits verschlüsselte Dateien (Stufe 2) nicht mehr lesbar.
+        self._created: bool = False
 
     # -- Master-Key ----------------------------------------------------------
     @property
@@ -73,6 +78,7 @@ class Keyring:
             return self.path.read_bytes()
         with os.fdopen(handle, "wb") as stream:
             stream.write(raw)
+        self._created = True
         try:
             os.chmod(self.path, 0o600)
         except OSError:  # pragma: no cover - Windows/Container
@@ -89,6 +95,15 @@ class Keyring:
         """Kurzer Fingerabdruck des Master-Keys (für Diagnose/Logs)."""
         return _fingerprint(self.master)
 
+    @property
+    def created(self) -> bool:
+        """True, wenn dieser Instanz den Master-Key **neu angelegt** hat.
+
+        Der Zugriff lädt (bzw. erzeugt) den Key, damit das Flag verlässlich ist.
+        """
+        _ = self.master
+        return self._created
+
     # -- Schlüsselableitung --------------------------------------------------
     @property
     def kek(self) -> bytes:
@@ -97,6 +112,20 @@ class Keyring:
                 algorithm=hashes.SHA256(), length=32, salt=None, info=KEK_INFO
             ).derive(self.master)
         return self._kek
+
+    @property
+    def file_key(self) -> bytes:
+        """Schlüssel für die Datei-Verschlüsselung (Audio, Embeddings, Profile).
+
+        Aus dem Master-Key abgeleitet (HKDF), damit Pipeline, Wiedergabe und
+        Aufräumen ihn ohne Benutzer-Passwort nutzen können. Der Master-Key ist
+        damit der eigentliche Schutz der Dateien auf der Platte.
+        """
+        if self._file_key is None:
+            self._file_key = HKDF(
+                algorithm=hashes.SHA256(), length=32, salt=None, info=FILE_KEY_INFO
+            ).derive(self.master)
+        return self._file_key
 
     def new_dek(self) -> bytes:
         return secrets.token_bytes(DEK_BYTES)

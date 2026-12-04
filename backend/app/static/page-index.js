@@ -9,7 +9,16 @@
   const uploadButton = document.getElementById("upload-button");
   const tableWrap = document.getElementById("session-table");
   const activeTable = document.getElementById("active-sessions");
+  const filterQ = document.getElementById("filter-q");
+  const filterFrom = document.getElementById("filter-from");
+  const filterTo = document.getElementById("filter-to");
+  const filterUser = document.getElementById("filter-user");
+  const filterUserWrap = document.getElementById("filter-user-wrap");
+  const filterSort = document.getElementById("filter-sort");
+  const filterCount = document.getElementById("filter-count");
   let pollTimer = null;
+  let searchTimer = null;
+  let isAdmin = false;
 
   function setFile(file) {
     if (!file) return;
@@ -82,19 +91,22 @@
 
   function renderSessions(sessions) {
     tableWrap.replaceChildren();
+    if (filterCount) filterCount.textContent = sessions.length + " Aufnahme(n)";
     if (!sessions.length) {
-      tableWrap.appendChild(S.el("p", { class: "muted", text: "Noch keine Aufnahmen vorhanden." }));
+      tableWrap.appendChild(S.el("p", { class: "muted", text: "Keine Aufnahmen für diesen Filter." }));
       return;
     }
     const table = S.el("table");
-    table.appendChild(S.el("thead", {}, S.el("tr", {},
+    const header = S.el("tr", {},
       S.el("th", { text: "Titel" }),
+      isAdmin ? S.el("th", { text: "Benutzer" }) : null,
       S.el("th", { text: "Status" }),
       S.el("th", { text: "Dauer" }),
       S.el("th", { text: "Segmente" }),
       S.el("th", { text: "Erstellt" }),
       S.el("th", { text: "" })
-    )));
+    );
+    table.appendChild(S.el("thead", {}, header));
     const body = S.el("tbody");
     sessions.forEach(function (session) {
       const link = S.el("a", { href: "/sessions/" + session.id, text: session.title || "(ohne Titel)" });
@@ -116,6 +128,7 @@
       );
       body.appendChild(S.el("tr", {},
         S.el("td", {}, link, session.error ? S.el("div", { class: "error-line", text: session.error }) : null),
+        isAdmin ? S.el("td", { text: session.owner_name || "–" }) : null,
         statusCell(session),
         S.el("td", { text: S.formatDuration(session.duration_ms) }),
         S.el("td", { text: String(session.segment_count || 0) }),
@@ -167,14 +180,31 @@
     activeTable.appendChild(table);
   }
 
+  function currentQuery() {
+    const params = new URLSearchParams();
+    const q = filterQ ? filterQ.value.trim() : "";
+    if (q) params.set("q", q);
+    if (filterFrom && filterFrom.value) params.set("created_from", filterFrom.value);
+    if (filterTo && filterTo.value) params.set("created_to", filterTo.value);
+    if (isAdmin && filterUser && filterUser.value) params.set("user", filterUser.value);
+    if (filterSort && filterSort.value) {
+      const parts = filterSort.value.split(":");
+      params.set("sort", parts[0] || "created_at");
+      params.set("direction", parts[1] || "desc");
+    }
+    const text = params.toString();
+    return text ? "?" + text : "";
+  }
+
   async function load() {
+    if (pollTimer) { window.clearTimeout(pollTimer); pollTimer = null; }
     try {
-      const data = await S.api("/api/sessions");
+      const data = await S.api("/api/sessions" + currentQuery());
       const sessions = data.sessions || [];
+      if (typeof data.admin === "boolean") isAdmin = data.admin;
       renderActive(sessions);
       renderSessions(sessions);
       const active = sessions.some(function (session) { return S.isActive(session.status); });
-      if (pollTimer) { window.clearTimeout(pollTimer); pollTimer = null; }
       if (active) pollTimer = window.setTimeout(load, 1500);
     } catch (error) {
       tableWrap.replaceChildren(S.el("p", { class: "error-line", text: error.message }));
@@ -184,6 +214,50 @@
     }
   }
 
+  function reloadSoon() {
+    if (searchTimer) window.clearTimeout(searchTimer);
+    searchTimer = window.setTimeout(load, 300);
+  }
+
+  async function initFilters() {
+    try {
+      const status = await S.api("/api/auth/me");
+      const user = (status && status.user) || {};
+      isAdmin = Boolean(status && status.authenticated && user.role === "admin");
+    } catch (error) {
+      isAdmin = false;
+    }
+    if (isAdmin && filterUser && filterUserWrap) {
+      try {
+        const data = await S.api("/api/users");
+        (data.users || []).forEach(function (user) {
+          filterUser.appendChild(S.el("option", { value: user.username, text: user.username }));
+        });
+        filterUserWrap.classList.remove("hidden");
+      } catch (error) {
+        /* Benutzerliste ist optional – Filter bleibt verborgen */
+      }
+    }
+    load();
+  }
+
+  if (filterQ) filterQ.addEventListener("input", reloadSoon);
+  if (filterFrom) filterFrom.addEventListener("change", load);
+  if (filterTo) filterTo.addEventListener("change", load);
+  if (filterUser) filterUser.addEventListener("change", load);
+  if (filterSort) filterSort.addEventListener("change", load);
+  const resetFilters = document.getElementById("filter-reset");
+  if (resetFilters) {
+    resetFilters.addEventListener("click", function () {
+      if (filterQ) filterQ.value = "";
+      if (filterFrom) filterFrom.value = "";
+      if (filterTo) filterTo.value = "";
+      if (filterUser) filterUser.value = "";
+      if (filterSort) filterSort.value = "created_at:desc";
+      load();
+    });
+  }
+
   document.getElementById("refresh-button").addEventListener("click", load);
-  load();
+  initFilters();
 })();

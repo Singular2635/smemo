@@ -13,7 +13,19 @@ Damit sind Passwort-Reset, Schlüsselrotation und spätere Datei-/Feld-
 verschlüsselung ohne Neuverschlüsselung aller Daten möglich.
 """
 
+from .files import is_sealed_file, open_bytes, open_file, seal_bytes, seal_file
 from .keys import CryptoError, Keyring
 from .sealing import is_envelope, open_text, seal_text
 
-__all__ = ["CryptoError", "Keyring", "is_envelope", "open_text", "seal_text"]
+__all__ = [
+    "CryptoError",
+    "Keyring",
+    "is_envelope",
+    "is_sealed_file",
+    "open_bytes",
+    "open_file",
+    "open_text",
+    "seal_bytes",
+    "seal_file",
+    "seal_text",
+]

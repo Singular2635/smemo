@@ -68,3 +68,17 @@ async def require_admin(request: Request) -> None:
             status.HTTP_403_FORBIDDEN,
             detail="Nur für Administratoren.",
         )
+
+
+async def require_admin_in_multi_user(request: Request) -> None:
+    """Admin-Pflicht nur im Mehrbenutzer-Betrieb.
+
+    Im Altbetrieb (``multi_user=false``) gibt es keine Rollen – dort bleibt der
+    Zugang wie bisher über den API-Token geschützt (z. B. für Tests/CLI).
+    """
+    settings = context(request).settings
+    if settings.multi_user and not is_admin(current_user(request)):
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            detail="Nur für Administratoren.",
+        )

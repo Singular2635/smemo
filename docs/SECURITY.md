@@ -37,26 +37,67 @@ Telemetrie und keine externen API-Aufrufe zur Laufzeit.
   (Altbetrieb/Tests). Der Token bleibt im Benutzermodus als **Break-Glass-Zugang**
   (Admin) gültig.
 
+**2a-2. Zugangs-Token (Gate) im Mehrbenutzer-Betrieb**
+
+* `SMEMO_API_TOKEN` ist der **Zugangs-Token**: `/`, `/login`, `/users`,
+  `/sessions/*`, `/settings` leiten ohne gültigen Token auf `/gate?next=…` um.
+* `POST /api/auth/gate` prüft den Token und setzt `smemo_gate` (HttpOnly,
+  SameSite=strict) mit dem **SHA-256-Digest** – der Token selbst liegt nie im Cookie.
+* `POST /api/auth/login` antwortet ohne Gate mit `403` („Zugangs-Token erforderlich“).
+* Das Gate-Cookie allein gewährt **keinen** Datenzugriff: alle `/api/*`-Routen
+  verlangen weiterhin eine Benutzer-Sitzung (oder den Token-Header als Break-Glass
+  für CLI/Recorder) → ohne Login `401`.
+* Ohne konfigurierten Token (`token_required=false`) bleibt der Zugang wie bisher offen.
+
 Details: `backend/app/auth.py`, `backend/app/api/routes_users.py`, `security.py`.
 
-## 2b. Verschlüsselung (Stand: Stufe 1)
+## 2b. Verschlüsselung (Stand: Stufe 2)
 
-Bereits implementiert (`backend/app/crypto/`):
+Implementiert (`backend/app/crypto/`, `backend/app/vault.py`):
 
 * **Master-Key** (32 Byte) außerhalb der DB: `<data>/keys/master.key` (0600) oder
   Docker-Secret über `SMEMO_MASTER_KEY_FILE`. Er wird beim ersten Start erzeugt
-  und **einmalig als Warnung geloggt**.
+  und **einmalig als Warnung geloggt** – ohne ihn sind verschlüsselte Dateien verloren.
 * **Schlüsselhierarchie:** `Master-Key → HKDF-SHA256 → KEK → DEK je Benutzer`
   (AES-256-GCM, AAD = `user:<id>:dek`). Der verpackte DEK liegt in
   `users.dek_wrapped`; das Klartext-Passwort ist daran **nicht** beteiligt.
 * **Feld-Sealing** (`crypto/sealing.py`): AES-256-GCM mit kontextgebundener AAD
   (`tabelle:<id>:spalte`); Klartext-Altbestand wird weiterhin gelesen.
+* **Datei-Verschlüsselung (Stufe 2, `crypto/files.py`)**: Audio (`upload.*`,
+  `*.pcm`, `*.wav`, `mix.wav`) und Sprecher-Embeddings (`*.npy`) liegen als
+  **AES-256-GCM-Ciphertext** auf der Platte.
+  * Format: `SMEMOENC1` + JSON-Header + Chunks (1 MiB; Nonce je Chunk,
+    AAD = `file:<relativer Pfad>#<chunk>` → erkennt Vertauschen/Manipulation).
+  * Schlüssel: `Master-Key → HKDF(info="smemo/files/v1")` (`Keyring.file_key`),
+    damit Pipeline, Wiedergabe und Aufräumen ihn ohne Benutzer-Passwort nutzen.
+  * Lesen/Wiedergabe/Verarbeitung entschlüsseln transparent nach `data/tmp/`
+    (Klartext-Kopien werden vom Wartungslauf gemäß `temp_ttl_minutes` entfernt).
+  * Abschaltbar über `encrypt_files=false` (config.json/`SMEMO_ENCRYPT_FILES`).
+    Bestehende Klartext-Dateien bleiben lesbar.
+  * Bestand migrieren: `python scripts/encrypt_files.py`
+    (idempotent, Dienst vorher stoppen).
 * Passwort-Reset verändert nur den Passwort-Hash – der DEK bleibt nutzbar
   (Admin kann Daten weiterhin lesen; bewusste „Escrow“-Variante).
 
-**Noch nicht aktiv** (Stufe 2/3, vorbereitet): Verschlüsselung der Audio-Dateien
-(`*.enc`, Streaming) und der sensiblen DB-Felder (Transkript, Analysen, Labels).
-Bis dahin liegen diese Inhalte wie bisher im Klartext auf dem Datenträger.
+**Noch im Klartext** (Stufe 3, vorbereitet): sensible DB-Felder (Transkript-Texte,
+Analysen, Sprecher-Labels) – der Code dafür existiert (`sealing.py`), ist aber
+noch nicht an die Repository-Schreibpfade angeschlossen.
+
+**Wenn der Master-Key fehlt/verloren geht**
+
+* Ein neuer Key wird beim Start automatisch erzeugt (`Keyring.created=True`),
+  Smemo läuft weiter. Das Startlog enthält eine `ERROR`-Zeile mit Beispielpfad,
+  sobald versiegelte Dateien gefunden werden.
+* **Dateien** (Audio, Embeddings, Profile) sind ohne den alten Key verloren –
+  Wiedergabe liefert `409`, die Pipeline setzt betroffene Sessions auf `failed`
+  mit Hinweis auf `data/keys/master.key`.
+* **DB-Felder** (Titel, Transkripte, Analysen, Labels) bleiben lesbar, weil sie
+  noch im Klartext liegen (Stufe 3).
+* **Logins** bleiben gültig (Argon2, unabhängig vom Master-Key). Die verpackten
+  Benutzer-DEKs sind nicht mehr entpackbar und werden per
+  `python scripts/repair_keys.py` neu ausgestellt (bisher ungenutzt → kein
+  Datenverlust). Das Script berichtet außerdem, wie viele Dateien noch lesbar
+  sind (`--no-file-check` überspringt die Leseprobe).
 
 ## 2c. Benutzer & Datenisolation
 

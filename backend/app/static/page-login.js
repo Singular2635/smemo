@@ -25,15 +25,18 @@
   async function configure() {
     try {
       const status = await S.api("/api/auth/status");
-      tokenForm.classList.remove("hidden");
-      tokenHint.classList.remove("hidden");
       if (!status.multi_user) {
         // Altbetrieb: nur der gemeinsame Token funktioniert.
+        tokenForm.classList.remove("hidden");
+        tokenHint.classList.remove("hidden");
         form.classList.add("hidden");
         separator.classList.add("hidden");
         hint.textContent = "Diese Instanz verlangt den gemeinsamen API-Token aus .env.";
       } else {
-        separator.classList.remove("hidden");
+        // Mehrbenutzer: Zugangs-Token ist bereits über /gate erfolgt -> nur Login.
+        tokenForm.classList.add("hidden");
+        tokenHint.classList.add("hidden");
+        separator.classList.add("hidden");
         hint.textContent = "Bitte mit Benutzername und Passwort anmelden.";
       }
     } catch (error) {

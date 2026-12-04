@@ -79,23 +79,69 @@ def get_session(db: Database, session_id: str) -> dict[str, Any] | None:
     return db.query_one("SELECT * FROM sessions WHERE id = ?", (session_id,))
 
 
+SESSION_SORT_COLUMNS = {
+    "created_at": "s.created_at",
+    "title": "lower(s.title)",
+    "duration": "s.duration_ms",
+    "status": "s.status",
+    "user": "lower(COALESCE(u.username, ''))",
+}
+
+
 def list_sessions(
-    db: Database, limit: int = 200, *, user_id: str | None = None
+    db: Database,
+    limit: int = 200,
+    *,
+    user_id: str | None = None,
+    search: str = "",
+    created_from: str = "",
+    created_to: str = "",
+    owner: str = "",
+    sort: str = "created_at",
+    direction: str = "desc",
 ) -> list[dict[str, Any]]:
-    """Sessions auflisten; ``user_id`` filtert auf einen Benutzer (Mandantentrennung)."""
-    where = "WHERE s.user_id = ?" if user_id is not None else ""
-    params: tuple[Any, ...] = (user_id, limit) if user_id is not None else (limit,)
+    """Sessions auflisten – mit Titel-Suche, Datumsbereich, Benutzer und Sortierung.
+
+    ``user_id`` erzwingt die Mandantentrennung (Benutzer sieht nur eigene),
+    ``owner`` filtert zusätzlich nach Benutzername (Admin-Ansicht).
+    """
+    clauses: list[str] = []
+    params: list[Any] = []
+    if user_id is not None:
+        clauses.append("s.user_id = ?")
+        params.append(user_id)
+    owner_name = (owner or "").strip()
+    if owner_name:
+        clauses.append("lower(u.username) = lower(?)")
+        params.append(owner_name)
+    needle = (search or "").strip()
+    if needle:
+        clauses.append("lower(s.title) LIKE ?")
+        params.append(f"%{needle.lower()}%")
+    date_from = (created_from or "").strip()[:10]
+    if date_from:
+        clauses.append("s.created_at >= ?")
+        params.append(f"{date_from}T00:00:00")
+    date_to = (created_to or "").strip()[:10]
+    if date_to:
+        clauses.append("s.created_at <= ?")
+        params.append(f"{date_to}T23:59:59.999999")
+    order = SESSION_SORT_COLUMNS.get(str(sort), SESSION_SORT_COLUMNS["created_at"])
+    order_dir = "ASC" if str(direction).lower() == "asc" else "DESC"
+    where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    params.append(max(1, min(int(limit), 1000)))
     return db.query(
         f"""
-        SELECT s.*,
+        SELECT s.*, u.username AS owner_name,
                (SELECT COUNT(*) FROM segments g WHERE g.session_id = s.id AND g.is_partial = 0) AS segment_count,
                (SELECT COUNT(*) FROM analyses a WHERE a.session_id = s.id) AS analysis_count
         FROM sessions s
+        LEFT JOIN users u ON u.id = s.user_id
         {where}
-        ORDER BY s.created_at DESC
+        ORDER BY {order} {order_dir}, s.id DESC
         LIMIT ?
         """,
-        params,
+        tuple(params),
     )
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import numpy as np
 
 from . import repository as repo
+from .crypto import CryptoError
 from .db import Database
 from .storage import Storage
 
@@ -42,11 +43,11 @@ def remember_voice(
     merged = normalized
     if existing and existing.get("embedding_path"):
         try:
-            previous = np.load(storage.resolve(existing["embedding_path"]))
+            previous = storage.load_npy(existing["embedding_path"])
             merged = _normalize(np.mean(np.stack([previous, normalized]), axis=0)) or normalized
-        except (OSError, ValueError):
+        except (OSError, ValueError, TypeError, CryptoError):
             merged = normalized
-    np.save(target, merged)
+    storage.save_npy(target, merged)
 
     if existing:
         repo.update_profile_embedding(

@@ -14,7 +14,7 @@
       <nav class="nav">
         <a href="/" class="nav-link">Aufnahmen</a>
         <a href="/users" class="nav-link hidden" id="users-link">Konto</a>
-        <a href="/settings" class="nav-link">Einstellungen</a>
+        <a href="/settings" class="nav-link hidden" id="settings-link">Einstellungen</a>
       </nav>
       <div class="topbar-right">
         {% if mock_pipeline %}<span class="badge badge-warn" title="Mock-Modus aktiv">Demo</span>{% endif %}
@@ -31,7 +31,7 @@
 
     <footer class="footer">
       <span>Smemo {{ app_version }} · alle Daten bleiben auf diesem Rechner</span>
-      <a href="/settings">Systemstatus</a>
+      <a href="/settings" class="hidden" id="settings-footer-link">Systemstatus</a>
     </footer>
 
     <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>

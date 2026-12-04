@@ -12,6 +12,7 @@ from __future__ import annotations
 import re
 import shutil
 from pathlib import Path
+from typing import Any
 
 from .config import Settings
 
@@ -23,11 +24,71 @@ def is_valid_session_id(session_id: str) -> bool:
 
 
 class Storage:
-    """Verwaltet alle Audio-/Export-Dateien unterhalb von ``settings.data_root``."""
+    """Verwaltet alle Audio-/Export-Dateien unterhalb von ``settings.data_root``.
 
-    def __init__(self, settings: Settings) -> None:
+    ``vault`` (optional) verschlüsselt Dateien beim Schreiben und entschlüsselt
+    sie für Verarbeitung/Wiedergabe transparent (Stufe 2).
+    """
+
+    def __init__(self, settings: Settings, vault: Any | None = None) -> None:
         self.settings = settings
         self.root = settings.data_root.resolve()
+        self.vault = vault
+
+    def attach_vault(self, vault: Any) -> None:
+        self.vault = vault
+
+    # -- Datei-Verschlüsselung (Delegation an den FileVault) ------------------
+    def is_sealed(self, path: Path | str) -> bool:
+        return bool(self.vault and self.vault.is_sealed(self.resolve(path)))
+
+    def seal_in_place(self, path: Path | str) -> bool:
+        return bool(self.vault and self.vault.seal_in_place(self.resolve(path)))
+
+    def seal_from(self, source: Path | str, target: Path | str) -> Path:
+        if self.vault is not None:
+            return self.vault.seal_from(source, self.resolve(target))
+        target_path = self.resolve(target)
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target_path)
+        return target_path
+
+    def plain_path(self, path: Path | str) -> Path:
+        """Pfad zu einer lesbaren Datei (entschlüsselt bei Bedarf nach ``data/tmp``)."""
+        resolved = self.resolve(path)
+        return self.vault.plain_path(resolved) if self.vault else resolved
+
+    def read_bytes(self, path: Path | str) -> bytes:
+        resolved = self.resolve(path)
+        if self.vault is not None:
+            return self.vault.read_bytes(resolved)
+        return resolved.read_bytes()
+
+    def write_bytes(self, path: Path | str, data: bytes) -> None:
+        resolved = self.resolve(path)
+        if self.vault is not None:
+            self.vault.write_bytes(resolved, data)
+            return
+        resolved.parent.mkdir(parents=True, exist_ok=True)
+        resolved.write_bytes(data)
+
+    def save_npy(self, path: Path | str, array: Any) -> None:
+        resolved = self.resolve(path)
+        if self.vault is not None:
+            self.vault.save_npy(resolved, array)
+            return
+        import numpy as np
+
+        resolved.parent.mkdir(parents=True, exist_ok=True)
+        np.save(resolved, np.asarray(array, dtype=np.float32))
+
+    def load_npy(self, path: Path | str) -> Any:
+        resolved = self.resolve(path)
+        if self.vault is not None:
+            return self.vault.load_npy(resolved)
+        import numpy as np
+
+        return np.load(resolved) if resolved.is_file() else None
 
     # -- Pfad-Helfer ---------------------------------------------------------
     def resolve(self, relative: str | Path) -> Path:

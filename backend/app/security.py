@@ -10,6 +10,7 @@ Grundhaltung („Security by Design“):
 
 from __future__ import annotations
 
+import hashlib
 import re
 import secrets
 from pathlib import Path
@@ -21,6 +22,9 @@ from .config import Settings
 
 TOKEN_HEADER = "X-API-Token"
 TOKEN_COOKIE = "smemo_token"
+# "Zugangs-Token" (Gate): muss vor der Login-Seite/Anmeldung vorgelegt werden.
+# Im Cookie liegt nur der SHA-256-Digest des Tokens, nie der Token selbst.
+GATE_COOKIE = "smemo_gate"
 _READ_CHUNK = 1 << 20  # 1 MiB
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 
@@ -173,6 +177,28 @@ def extract_session_token(request: Request) -> str:
     if authorization.lower().startswith("bearer "):
         return authorization[7:].strip()
     return ""
+
+
+def gate_digest(token: str) -> str:
+    """Digest des Zugangs-Tokens (wird im Gate-Cookie abgelegt)."""
+    return hashlib.sha256(str(token or "").encode("utf-8")).hexdigest()
+
+
+def gate_token_ok(request: Request, settings: Settings) -> bool:
+    """True, wenn der Zugangs-Token vorgelegt wurde (Cookie oder Header/Bearer)."""
+    if not settings.token_required:
+        # Kein Token konfiguriert -> kein Gate (Altbetrieb/Test).
+        return True
+    expected = gate_digest(settings.api_token)
+    cookie = request.cookies.get(GATE_COOKIE, "").strip()
+    if cookie and secrets.compare_digest(cookie, expected):
+        return True
+    provided = request.headers.get(TOKEN_HEADER, "").strip()
+    if not provided:
+        authorization = request.headers.get("Authorization", "").strip()
+        if authorization.lower().startswith("bearer "):
+            provided = authorization[7:].strip()
+    return bool(provided) and secrets.compare_digest(provided, settings.api_token)
 
 
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}

@@ -36,6 +36,7 @@ from .pipeline import AnalysisService, LiveTranscriber, PipelineRunner, Pipeline
 from .security import require_token
 from .storage import Storage
 from .utils import utcnow
+from .vault import FileVault
 
 logger = logging.getLogger("smemo")
 
@@ -150,18 +151,63 @@ async def _maintenance_loop(context: AppContext, interval_seconds: float = 300.0
             logger.exception("Wartungsdurchlauf fehlgeschlagen")
 
 
+def _warn_orphaned_files(storage: Storage) -> None:
+    """Warnt, wenn ein NEUER Master-Key erzeugt wurde, aber verschlüsselte Dateien existieren.
+
+    Dann fehlt ``data/keys/master.key`` (verloren/nie gesichert) und die Dateien
+    aus Stufe 2 sind ohne den alten Key nicht mehr entschlüsselbar.
+    """
+    from .crypto.files import is_sealed_file
+
+    checked = 0
+    for base in ("raw", "work", "profiles"):
+        folder = storage.root / base
+        if not folder.is_dir():
+            continue
+        for path in folder.rglob("*"):
+            if not path.is_file():
+                continue
+            checked += 1
+            if is_sealed_file(path):
+                logger.error(
+                    "Neuer Master-Key erzeugt, aber verschlüsselte Dateien gefunden "
+                    "(z. B. %s): Ohne den ALTEN data/keys/master.key sind diese Dateien "
+                    "nicht lesbar. Backup einspielen oder Aufnahmen neu hochladen.",
+                    path,
+                )
+                return
+            if checked >= 200:
+                return
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or get_settings()
     _configure_logging(settings.log_level)
     settings.ensure_directories()
+    if settings.multi_user and not settings.token_required:
+        logger.warning(
+            "Kein Zugangs-Token gesetzt (SMEMO_API_TOKEN leer): Die Oberfläche ist "
+            "ohne Gate erreichbar (/gate entfällt), es gilt nur die Benutzer-Anmeldung."
+        )
 
     database = Database(settings.db_path)
     database.init_schema()
+    keyring = Keyring(settings.keyring_path)
     storage = Storage(settings)
+    storage.attach_vault(
+        FileVault(
+            key=keyring.file_key,
+            root=storage.root,
+            tmp_dir=storage.tmp_dir,
+            key_id=keyring.key_id,
+            enabled=settings.encrypt_files,
+        )
+    )
     engines = build_engines(settings)
     llm = build_llm_router(settings)
+    if keyring.created:
+        _warn_orphaned_files(storage)
     analysis = AnalysisService(settings, database, llm)
-    keyring = Keyring(settings.keyring_path)
     auth = AuthService(settings, database, keyring)
     # Ein Arbeits-Thread für alle CPU-intensiven Schritte: ihm bleiben einige
     # Kerne für den HTTP-Server frei, damit die Web-UI erreichbar bleibt.

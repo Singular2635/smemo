@@ -189,6 +189,9 @@ class Settings(BaseSettings):
     # Master-Key für die Envelope-Verschlüsselung. Leer = <data>/keys/master.key.
     # Für Container empfohlen: Docker-Secret, z. B. /run/secrets/smemo_mk
     master_key_file: Path | None = None
+    # Stufe 2: Audio-Dateien, Embeddings und Sprecherprofile auf der Platte
+    # verschlüsseln (AES-256-GCM, Schlüssel aus dem Master-Key abgeleitet).
+    encrypt_files: bool = True
     # Lebensdauer einer Anmeldung (absolut / Untätigkeit).
     session_ttl_hours: int = 12
     session_idle_minutes: int = 60
