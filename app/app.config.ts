@@ -5,7 +5,7 @@ export default ({ config }: ConfigContext): ExpoConfig => {
   return {
     ...config,
     name: 'Smemo', slug: 'smemo-mobile', scheme: 'smemo', version: '0.1.0',
-    orientation: 'portrait', userInterfaceStyle: 'dark',
+    orientation: 'portrait', userInterfaceStyle: 'automatic',
     ios: {
       supportsTablet: true, bundleIdentifier: 'com.singular2635.smemo',
       infoPlist: {

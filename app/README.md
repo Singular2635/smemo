@@ -14,6 +14,11 @@ Sprechererkennung und KI-Auswertung laufen auf dem Smemo-Rechner, nicht auf dem 
 - Sprache automatisch erkennen oder Deutsch, Schweizerdeutsch bzw. Englisch vorgeben.
 - Vorhandene KI-Vorlagen aus dem Backend laden und Auswertungen starten/anzeigen.
 - Fehlgeschlagene Transkriptionen erneut verarbeiten.
+- Native Tab-Navigation für Gespräche und Server-Verbindung; Aufnahme als eigener Dialog.
+- Gesprächssuche, Statusfilter und Suche nach Text oder Sprecher im Transkript.
+- Mikrofonpegel aus der tatsächlichen Aufnahme und lokale Audiovorschau mit Wiedergabe und Positionsregler.
+- Lesbare Auswertungen, native Vorlagenauswahl und Teilen über den Systemdialog.
+- Systemabhängiger Hell-/Dunkelmodus, skalierbare Schrift und reduzierte Animationen bei entsprechender Geräteeinstellung.
 
 Dies ist eine erste Entwicklungsbasis. Die Bundles und native Konfiguration wurden geprüft;
 die Android-App wurde im lokalen Emulator mit dem Backend verbunden und nach einem
@@ -109,6 +114,14 @@ Für Produktion HTTPS verwenden und Paket-/Bundle-ID vor Veröffentlichung prüf
 
 ## Prüfungen und Builds
 
+Das Redesign wurde im lokalen Android-Development-Build mit echten Backend-Daten
+geprüft: Suche und leere Ergebnisse, Statusfilter, Transkriptsuche, native
+Vorlagenauswahl, System-Teilen, fehlerhafte und erfolgreiche Verbindungsprüfung,
+eine kurze lokale Aufnahme, Audiovorschau, Wiederherstellung und Verwerfen des
+Entwurfs sowie Sprachwechsel. Hell-/Dunkelwechsel und 160 % Systemschrift wurden
+im Emulator geprüft. Native iOS-Gerätetests und eine Leistungsprüfung auf echten
+Geräten stehen weiterhin aus.
+
 ```bash
 npm run check
 npm test
@@ -132,8 +145,12 @@ npx eas-cli@latest build --profile production --platform ios
 ## Struktur
 
 ```text
-src/app/               Expo-Router-Screens: Meetings, Verbindung, Aufnahme, Detail
-src/components/ui.tsx  Gemeinsame UI-Bausteine und Farben
+src/app/(tabs)/        Native Tabs mit Gesprächsliste und Verbindung
+src/app/record.tsx     Aufnahme, Import, persistenter Entwurf und Vorschau
+src/app/session/       Auswertungen, Transkript und Suche
+src/app/analysis/      Native Vorlage-Auswahl als Form Sheet
+src/components/        Gemeinsame UI-Bausteine, Symbole und Audio-Vorschau
+src/theme/             Semantische Farben, Marke, Typografie, Abstände und Bewegung
 src/lib/api.ts         Authentifizierter API-Client mit Zeitlimits und Fehlermeldungen
 src/lib/connection.tsx Verbindung und sicherer Credential-Speicher
 src/lib/types.ts       Datentypen und Statusanzeige passend zum Backend

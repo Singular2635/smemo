@@ -20,6 +20,11 @@ export function createApi(connection: Connection) {
       if (connection.token) headers.set('X-API-Token', connection.token);
       const response = await fetch(`${connection.url}/api${path}`, {
         ...init, headers, signal: controller.signal,
+      }).catch(error => {
+        // Expo's native fetch can reject with Error (not just TypeError).
+        // Translate transport errors here, before handling HTTP/API errors.
+        if (controller.signal.aborted) throw error;
+        throw new Error('Server nicht erreichbar. Adresse und Netzwerkverbindung prüfen.');
       });
       if (!response.ok) {
         if (response.status === 401) throw new Error('Der API-Token ist ungültig. Bitte die Verbindung prüfen.');
@@ -29,7 +34,7 @@ export function createApi(connection: Connection) {
       if (response.status === 204) return undefined as T;
       return await response.json() as T;
     } catch (error) {
-      if (error instanceof Error && error.name === 'AbortError') {
+      if (controller.signal.aborted || (error instanceof Error && error.name === 'AbortError')) {
         throw new Error('Der Server antwortet nicht rechtzeitig. Bitte die Verbindung prüfen.');
       }
       if (error instanceof TypeError) {
