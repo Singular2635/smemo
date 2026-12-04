@@ -96,3 +96,19 @@ def test_chunks_require_capturing_state(client) -> None:
     client.post(f"/api/capture/sessions/{session_id}/finish")
     late = _post_chunk(client, session_id, track, 1, make_pcm_chunk(1.0))
     assert late.status_code == 409
+
+
+def test_index_shows_running_captures_and_no_capture_page(client) -> None:
+    """Der Reiter „Aufnehmen“ ist weg; laufende Aufnahmen stehen auf der Übersicht."""
+    page = client.get("/")
+    assert page.status_code == 200
+    assert "Laufende Aufnahmen" in page.text
+    assert 'id="active-sessions"' in page.text
+    assert 'href="/capture"' not in page.text
+    assert client.get("/capture").status_code == 404
+
+    # Laufende Session erscheint in der Liste der API (Grundlage der Anzeige).
+    created = _create(client, source="split")
+    listed = client.get("/api/sessions").json()["sessions"]
+    running = [item for item in listed if item["status"] == "capturing"]
+    assert any(item["id"] == created["session_id"] for item in running)

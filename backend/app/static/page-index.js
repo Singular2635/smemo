@@ -8,6 +8,7 @@
   const form = document.getElementById("upload-form");
   const uploadButton = document.getElementById("upload-button");
   const tableWrap = document.getElementById("session-table");
+  const activeTable = document.getElementById("active-sessions");
   let pollTimer = null;
 
   function setFile(file) {
@@ -126,15 +127,60 @@
     tableWrap.appendChild(table);
   }
 
+  // Laufende Aufnahmen (vom nativen Client) – auf der Übersicht sichtbar.
+  function renderActive(sessions) {
+    const counter = document.getElementById("active-count");
+    const active = sessions.filter(function (session) { return session.status === "capturing"; });
+    if (counter) counter.textContent = active.length ? active.length + " läuft" : "";
+    if (!activeTable) return;
+    activeTable.replaceChildren();
+    if (!active.length) {
+      activeTable.appendChild(S.el("p", { class: "muted", text: "keine aktive Aufnahme" }));
+      return;
+    }
+    const table = S.el("table");
+    table.appendChild(S.el("thead", {}, S.el("tr", {},
+      S.el("th", { text: "Titel" }),
+      S.el("th", { text: "Quelle" }),
+      S.el("th", { text: "Dauer" }),
+      S.el("th", { text: "Live-Vorschau" }),
+      S.el("th", { text: "" })
+    )));
+    const body = S.el("tbody");
+    active.forEach(function (session) {
+      body.appendChild(S.el("tr", {},
+        S.el("td", {}, S.el("a", {
+          href: "/sessions/" + session.id,
+          text: session.title || "(ohne Titel)",
+        })),
+        S.el("td", { text: session.capture_source || "–" }),
+        S.el("td", { text: S.formatDuration(session.duration_ms) }),
+        S.el("td", { text: session.live ? "aktiv" : "aus" }),
+        S.el("td", {}, S.el("a", {
+          class: "button ghost",
+          href: "/sessions/" + session.id,
+          text: "Ansehen",
+        }))
+      ));
+    });
+    table.appendChild(body);
+    activeTable.appendChild(table);
+  }
+
   async function load() {
     try {
       const data = await S.api("/api/sessions");
-      renderSessions(data.sessions || []);
-      const active = (data.sessions || []).some(function (session) { return S.isActive(session.status); });
+      const sessions = data.sessions || [];
+      renderActive(sessions);
+      renderSessions(sessions);
+      const active = sessions.some(function (session) { return S.isActive(session.status); });
       if (pollTimer) { window.clearTimeout(pollTimer); pollTimer = null; }
       if (active) pollTimer = window.setTimeout(load, 1500);
     } catch (error) {
       tableWrap.replaceChildren(S.el("p", { class: "error-line", text: error.message }));
+      if (activeTable) {
+        activeTable.replaceChildren(S.el("p", { class: "error-line", text: error.message }));
+      }
     }
   }
 
