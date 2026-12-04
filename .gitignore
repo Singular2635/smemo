@@ -5,6 +5,7 @@ recordings/
 
 # --- secrets ---------------------------------------------------------------
 .env
+.env.android
 *.secret
 *.token
 
