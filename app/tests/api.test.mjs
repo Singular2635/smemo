@@ -40,6 +40,15 @@ test('invalid credentials reject the connection', async () => {
   await assert.rejects(createApi({ url: baseUrl, token: 'wrong' }).verify(), /API-Token ist ungültig/);
 });
 
+test('native connection failures show a useful message without Java transport details', async t => {
+  t.mock.method(globalThis, 'fetch', async () => {
+    throw new Error('fetch failed: java.net.ConnectException: Failed to connect');
+  });
+  await assert.rejects(createApi({ url: baseUrl, token: 'local-test-token' }).verify(), {
+    message: 'Server nicht erreichbar. Adresse und Netzwerkverbindung prüfen.',
+  });
+});
+
 test('analysis creation uses the existing backend contract', async () => {
   await createApi({ url: baseUrl, token: 'local-test-token' }).analyze('meeting-1', 'summary');
   const call = calls.at(-1);
