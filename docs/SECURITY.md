@@ -15,15 +15,60 @@ Telemetrie und keine externen API-Aufrufe zur Laufzeit.
 
 ## 2. Authentifizierung
 
-* `SMEMO_API_TOKEN` ist optional. Ist er gesetzt, verlangt jede `/api/*`-Route
-  den Token als `X-API-Token`, `Authorization: Bearer …` oder HttpOnly-Cookie
-  (`/api/auth/login`, `SameSite=Strict`, 12 h).
-* Öffentlich bleiben nur `/api/health`, `/api/auth/status` und `/api/auth/login`.
-* Vergleich mit `secrets.compare_digest` (kein Timing-Leak), Login drosselt Fehlversuche.
-* Der Token steht **nie** im Code oder im Repo – nur in `.env`/Umgebungsvariablen.
-  `.env` ist in `.gitignore`.
+**Zwei Betriebsarten** (`SMEMO_MULTI_USER`):
 
-## 3. Datei- und Pfadsicherheit
+* **Benutzerkonten (Standard):** Anmeldung mit Benutzername + Passwort.
+  * Passwörter als **Argon2id**-Hash (`m=64 MiB, t=3, p=2`, PHC-String) – nie
+    verschlüsselt, nie im Klartext, nie im Log.
+  * Anmelde-Sitzung = zufälliges Token; in der DB liegt nur sein **SHA-256-Hash**
+    (`auth_sessions`). Transport als **HttpOnly-Cookie** (Browser, `SameSite=Strict`)
+    oder `Authorization: Bearer` (App/CLI).
+  * **CSRF**: Für Cookie-Anmeldungen verlangen schreibende Anfragen zusätzlich den
+    Header `X-CSRF-Token` (Double-Submit, Wert im lesbaren `smemo_csrf`-Cookie).
+  * Sperre nach 5 Fehlversuchen (10 min), konstante Antwortzeit bei unbekanntem
+    Benutzernamen, Audit-/Login-Zeitstempel in der DB.
+  * **Rollen**: `admin` (verwaltet Benutzer + sieht alle Aufnahmen) und `user`
+    (sieht **nur eigene** Sessions, serverseitig erzwungen).
+  * Beim ersten Start wird `admin` angelegt: Standard-Login **`admin` / `admin`**
+    (kein Zwangswechsel). `SMEMO_ADMIN_INITIAL_PASSWORD` überschreibt das Passwort
+    vor dem ersten Start. Das Standard-Passwort nach dem ersten Login ändern
+    (`/users`) oder per `scripts/set_password.py`.
+* **Shared-Token (`SMEMO_MULTI_USER=false`):** wie bisher ein Token für alles
+  (Altbetrieb/Tests). Der Token bleibt im Benutzermodus als **Break-Glass-Zugang**
+  (Admin) gültig.
+
+Details: `backend/app/auth.py`, `backend/app/api/routes_users.py`, `security.py`.
+
+## 2b. Verschlüsselung (Stand: Stufe 1)
+
+Bereits implementiert (`backend/app/crypto/`):
+
+* **Master-Key** (32 Byte) außerhalb der DB: `<data>/keys/master.key` (0600) oder
+  Docker-Secret über `SMEMO_MASTER_KEY_FILE`. Er wird beim ersten Start erzeugt
+  und **einmalig als Warnung geloggt**.
+* **Schlüsselhierarchie:** `Master-Key → HKDF-SHA256 → KEK → DEK je Benutzer`
+  (AES-256-GCM, AAD = `user:<id>:dek`). Der verpackte DEK liegt in
+  `users.dek_wrapped`; das Klartext-Passwort ist daran **nicht** beteiligt.
+* **Feld-Sealing** (`crypto/sealing.py`): AES-256-GCM mit kontextgebundener AAD
+  (`tabelle:<id>:spalte`); Klartext-Altbestand wird weiterhin gelesen.
+* Passwort-Reset verändert nur den Passwort-Hash – der DEK bleibt nutzbar
+  (Admin kann Daten weiterhin lesen; bewusste „Escrow“-Variante).
+
+**Noch nicht aktiv** (Stufe 2/3, vorbereitet): Verschlüsselung der Audio-Dateien
+(`*.enc`, Streaming) und der sensiblen DB-Felder (Transkript, Analysen, Labels).
+Bis dahin liegen diese Inhalte wie bisher im Klartext auf dem Datenträger.
+
+## 2c. Benutzer & Datenisolation
+
+* `sessions.user_id` und `voice_profiles.user_id` ordnen Daten einem Konto zu.
+* Jeder sessionbezogene Endpunkt prüft den Besitz serverseitig
+  (`deps.can_access_session`); fremde Sessions liefern `404` (keine Existenz-Leaks).
+* `GET /api/sessions` filtert nach `user_id`; nur Admins sehen alles.
+* Voice-Profile werden dem Besitzer zugeordnet und beim Profilabgleich der
+  Pipeline nur für dessen Sessions verwendet.
+* Benutzerverwaltung nur für Admins (`/api/users`); der letzte Admin kann weder
+  degradiert noch gelöscht werden.
+
 
 * **Upload-Validierung**: Endungs-Allowlist (`SMEMO_ALLOWED_AUDIO_EXTENSIONS`) **und**
   Magic-Byte-Sniffing (RIFF/WAVE, fLaC, OggS, ftyp, ID3, MPEG-Frame-Sync, EBML, ASF, AIFF).
@@ -81,6 +126,8 @@ Telemetrie und keine externen API-Aufrufe zur Laufzeit.
 
 * Trennung: `data/raw` (Roh-Audio/PCM), `data/work` (16 kHz WAV), `data/exports`,
   `data/profiles` (nur `.npy`-Embeddings, keine Audios), `data/smemo.sqlite3`.
+* Schlüssel: `data/keys/master.key` (oder Docker-Secret) – **getrennt** von `data/`
+  sichern, sonst sind verschlüsselte Daten später nicht mehr lesbar.
 * Keine Audio- oder Transkriptdaten verlassen den Rechner.
 * Löschen einer Session entfernt Audio, Transkript, Cluster und Analysen.
 * Modelle liegen in `models/` (Bind-Mount, auf dem Host sichtbar): `sherpa/` für
@@ -88,7 +135,11 @@ Telemetrie und keine externen API-Aufrufe zur Laufzeit.
 
 ## 8. Bewusste Grenzen (Prototyp)
 
-* Keine Benutzerverwaltung/Rollen: ein Token = Vollzugriff (Einzelplatz-Annahme).
-* Keine Verschlüsselung im Ruhezustand – BitLocker/FileVault/LUKS wird vorausgesetzt.
-* SQLite ohne Mehrbenutzer-Transaktionen; ein Worker-Prozess.
+* **Verschlüsselung erst Stufe 1:** Benutzer-Schlüssel (DEK) sind verpackt, aber
+  Audio-Dateien, Transkripte und Analysen liegen noch im Klartext (Stufe 2/3 folgt).
+  Bis dahin Festplattenverschlüsselung (BitLocker/FileVault/LUKS) voraussetzen.
+* Ein Benutzer pro Konto; Rollen `admin`/`user`. Feingranulare Rechte (z. B.
+  Freigaben zwischen Benutzern, TOTP/WebAuthn) folgen.
+* SQLite ohne Mehrbenutzer-Transaktionen; ein Worker-Prozess. Weitere DBs
+  (PostgreSQL/MariaDB/MSSQL) sind vorbereitet, aber noch nicht verdrahtet.
 * Live-Vorschau-Segmente sind ungenauer als die finale Transkription.

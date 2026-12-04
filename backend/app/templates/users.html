@@ -1,0 +1,52 @@
+{% extends "base.html" %}
+{% block title %}Konto – Smemo{% endblock %}
+{% block scripts %}<script src="/static/page-users.js?v={{ asset_version }}" defer></script>{% endblock %}
+
+{% block content %}
+<div id="account-root">
+  <section class="panel">
+    <h1>Konto</h1>
+    <p class="muted" id="account-info">Lade Konto …</p>
+
+    <form id="password-form" class="form">
+      <div class="grid-3">
+        <label>Aktuelles Passwort
+          <input type="password" id="current-password" autocomplete="current-password" />
+        </label>
+        <label>Neues Passwort
+          <input type="password" id="new-password" autocomplete="new-password" minlength="10" />
+        </label>
+        <label>Neues Passwort wiederholen
+          <input type="password" id="new-password-2" autocomplete="new-password" minlength="10" />
+        </label>
+      </div>
+      <div class="row">
+        <button type="submit" class="button primary">Passwort ändern</button>
+        <span class="muted">Nach dem Ändern wirst du abgemeldet.</span>
+      </div>
+    </form>
+  </section>
+
+  <section class="panel hidden" id="admin-panel">
+    <h2>Benutzerverwaltung</h2>
+    <p class="muted">
+      Benutzer sehen ausschließlich ihre eigenen Aufnahmen. Administratoren dürfen alles
+      verwalten (inkl. Passwort-Reset).
+    </p>
+    <form id="user-form" class="row wrap" autocomplete="off">
+      <input type="text" id="new-username" placeholder="Benutzername" minlength="3" maxlength="64" />
+      <input type="password" id="new-user-password" placeholder="Startpasswort (min. 10 Zeichen)"
+             autocomplete="new-password" minlength="10" />
+      <select id="new-user-role">
+        <option value="user">Benutzer</option>
+        <option value="admin">Administrator</option>
+      </select>
+      <button type="submit" class="button primary">Benutzer anlegen</button>
+      <span class="muted" id="user-hint"></span>
+    </form>
+    <div id="user-list" class="table-wrap">
+      <p class="muted">Lade Benutzer …</p>
+    </div>
+  </section>
+</div>
+{% endblock %}

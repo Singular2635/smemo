@@ -66,10 +66,13 @@ Der Launcher erkennt die Plattform und bündelt alle Startwege in einem Fenster:
 
 * **Backend starten / stoppen**, **Frontend öffnen** (Web-UI im Browser)
 * **Aufnahme-Fenster öffnen** (Mikrofon, Ausgänge, Programme + Pegel)
-* **Alles starten**: Backend, Browser und Aufnahme-Fenster nacheinander
 * **Voraussetzungen prüfen** und **Fehlendes installieren**: `.env` + Token,
   Docker/Compose, Container (optional neu bauen), Sprecher-Modelle, LLM-Modell und
   die Client-Umgebung (`.venv-client`, inkl. `proc-tap` auf Windows)
+* **Docker-Check beim Start**: Läuft Docker nicht, zeigt der Launcher rot
+  „Backend kann nicht gestartet werden, weil Docker nicht gestartet werden kann“
+  (inkl. Grund: nicht installiert, Dienst aus, Compose fehlt) und deaktiviert
+  „Backend starten“, bis Docker bereit ist.
 * **Dunkelgraues Design** ist Standard; hell mit `SMEMO_GUI_THEME=light`
   (`$env:SMEMO_GUI_THEME="light"` vor dem Start setzen).
 
@@ -312,16 +315,28 @@ In der Übersichtsliste gibt es zusätzlich einen Mini-Balken je Aufnahme.
 
 * **Suche**: Das Feld über dem Transkript filtert nach Text und Sprecher, Treffer
   werden markiert und gezählt („x von y Abschnitten“).
-* **Ein-/Ausklappen**: Das Transkript lässt sich ausblenden; der Zustand bleibt beim
-  automatischen Aktualisieren (Polling) erhalten.
+* **Ein-/Ausklappen**: Das Transkript lässt sich über „Einklappen“/„Ausklappen“
+  ausblenden. Der Zustand bleibt beim automatischen Aktualisieren (Polling) und –
+  pro Aufnahme – auch nach einem Neuladen der Seite erhalten.
 * **Abschnitt anhören**: Der ▶-Knopf je Zeile springt auf die **Spur des Abschnitts**
   (bei getrennten Aufnahmen) und stoppt am Segmentende. Der Player lädt die Spur
   explizit (`preload="none"` + `load()`), damit der Sprung nicht stumm bleibt.
+* **Transkript exportieren**: Die Export-Leiste über dem Transkript bietet
+  **PDF**, Markdown, TXT, JSON und SRT (`GET /api/sessions/{id}/export?format=…`).
+  Direkt am Transkript gibt es zusätzlich „Transkript als PDF“. Das PDF enthält
+  Kopf (Titel, Datum, Dauer, Teilnehmende), das komplette Transkript und die
+  Auswertungen – erzeugt ohne Zusatzbibliotheken (`exporters/documents.py`).
 * **Auswertung exportieren**: In jeder fertigen KI-Auswertung gibt es „Kopieren“
   (Zwischenablage), „PDF“ und „Word“ (DOCX, offenes OOXML-Format – Word/LibreOffice
   lesen es direkt). Beides entsteht im Backend **ohne Zusatzbibliotheken**
   (`backend/app/exporters/documents.py`), der Dateiname enthält Aufnahme + Auswertung.
 * Endpunkt: `GET /api/sessions/{id}/analyses/{analysis_id}/export?format=pdf|docx|markdown|text`
+
+> **Frontend-Änderungen sichtbar machen:** Templates und `/static` liegen im
+> Docker-Image. Nach einem Update daher `docker compose up -d --build api`
+> (Launcher: „Fehlendes installieren“ mit „Image neu bauen“). Die Assets tragen
+> ein Versions-Token (`?v=…`), damit der Browser nicht die alte JS-/CSS-Datei
+> aus dem Cache nimmt.
 
 ## 5. Verifikation (konkrete Tests)
 
@@ -371,6 +386,40 @@ Erwartetes Ergebnis des Smoke-Tests (Mock-Engines):
 
 Mit echten Engines (`SMEMO_MOCK_PIPELINE=false`) dauert die Transkription je nach
 Modell und CPU länger; der Smoke-Test pollt bis zu 90 s.
+
+## 5b. Benutzer, Rollen und Schlüssel
+
+Ab Version 0.4 gibt es **Benutzerkonten** (Standard, `SMEMO_MULTI_USER=true`):
+
+* Beim ersten Start wird **`admin`** angelegt. **Standard-Login: Benutzer `admin`,
+  Passwort `admin`** (kein Zwangswechsel, damit der Einstieg sofort klappt).
+  Eigenes Startpasswort vor dem ersten Start: `SMEMO_ADMIN_INITIAL_PASSWORD` in `.env`.
+  Bitte nach dem ersten Login unter **Konto → Passwort ändern** ersetzen.
+* **Administratoren** sehen alle Aufnahmen und verwalten Benutzer
+  (`/users` → „Benutzerverwaltung“): anlegen, Rolle wechseln, deaktivieren,
+  Passwort setzen, löschen.
+* **Benutzer** sehen ausschließlich **ihre eigenen** Aufnahmen (serverseitig erzwungen).
+* Passwörter werden mit **Argon2id** gehasht; die Anmeldung läuft über ein
+  HttpOnly-Session-Cookie (bzw. `Authorization: Bearer` für CLI/App) mit CSRF-Schutz.
+* Der bisherige `SMEMO_API_TOKEN` bleibt als **Break-Glass-Zugang** (Admin) gültig.
+
+**Master-Key (wichtig!):** Für die Verschlüsselung wird beim ersten Start
+`data/keys/master.key` erzeugt (oder `SMEMO_MASTER_KEY_FILE` / Docker-Secret).
+Diese Datei **getrennt von `data/` sichern** – ohne sie sind verschlüsselte Daten
+später nicht mehr lesbar.
+
+```powershell
+# Passwort auf dem Host setzen/zurücksetzen (Server vorher stoppen!):
+docker compose stop api
+python scripts/set_password.py --user admin --password admin --allow-weak
+docker compose start api
+# eigenes, sicheres Passwort (Richtlinie: min. 10 Zeichen):
+python scripts/set_password.py --user admin --password "MeinSicheresPasswort123"
+```
+
+> Stand: Verschlüsselung ist als **Stufe 1** aktiv (Master-Key, KEK, Benutzer-DEK,
+> Feld-Sealing). Die Verschlüsselung von Audio-Dateien und Transkriptfeldern folgt
+> als nächste Stufe – bis dahin `data/` mit BitLocker/FileVault/LUKS schützen.
 
 ## 6. Sicherheit & Datenschutz
 

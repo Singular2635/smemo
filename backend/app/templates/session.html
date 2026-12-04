@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% block title %}Aufnahme – Smemo{% endblock %}
-{% block scripts %}<script src="/static/page-session.js" defer></script>{% endblock %}
+{% block scripts %}<script src="/static/page-session.js?v={{ asset_version }}" defer></script>{% endblock %}
 
 {% block content %}
 <div id="session-root" data-session-id="{{ session_id }}">
@@ -48,11 +48,12 @@
     </div>
 
     <div class="row wrap" id="export-bar">
-      <span class="muted">Export:</span>
-      <a class="button ghost" data-format="markdown" href="#">Markdown</a>
-      <a class="button ghost" data-format="text" href="#">TXT</a>
-      <a class="button ghost" data-format="json" href="#">JSON</a>
-      <a class="button ghost" data-format="srt" href="#">SRT</a>
+      <span class="muted">Export (Transkript &amp; Auswertungen):</span>
+      <a class="button ghost export-link" data-format="markdown" href="#">Markdown</a>
+      <a class="button ghost export-link" data-format="text" href="#">TXT</a>
+      <a class="button ghost export-link" data-format="pdf" href="#" title="Aufnahme inkl. Transkript als PDF herunterladen">PDF</a>
+      <a class="button ghost export-link" data-format="json" href="#">JSON</a>
+      <a class="button ghost export-link" data-format="srt" href="#">SRT</a>
     </div>
   </section>
 
@@ -88,6 +89,12 @@
       >
         Einklappen
       </button>
+      <a
+        class="button ghost export-link"
+        data-format="pdf"
+        href="#"
+        title="Transkript als PDF herunterladen"
+      >Transkript als PDF</a>
     </div>
     <div id="transcript" class="transcript"><p class="muted">Lade Transkript …</p></div>
   </section>

@@ -85,10 +85,28 @@ def test_srt_export_uses_srt_timestamps() -> None:
     assert "Alex: Willkommen zum Kickoff." in text
 
 
+def test_pdf_export_contains_transcript_and_analyses() -> None:
+    payload, export_format = export_session("pdf", SESSION, SEGMENTS, CLUSTERS, ANALYSES)
+    assert export_format.extension == "pdf"
+    assert export_format.media_type == "application/pdf"
+    assert payload.startswith(b"%PDF-1.4")
+    assert payload.rstrip().endswith(b"%%EOF")
+    assert b"/Type /Catalog" in payload
+    assert b"Willkommen zum Kickoff." in payload
+    assert b"Zusammenfassung" in payload
+
+
+def test_pdf_export_encodes_umlauts_and_escapes_parentheses() -> None:
+    segments = [dict(SEGMENTS[0], text="Grüße aus Zürich (Test)")]
+    payload, _ = export_session("pdf", SESSION, segments, CLUSTERS, [])
+    assert "Grüße aus Zürich".encode("cp1252") in payload
+    assert rb"\(Test\)" in payload
+
+
 def test_unknown_format_raises() -> None:
     with pytest.raises(KeyError):
         export_session("docx", SESSION, SEGMENTS, CLUSTERS, ANALYSES)
 
 
 def test_all_formats_registered() -> None:
-    assert set(FORMATS) == {"markdown", "text", "json", "srt"}
+    assert set(FORMATS) == {"markdown", "text", "json", "srt", "pdf"}

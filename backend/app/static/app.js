@@ -35,8 +35,22 @@
     return node;
   }
 
+  function csrfToken() {
+    const match = document.cookie.match(/(?:^|;\s*)smemo_csrf=([^;]+)/);
+    return match ? decodeURIComponent(match[1]) : "";
+  }
+
   async function api(path, options) {
     const init = Object.assign({ credentials: "same-origin" }, options || {});
+    const method = String(init.method || "GET").toUpperCase();
+    // CSRF-Schutz: Bei Cookie-Anmeldung muss der Header bei schreibenden
+    // Anfragen mitgeschickt werden (Double-Submit-Token).
+    if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
+      const token = csrfToken();
+      if (token) {
+        init.headers = Object.assign({}, init.headers || {}, { "X-CSRF-Token": token });
+      }
+    }
     const response = await fetch(path, init);
     if (response.status === 401) {
       const next = encodeURIComponent(window.location.pathname + window.location.search);
@@ -253,18 +267,48 @@
 
   async function initAuthUi() {
     try {
-      const status = await api("/api/auth/status");
-      const link = document.getElementById("login-link");
-      if (link && status.token_required) link.classList.remove("hidden");
+      const status = await api("/api/auth/me");
+      const loginLink = document.getElementById("login-link");
+      const userLabel = document.getElementById("user-label");
+      const logoutButton = document.getElementById("logout-button");
+      const usersLink = document.getElementById("users-link");
+      if (!status.authenticated) {
+        if (loginLink) loginLink.classList.remove("hidden");
+        return;
+      }
+      if (loginLink) loginLink.classList.add("hidden");
+      const user = status.user || {};
+      const name = user.username || "";
+      if (userLabel) {
+        userLabel.textContent = name && name !== "(token)" ? name : "";
+        userLabel.classList.toggle("hidden", !userLabel.textContent);
+      }
+      if (usersLink) usersLink.classList.remove("hidden");
+      if (logoutButton) logoutButton.classList.remove("hidden");
     } catch (error) {
       /* Statusanzeige ist optional */
     }
   }
 
-  if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", initAuthUi);
-  } else {
+  async function logout() {
+    try {
+      await api("/api/auth/logout", { method: "POST" });
+    } catch (error) {
+      /* Abmelden darf nicht blockieren */
+    }
+    window.location.href = "/login";
+  }
+
+  function initModule() {
     initAuthUi();
+    const button = document.getElementById("logout-button");
+    if (button) button.addEventListener("click", logout);
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", initModule);
+  } else {
+    initModule();
   }
 
   window.Smemo = {

@@ -16,10 +16,19 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
-from .api import routes_analysis, routes_capture, routes_profiles, routes_sessions
-from .api import routes_system, routes_ui
+from .api import (
+    routes_analysis,
+    routes_capture,
+    routes_profiles,
+    routes_sessions,
+    routes_system,
+    routes_ui,
+    routes_users,
+)
 from .api.deps import AppContext
+from .auth import AuthService
 from .config import Settings, __version__ as app_version, get_settings
+from .crypto import Keyring
 from .db import Database
 from .engines import build_engines
 from .llm import build_llm_router
@@ -46,6 +55,22 @@ SECURITY_HEADERS = {
         "form-action 'self'; frame-ancestors 'none'"
     ),
 }
+
+
+def _asset_version() -> str:
+    """Cache-Busting-Token für ``/static`` (ändert sich bei jedem Image-Neubau).
+
+    Ohne Token liefern Browser nach einem Update u. U. die alte ``app.js`` bzw.
+    ``page-session.js`` aus dem Cache – neue UI-Funktionen blieben dann unsichtbar.
+    """
+    newest = 0.0
+    for directory in (TEMPLATES_DIR, STATIC_DIR):
+        for path in directory.rglob("*"):
+            try:
+                newest = max(newest, path.stat().st_mtime)
+            except OSError:
+                continue
+    return f"{app_version}-{int(newest)}"
 
 
 def _configure_logging(level: str) -> None:
@@ -75,10 +100,14 @@ def _recover_interrupted_sessions(db: Database) -> None:
 
 
 def _cleanup_once(context: AppContext) -> None:
-    """Abgelaufene Capture-Sessions und temporäre Dateien aufräumen."""
+    """Abgelaufene Capture-Sessions, Anmeldungen und temporäre Dateien aufräumen."""
     from . import repository as repo
 
     settings = context.settings
+    try:
+        context.auth.purge_expired()
+    except Exception:  # noqa: BLE001 - Wartung darf nie den Server beenden
+        logger.debug("Aufräumen abgelaufener Anmeldungen fehlgeschlagen", exc_info=True)
     now = utcnow()
     cutoff = now - timedelta(minutes=settings.capture_session_ttl_minutes)
     for row in context.db.query("SELECT id, created_at FROM sessions WHERE status = 'capturing'"):
@@ -132,6 +161,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     engines = build_engines(settings)
     llm = build_llm_router(settings)
     analysis = AnalysisService(settings, database, llm)
+    keyring = Keyring(settings.keyring_path)
+    auth = AuthService(settings, database, keyring)
     # Ein Arbeits-Thread für alle CPU-intensiven Schritte: ihm bleiben einige
     # Kerne für den HTTP-Server frei, damit die Web-UI erreichbar bleibt.
     worker = PipelineWorker(
@@ -150,19 +181,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         runner=runner,
         live=live,
         worker=worker,
+        keyring=keyring,
+        auth=auth,
     )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         maintenance = asyncio.create_task(_maintenance_loop(context))
         logger.info(
-            "Smemo %s bereit (data=%s, stt=%s, diarization=%s, llm=%s, worker=%s)",
+            "Smemo %s bereit (data=%s, stt=%s, diarization=%s, llm=%s, worker=%s, "
+            "multi_user=%s)",
             app_version,
             settings.data_root,
             engines.stt.name,
             engines.diarization.name,
             llm.default_provider,
             worker.describe(),
+            settings.multi_user,
         )
         try:
             yield
@@ -186,7 +221,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     app.state.settings = settings
     app.state.context = context
-    app.state.templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
+    templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
+    templates.env.globals["asset_version"] = _asset_version()
+    app.state.templates = templates
 
     @app.middleware("http")
     async def add_security_headers(request: Request, call_next):
@@ -201,11 +238,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(routes_capture.router, dependencies=protected)
     app.include_router(routes_analysis.router, dependencies=protected)
     app.include_router(routes_profiles.router, dependencies=protected)
+    app.include_router(routes_users.router, dependencies=protected)
     app.include_router(routes_system.router, dependencies=protected)
     app.include_router(routes_ui.router)
 
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
+    if settings.multi_user:
+        auth.bootstrap_admin()
     _recover_interrupted_sessions(database)
     return app
 

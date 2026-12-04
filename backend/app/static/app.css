@@ -336,6 +336,9 @@ label.inline-check {
   transition: width 0.4s ease;
 }
 .error-line { color: var(--danger); font-size: 13px; white-space: pre-wrap; }
+.login-separator { border: none; border-top: 1px solid var(--border); margin: 16px 0; }
+button.nav-link { background: none; border: none; font: inherit; cursor: pointer; padding: 0; }
+button.nav-link:hover { color: var(--text); }
 
 .toast {
   position: fixed;

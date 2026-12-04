@@ -115,6 +115,12 @@ def test_audio_and_export_endpoints(client, wav_bytes, wait_for) -> None:
     text = client.get(f"/api/sessions/{session_id}/export?format=text")
     assert text.status_code == 200
 
+    pdf = client.get(f"/api/sessions/{session_id}/export?format=pdf")
+    assert pdf.status_code == 200
+    assert pdf.headers["content-type"] == "application/pdf"
+    assert pdf.content.startswith(b"%PDF-1.4")
+    assert "attachment" in pdf.headers["content-disposition"]
+
     invalid = client.get(f"/api/sessions/{session_id}/export?format=docx")
     assert invalid.status_code == 400
 

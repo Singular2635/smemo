@@ -12,7 +12,7 @@ from .. import repository as repo
 from ..exporters import DOCUMENT_FORMATS, build_analysis_export
 from ..llm import LLMError, is_local_llm_url
 from ..prompts import load_prompts, parse_categories
-from .deps import context
+from .deps import can_access_session, context
 from .routes_sessions import _require_session
 
 router = APIRouter(prefix="/api", tags=["analysis"])
@@ -57,12 +57,20 @@ async def list_analyses(request: Request, session_id: str) -> dict:
     return {"analyses": repo.list_analyses(context(request).db, session_id)}
 
 
+def _require_analysis(request: Request, analysis_id: str) -> dict:
+    """Auswertung inkl. Besitzprüfung (Mandantentrennung)."""
+    ctx = context(request)
+    analysis = repo.get_analysis(ctx.db, analysis_id)
+    if analysis is not None:
+        session = repo.get_session(ctx.db, str(analysis.get("session_id")))
+        if session is not None and can_access_session(request, session):
+            return analysis
+    raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Auswertung nicht gefunden.")
+
+
 @router.get("/analyses/{analysis_id}")
 async def get_analysis(request: Request, analysis_id: str) -> dict:
-    analysis = repo.get_analysis(context(request).db, analysis_id)
-    if analysis is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Auswertung nicht gefunden.")
-    return analysis
+    return _require_analysis(request, analysis_id)
 
 
 @router.get("/sessions/{session_id}/analyses/{analysis_id}/export")
@@ -98,8 +106,7 @@ async def export_analysis(
 
 @router.delete("/analyses/{analysis_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_analysis(request: Request, analysis_id: str) -> Response:
-    if repo.get_analysis(context(request).db, analysis_id) is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Auswertung nicht gefunden.")
+    _require_analysis(request, analysis_id)
     repo.delete_analysis(context(request).db, analysis_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 

@@ -51,6 +51,7 @@ def make_actions(
     health=None,
     popen=None,
     browser=None,
+    on_output=None,
 ) -> LauncherActions:
     return LauncherActions(
         root=tmp_path,
@@ -60,7 +61,18 @@ def make_actions(
         popen=popen or (lambda command, **kwargs: FakeProcess()),
         browser=browser or (lambda url: url),
         sleep=lambda seconds: None,
+        on_output=on_output,
     )
+
+
+def capture_with(codes: dict[tuple[str, ...], int], *, default: int = 0):
+    """``capture``-Stub, der je Befehl einen Rückgabecode liefert."""
+
+    def capture(command, **kwargs) -> CommandResult:
+        argv = tuple(str(part) for part in command)
+        return CommandResult(argv, codes.get(argv, default), [])
+
+    return capture
 
 
 # -- config ------------------------------------------------------------------
@@ -144,6 +156,48 @@ def test_start_backend_stops_when_docker_missing(tmp_path: Path, monkeypatch) ->
     assert not runner.has("docker", "compose", "up")
 
 
+def test_docker_problem_reports_missing_cli(tmp_path: Path) -> None:
+    actions = make_actions(tmp_path, capture=capture_with({}, default=1))
+    problem = actions.docker_problem()
+    assert problem is not None
+    assert "nicht installiert" in problem
+
+
+def test_docker_problem_reports_stopped_daemon(tmp_path: Path) -> None:
+    actions = make_actions(tmp_path, capture=capture_with({("docker", "info"): 1}))
+    problem = actions.docker_problem()
+    assert problem is not None
+    assert "läuft nicht" in problem
+
+
+def test_docker_problem_is_none_when_ready(tmp_path: Path) -> None:
+    assert make_actions(tmp_path).docker_problem() is None
+
+
+def test_status_contains_docker_problem(tmp_path: Path) -> None:
+    actions = make_actions(tmp_path, capture=capture_with({("docker", "info"): 1}))
+    status = actions.status()
+    assert status["docker"] is False
+    assert "läuft nicht" in str(status["docker_problem"])
+
+
+def test_start_backend_explains_when_docker_cannot_start(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(actions_module, "WINDOWS", False)
+    lines: list[str] = []
+    runner = FakeRunner()
+    actions = make_actions(
+        tmp_path,
+        runner=runner,
+        capture=capture_with({}, default=1),
+        on_output=lines.append,
+    )
+    assert actions.start_backend() is False
+    assert any("weil Docker nicht gestartet werden kann" in line for line in lines)
+    assert not runner.has("docker", "compose", "up")
+
+
 def test_stop_backend_runs_compose_down(tmp_path: Path) -> None:
     runner = FakeRunner()
     actions = make_actions(tmp_path, runner=runner)
@@ -199,10 +253,10 @@ def test_start_recorder_without_client_raises(tmp_path: Path, monkeypatch) -> No
         actions.start_recorder()
 
 
-def test_start_everything_opens_browser(tmp_path: Path) -> None:
+def test_open_frontend_opens_browser(tmp_path: Path) -> None:
     opened: list[str] = []
     actions = make_actions(tmp_path, browser=opened.append)
-    assert actions.start_everything(open_browser=True, open_recorder=False) is True
+    assert actions.open_frontend() == actions.url
     assert opened == [actions.url]
 
 

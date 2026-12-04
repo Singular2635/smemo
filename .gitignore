@@ -7,6 +7,13 @@ recordings/
 .env
 *.secret
 *.token
+# Schlüssel (Master-Key der Verschlüsselung, Zertifikate) – nie ins Repo
+keys/
+data/keys/
+*.key
+*.pem
+*.p12
+*.pfx
 
 # --- python ----------------------------------------------------------------
 .venv/

@@ -56,6 +56,12 @@ async def login_page(request: Request) -> HTMLResponse:
     return _render(request, "login.html", "login")
 
 
+@router.get("/users", response_class=HTMLResponse)
+async def account_page(request: Request) -> HTMLResponse:
+    """Konto-Seite: Passwort ändern; für Admins zusätzlich die Benutzerverwaltung."""
+    return _render(request, "users.html", "users")
+
+
 @router.get("/sessions/{session_id}", response_class=HTMLResponse)
 async def session_page(request: Request, session_id: str) -> HTMLResponse:
     if not is_valid_session_id(session_id):
