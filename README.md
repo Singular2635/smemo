@@ -32,7 +32,7 @@ gleichwertig möglich – die Schnittstelle ist nur `POST /api/capture/sessions/
 ## 2. Projektstruktur
 
 Im Hauptordner liegt nur der Launcher (`smemo.cmd`/`smemo.py`/`smemo.sh`) plus
-Konfiguration (`docker-compose.yml`, `Dockerfile`, `.env`, `config.json`, `README.md`,
+Konfiguration (`docker-compose.yml`, `.env`, `config.json`, `README.md`,
 `pytest.ini`). Alle Start-/Aufnahmeskripte liegen sortiert in `scripts/`.
 
 ```
@@ -45,6 +45,8 @@ config.json           Einstellungen (Modelle, Sprecher, LLM, Limits) – kein Se
 launcher/             Launcher-Logik (Pfade, .env, Befehle, Aktionen, UI, Theme)
 backend/app/          FastAPI-App (API, UI, Pipeline, Engines, Exporte)
 backend/tests/        pytest-Suite mit Mock-Engines (ohne Modelle lauffähig)
+backend/Dockerfile    isoliertes Server-Image; Build-Context nur backend/
+backend/compose.yaml  eigenständiger Server-Stack mit persistenten Volumes
 client/smemo_client/  nativer Aufnahme-Client (soundcard/WASAPI-Loopback)
 scripts/              Modell-Download, lokaler Start, Verifikation
 docs/                 ARCHITECTURE.md, SECURITY.md
@@ -59,6 +61,11 @@ docker-compose.yml    api + ollama
 **Neu:** Die native iOS-/Android-App liegt in [`app/`](app/README.md).
 Unter Fedora/Linux ist auch eine Installation ohne Docker möglich:
 [`docs/LINUX.md`](docs/LINUX.md) beschreibt den Betrieb mit rootless Podman.
+
+**Server separat betreiben:** [`backend/README.md`](backend/README.md) beschreibt
+das eigenständige Docker-Compose-Paket. Nur den Ordner `backend/` auf den Server
+kopieren, Zugangsdaten in `.env` setzen und Modelle sowie Container dort starten.
+App, Aufnahme-Client und Launcher müssen dafür nicht mitinstalliert werden.
 
 ### Launcher-Fenster (alles per Klick)
 

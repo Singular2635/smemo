@@ -74,6 +74,15 @@ def _upload(client: TestClient, wav_bytes, title: str) -> dict:
 
 
 # --- Anmeldung & Zugriff ----------------------------------------------------
+def test_admin_bootstrap_does_not_log_initial_password(tmp_path, monkeypatch, caplog):
+    secret = "InitialPasswordMustStayPrivate123"
+    monkeypatch.setenv("SMEMO_ADMIN_INITIAL_PASSWORD", secret)
+    with TestClient(create_app(_settings(tmp_path))) as client:
+        assert _login(client, "admin", secret)["user"]["role"] == "admin"
+    assert "angelegt" in caplog.text
+    assert secret not in caplog.text
+
+
 def test_admin_bootstrap_and_login(users_client: TestClient) -> None:
     assert users_client.get("/api/auth/me").json() == {
         "multi_user": True,

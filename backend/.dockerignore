@@ -1,0 +1,11 @@
+# Only the server runtime enters the image/build context.
+*
+!Dockerfile
+!requirements.txt
+!config.json
+!app/
+!app/**
+**/__pycache__/
+**/*.py[cod]
+**/.env*
+**/*.log

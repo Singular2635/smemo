@@ -30,6 +30,13 @@
 * Ollama als eigener Container (offizielles Image) auf `127.0.0.1:11434`; das Backend
   spricht intern `http://ollama:11434` (Compose-Netz), nach außen ist nur localhost offen.
 
+Das eigenständige Server-Paket liegt vollständig in `backend/` mit eigenem
+Dockerfile, Compose-Datei, Konfiguration und Modell-Setup-Werkzeugen. Sein
+Compose-Stack veröffentlicht nur die API; Ollama ist ausschließlich intern
+erreichbar. Daten und Modelle liegen in benannten Volumes. Die Root-Compose-Datei
+bleibt für bestehende Launcher-/Bind-Mount-Installationen erhalten und verwendet
+dasselbe Dockerfile mit Build-Context `backend/`.
+
 ## 2. Komponenten
 
 | Komponente | Ort | Verantwortung |

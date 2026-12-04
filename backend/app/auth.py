@@ -149,13 +149,12 @@ class AuthService:
         )
         adopted = repo.assign_orphan_sessions(self.db, str(user["id"]))
         logger.warning(
-            "Benutzerverwaltung aktiv: Admin '%s' angelegt%s. Anmeldung: "
-            "Benutzer '%s' / Passwort '%s' – bitte zeitnah ändern "
-            "(Konto-Seite /users).",
+            "Benutzerverwaltung aktiv: Admin '%s' angelegt%s. "
+            "Startpasswort aus SMEMO_ADMIN_INITIAL_PASSWORD verwenden "
+            "(ohne Vorgabe gilt der dokumentierte Standard). "
+            "Passwort bitte auf der Konto-Seite /users ändern.",
             DEFAULT_ADMIN_USERNAME,
             f", {adopted} bestehende Aufnahme(n) übernommen" if adopted else "",
-            DEFAULT_ADMIN_USERNAME,
-            password,
         )
         return None
 

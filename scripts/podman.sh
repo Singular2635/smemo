@@ -21,7 +21,7 @@ PY
 
 case "$action" in
   build)
-    podman build --format docker -t "$api_image" -f Dockerfile .
+    podman build --format docker -t "$api_image" -f backend/Dockerfile backend
     ;;
   start)
     ensure_env
