@@ -42,6 +42,7 @@ from .speakers import (
     collect_cluster_audio,
     ordered_speakers,
 )
+from .worker import PipelineWorker
 
 logger = logging.getLogger(__name__)
 
@@ -68,12 +69,21 @@ class PipelineRunner:
         db: Database,
         engines: Engines,
         analysis: AnalysisService,
+        *,
+        worker: PipelineWorker | None = None,
     ) -> None:
         self.settings = settings
         self.storage = storage
         self.db = db
         self.engines = engines
         self.analysis = analysis
+        # CPU-intensive Schritte laufen in einem eigenen, gedrosselten Thread,
+        # damit Event-Loop und Web-UI während der Verarbeitung bedienbar bleiben.
+        self._owns_worker = worker is None
+        self.worker = worker or PipelineWorker(
+            keep_free_cores=settings.pipeline_cpu_cores_reserved,
+            low_priority=settings.pipeline_low_priority,
+        )
         self._lock = asyncio.Lock()
         self._tasks: set[asyncio.Task] = set()
 
@@ -84,6 +94,11 @@ class PipelineRunner:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
         return task
+
+    def shutdown(self) -> None:
+        """Gibt den Arbeits-Thread frei (nur, wenn der Runner ihn selbst erzeugt hat)."""
+        if self._owns_worker:
+            self.worker.shutdown()
 
     async def run(self, session_id: str) -> None:
         async with self._lock:
@@ -123,7 +138,7 @@ class PipelineRunner:
             progress=3,
             error="",
         )
-        prepared = await asyncio.to_thread(self._prepare_tracks, session_id)
+        prepared = await self.worker.run(self._prepare_tracks, session_id)
         if not prepared:
             raise PipelineError("Keine Audiodaten gefunden (leere Aufnahme?).")
 
@@ -156,7 +171,7 @@ class PipelineRunner:
                 total_seconds=max(0.1, int(item.track.get("duration_ms") or total_ms) / 1000.0),
             )
             try:
-                segments = await asyncio.to_thread(
+                segments = await self.worker.run(
                     self.engines.stt.transcribe,
                     item.wav,
                     language=language,
@@ -182,7 +197,7 @@ class PipelineRunner:
             stage_message="Sprache wird erkannt ...",
             progress=69,
         )
-        await asyncio.to_thread(self._language_report, session_id, transcribed, language or "")
+        await self.worker.run(self._language_report, session_id, transcribed, language or "")
 
         repo.update_session(
             self.db,
@@ -191,7 +206,7 @@ class PipelineRunner:
             stage_message="Sprecher werden erkannt und zugeordnet ...",
             progress=70,
         )
-        rows, diarization_used = await asyncio.to_thread(
+        rows, diarization_used = await self.worker.run(
             self._build_rows, session_id, transcribed, speaker_hint
         )
 

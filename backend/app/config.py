@@ -136,6 +136,9 @@ class Settings(BaseSettings):
     whisper_language: str = ""
     whisper_beam_size: int = 1
     whisper_download_root: Path | None = None
+    # CPU-Threads für CTranslate2. 0 = automatisch (alle Kerne minus der für den
+    # Server reservierten), damit die Web-UI während der Transkription bedienbar bleibt.
+    whisper_cpu_threads: int = 0
 
     # --- Sprechererkennung --------------------------------------------------
     diarization_engine: str = "sherpa_onnx"  # sherpa_onnx | none | mock
@@ -173,6 +176,11 @@ class Settings(BaseSettings):
     # --- Betrieb ------------------------------------------------------------
     log_level: str = "INFO"
     mock_pipeline: bool = False
+    # Verarbeitung läuft in einem eigenen, gedrosselten Thread (pipeline/worker.py).
+    # So viele Kerne bleiben für Server/Web-UI frei (0 = keinen freihalten).
+    pipeline_cpu_cores_reserved: int = 1
+    # Arbeits-Thread mit niedriger Priorität betreiben (Windows/Linux, best effort).
+    pipeline_low_priority: bool = True
 
     # --- Validierung --------------------------------------------------------
     @classmethod

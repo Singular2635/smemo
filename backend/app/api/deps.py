@@ -10,7 +10,7 @@ from ..config import Settings
 from ..db import Database
 from ..engines import Engines
 from ..llm import LLMRouter
-from ..pipeline import AnalysisService, LiveTranscriber, PipelineRunner
+from ..pipeline import AnalysisService, LiveTranscriber, PipelineRunner, PipelineWorker
 from ..storage import Storage
 
 
@@ -24,6 +24,7 @@ class AppContext:
     analysis: AnalysisService
     runner: PipelineRunner
     live: LiveTranscriber
+    worker: PipelineWorker
 
 
 def context(request: Request) -> AppContext:

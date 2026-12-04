@@ -16,6 +16,7 @@ from ..config import Settings
 from ..db import Database
 from ..engines import Engines
 from ..storage import Storage
+from .worker import PipelineWorker
 
 logger = logging.getLogger(__name__)
 
@@ -29,16 +30,29 @@ class LiveTranscriber:
         engines: Engines,
         *,
         max_pending: int = 2,
+        worker: PipelineWorker | None = None,
     ) -> None:
         self.settings = settings
         self.storage = storage
         self.db = db
         self.engines = engines
         self.max_pending = max(1, max_pending)
+        # Vorschau-Transkriptionen teilen sich den gedrosselten Arbeits-Thread mit
+        # der Pipeline, damit sie den Event-Loop (Web-UI) nicht ausbremsen.
+        self._owns_worker = worker is None
+        self.worker = worker or PipelineWorker(
+            keep_free_cores=settings.pipeline_cpu_cores_reserved,
+            low_priority=settings.pipeline_low_priority,
+        )
         self._semaphore = asyncio.Semaphore(1)
         self._pending = 0
         self._counter_lock = asyncio.Lock()
         self._tasks: set[asyncio.Task] = set()
+
+    def shutdown(self) -> None:
+        """Gibt den Arbeits-Thread frei (nur, wenn selbst erzeugt)."""
+        if self._owns_worker:
+            self.worker.shutdown()
 
     async def submit(
         self,
@@ -88,7 +102,7 @@ class LiveTranscriber:
         try:
             async with self._semaphore:
                 write_wav(wav, pcm16_to_float32(chunk), sample_rate)
-                segments = await asyncio.to_thread(
+                segments = await self.worker.run(
                     self.engines.stt.transcribe, wav, language=language
                 )
                 rows = [

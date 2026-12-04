@@ -386,6 +386,7 @@ einstellbar über den Launcher → **Einstellungen**.
 | Standard-Provider | `local` | `llm_provider` |
 | Sprecher-Zusammenführung | automatisch (0.72) | `speaker_merge_threshold` |
 | Kurze Cluster | 800 ms | `min_speaker_segment_ms` |
+| Rechenlast der Verarbeitung | 1 Kern bleibt frei, niedrige Priorität | `pipeline_cpu_cores_reserved`, `pipeline_low_priority`, `whisper_cpu_threads` |
 
 Ohne Diarization-Modelle läuft alles weiter: die Pipeline fällt auf einen Sprecher
 zurück (Status wird im UI angezeigt). `"mock_pipeline": true` erzeugt Demo-Ergebnisse
