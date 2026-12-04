@@ -16,12 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from .commands import CommandRunner, OutputSink, run_capture
-from .config import (
-    base_url,
-    ensure_env,
-    ollama_model,
-    read_env,
-)
+from .config import base_url, ensure_env, read_env
 from .paths import (
     WINDOWS,
     docker_desktop_path,
@@ -30,6 +25,7 @@ from .paths import (
     venv_python,
     venv_pythonw,
 )
+from .settings import config_path, ensure_config, load_config, read_value, save_config
 
 
 @dataclass(slots=True)
@@ -124,6 +120,35 @@ class LauncherActions:
             "docker": self.docker_ready(),
             "client": self.client_ready(),
         }
+
+    # -- Einstellungen (config.json) -----------------------------------------
+    def settings_path(self) -> Path:
+        return config_path(self.root)
+
+    def ensure_settings(self) -> tuple[Path, bool]:
+        """``config.json`` anlegen, falls sie fehlt (Defaults)."""
+        path, created = ensure_config(self.root)
+        if created:
+            self.on_output(f"Einstellungen angelegt: {path}")
+        return path, created
+
+    def load_settings(self) -> dict[str, Any]:
+        return load_config(self.root)
+
+    def save_settings(self, values: dict[str, Any]) -> Path:
+        path = save_config(values, self.root)
+        self.on_output(f"Einstellungen gespeichert: {path}")
+        return path
+
+    def restart_backend(self) -> bool:
+        """Backend neu starten, damit geänderte Einstellungen greifen."""
+        self.on_output("Starte Backend neu (Einstellungen anwenden) …")
+        ok = self.runner.run(["docker", "compose", "restart", "api"]).ok
+        if ok:
+            self.wait_for_health()
+        else:
+            self.on_output("Neustart fehlgeschlagen.")
+        return ok
 
     # -- Voraussetzungen -----------------------------------------------------
     def requirements(self) -> list[CheckResult]:
@@ -228,7 +253,7 @@ class LauncherActions:
             )
         )
 
-        whisper = (self.settings.get("SMEMO_WHISPER_MODEL") or "").strip() or "small"
+        whisper = str(read_value(load_config(self.root), "whisper_model") or "small")
         whisper_root = model_root / "whisper"
         has_whisper = whisper_root.is_dir() and any(whisper_root.glob(f"*{whisper}*"))
         checks.append(
@@ -369,7 +394,7 @@ class LauncherActions:
             if not fetch.ok:
                 self.on_output("Hinweis: Sprecher-Modelle fehlen – Trennung bleibt inaktiv.")
 
-        model = ollama_model(self.settings)
+        model = str(read_value(load_config(self.root), "ollama_model") or "llama3.1:8b")
         self.on_output(f"Prüfe LLM-Modell ({model}) …")
         listing = self._capture(
             ["docker", "compose", "exec", "-T", "ollama", "ollama", "list"], timeout=30

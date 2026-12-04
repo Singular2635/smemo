@@ -75,7 +75,11 @@ def find_project_root() -> Path:
             resolved = candidate.resolve()
         except OSError:
             continue
-        if (resolved / "start.ps1").is_file() or (resolved / "docker-compose.yml").is_file():
+        if (
+            (resolved / "docker-compose.yml").is_file()
+            or (resolved / "scripts" / "start.ps1").is_file()
+            or (resolved / "start.ps1").is_file()
+        ):
             return resolved
     return Path.cwd().resolve()
 
@@ -123,7 +127,7 @@ def _apply_flat_theme(style: ttk.Style, *, dark: bool) -> None:
     background = "#111827" if dark else "#f3f4f6"
     card = "#1f2937" if dark else "#ffffff"
     foreground = "#e5e7eb" if dark else "#111827"
-    accent = "#3b82f6"
+    accent = "#2563eb"
     style.configure(".", background=background, foreground=foreground, font=("Segoe UI", 10))
     style.configure("TFrame", background=background)
     style.configure("TLabel", background=background, foreground=foreground)
@@ -145,6 +149,39 @@ def _apply_flat_theme(style: ttk.Style, *, dark: bool) -> None:
     style.configure("TCombobox", padding=4)
     style.configure("TEntry", padding=4)
     style.configure("TSpinbox", padding=4)
+    # Eingabefelder/Comboboxen: Feldhintergrund + Schrift kontrastreich (Darkmode!)
+    field_bg = "#2d2d30" if dark else "#ffffff"
+    field_edge = "#4a4a50" if dark else "#d1d5db"
+    for name in ("TEntry", "TCombobox", "TSpinbox"):
+        style.configure(
+            name,
+            fieldbackground=field_bg,
+            background=field_bg,
+            foreground=foreground,
+            bordercolor=field_edge,
+            lightcolor=field_edge,
+            darkcolor=field_edge,
+            arrowcolor=foreground,
+            padding=(6, 4),
+        )
+    style.map(
+        "TEntry",
+        fieldbackground=[("readonly", field_bg), ("disabled", _shade(field_bg, 0.08))],
+        foreground=[("disabled", _shade(foreground, -0.35 if dark else 0.45))],
+        selectbackground=[("!disabled", accent)],
+        selectforeground=[("!disabled", "#ffffff")],
+    )
+    style.map(
+        "TCombobox",
+        fieldbackground=[("readonly", field_bg), ("disabled", _shade(field_bg, 0.08))],
+        foreground=[
+            ("readonly", foreground),
+            ("disabled", _shade(foreground, -0.35 if dark else 0.45)),
+        ],
+        background=[("active", field_bg), ("readonly", field_bg)],
+        selectbackground=[("readonly", field_bg)],
+        selectforeground=[("readonly", foreground)],
+    )
 
 
 def configure_theme(root: tk.Tk) -> dict[str, str]:
@@ -168,14 +205,23 @@ def configure_theme(root: tk.Tk) -> dict[str, str]:
     background = style.lookup("TFrame", "background") or ("#1c1c1c" if dark else "#f3f4f6")
     foreground = style.lookup("TLabel", "foreground") or ("#e5e7eb" if dark else "#111827")
     accent = style.lookup("Accent.TButton", "background") or "#2563eb"
-    card = _shade(background, -0.06 if dark else 0.55)
+    card = _shade(background, 0.05 if dark else 0.55)
     edge = _shade(background, 0.12 if dark else -0.08)
     track = _shade(card, 0.14 if dark else -0.10)
-    muted = _shade(foreground, -0.35 if dark else 0.45)
+    muted = _shade(foreground, -0.25 if dark else 0.30)
     style.configure("Card.TLabel", background=card, foreground=foreground)
     style.configure("Muted.TLabel", background=card, foreground=muted)
     style.configure("Card.TCheckbutton", background=card, foreground=foreground)
     style.map("Card.TCheckbutton", background=[("active", card)])
+    field_bg = style.lookup("TEntry", "fieldbackground") or card
+    # Aufklapp-Liste der Comboboxen: Font als Tcl-Liste uebergeben, sonst zerlegt
+    # Tk "Segoe UI 10" beim Parsen ("expected integer but got UI") und das
+    # Aufklappen der Combobox scheitert komplett.
+    root.option_add("*TCombobox*Listbox.background", field_bg)
+    root.option_add("*TCombobox*Listbox.foreground", foreground)
+    root.option_add("*TCombobox*Listbox.selectBackground", accent)
+    root.option_add("*TCombobox*Listbox.selectForeground", "#ffffff")
+    root.option_add("*TCombobox*Listbox.font", ("Segoe UI", 10))
     try:
         root.configure(background=background)
     except tk.TclError:
@@ -190,9 +236,9 @@ def configure_theme(root: tk.Tk) -> dict[str, str]:
         "fg": foreground,
         "muted": muted,
         "accent": accent,
-        "ok": "#22c55e",
-        "warn": "#f59e0b",
-        "bad": "#ef4444",
+        "ok": "#4ade80" if dark else "#15803d",
+        "warn": "#fbbf24" if dark else "#b45309",
+        "bad": "#f87171" if dark else "#b91c1c",
     }
 
 
@@ -1073,10 +1119,20 @@ class SmemoGui:
         finally:
             api.close()
 
+    def _find_start_script(self) -> Path | None:
+        """``start.ps1`` im Projektordner oder in ``scripts/`` finden."""
+        for candidate in (
+            self.project_root / "scripts" / "start.ps1",
+            self.project_root / "start.ps1",
+        ):
+            if candidate.is_file():
+                return candidate
+        return None
+
     def _start_backend(self) -> bool:
-        script = self.project_root / "start.ps1"
-        if not script.is_file():
-            self._post("log", f"start.ps1 nicht gefunden: {script}")
+        script = self._find_start_script()
+        if script is None:
+            self._post("log", f"start.ps1 nicht gefunden (Projektordner: {self.project_root})")
             return False
         self._post("log", "Starte Backend (start.ps1 -NoBrowser, kann beim ersten Mal dauern) …")
         command = [

@@ -13,6 +13,8 @@ from typing import Any
 from . import __version__
 from .actions import CheckResult, LauncherActions
 from .paths import platform_label
+from .settings import read_raw
+from .settings_dialog import SettingsDialog
 from .theme import configure_theme
 
 POLL_MS = 120
@@ -40,6 +42,10 @@ class LauncherApp:
         self._build_ui()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self._poll_job = self.root.after(POLL_MS, self._poll)
+        try:
+            self.actions.ensure_settings()
+        except Exception as exc:  # noqa: BLE001 - Datei ist optional
+            self._log(f"Einstellungen konnten nicht angelegt werden: {exc}")
         self._log(f"Smemo-Launcher {__version__} – {platform_label()}")
         self._log(f"Projektordner: {self.actions.root}")
         self._refresh_status()
@@ -251,6 +257,14 @@ class LauncherApp:
             font=("Segoe UI", 10),
         ).pack(side="left", padx=(12, 0), pady=(6, 0))
         self._button(header, "refresh", "Aktualisieren", self._refresh_status, side="right")
+        self._button(
+            header,
+            "settings",
+            "Einstellungen",
+            self._cmd_open_settings,
+            side="right",
+            padx=(8, 0),
+        )
 
         self.backend_label = tk.Label(
             wrap,
@@ -454,6 +468,33 @@ class LauncherApp:
 
     def _cmd_check(self) -> None:
         self._run("Voraussetzungen prüfen", self.actions.requirements)
+
+    def _cmd_open_settings(self) -> None:
+        """Formular für config.json öffnen (Token/Secrets bleiben in .env)."""
+        try:
+            read_raw(root=self.actions.root)
+        except ValueError as exc:
+            messagebox.showwarning(
+                "config.json",
+                f"{exc}\n\nEs werden Standardwerte angezeigt.",
+                parent=self.root,
+            )
+        dialog = SettingsDialog(
+            self.root,
+            colors=self.colors,
+            values=self.actions.load_settings(),
+            on_save=self.actions.save_settings,
+        )
+        self.root.wait_window(dialog)
+        if dialog.saved_values is None:
+            return
+        self._set_state(f"Einstellungen gespeichert: {dialog.saved_path}", self.colors["ok"])
+        if messagebox.askyesno(
+            "Neustart",
+            "Backend jetzt neu starten, damit die Änderungen wirken?",
+            parent=self.root,
+        ):
+            self._run("Backend neu starten", self.actions.restart_backend)
 
     def _cmd_install(self) -> None:
         rebuild = bool(self.rebuild_var.get())
