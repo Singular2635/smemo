@@ -74,6 +74,10 @@ Den Token anzeigen und in der App eingeben:
 ./scripts/podman.sh token
 ```
 
+Die App verwendet den gemeinsamen API-Token. Im Mehrbenutzer-Betrieb entspricht
+dies dem vom Backend vorgesehenen Administrator-Zugang per Token. Eine Anmeldung
+mit Benutzername und Passwort ist in dieser App-Version noch nicht enthalten.
+
 | Umgebung | Server-Adresse |
 | --- | --- |
 | iOS-Simulator auf demselben Mac wie das Backend | `http://127.0.0.1:8080` |
