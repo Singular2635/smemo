@@ -13,6 +13,11 @@
   let playingUntil = null;
   let playingRow = null;
   let currentSource = "";
+  let sourceReady = null;
+  let sourceOk = false;
+  let lastData = null;
+  let transcriptQuery = "";
+  let transcriptCollapsed = false;
 
   const ROLE_LABELS = {
     microphone: "Mikrofon (ich)",
@@ -26,12 +31,20 @@
   }
 
   function playAt(seconds) {
-    function start() {
-      player.currentTime = Math.max(0, seconds);
-      player.play().catch(function () { S.toast("Wiedergabe blockiert – bitte Player nutzen.", "error"); });
-    }
-    if (player.readyState >= 1) start();
-    else player.addEventListener("loadedmetadata", start, { once: true });
+    return ensureSource().then(function (ready) {
+      if (!ready) return false;
+      try {
+        player.currentTime = Math.max(0, seconds);
+      } catch (error) {
+        /* Metadaten noch nicht bereit – play() startet danach */
+      }
+      return player.play().then(function () {
+        return true;
+      }).catch(function () {
+        S.toast("Wiedergabe blockiert – bitte Player nutzen.", "error");
+        return false;
+      });
+    });
   }
 
   function seek(ms) {
@@ -41,10 +54,44 @@
     playAt(ms / 1000);
   }
 
+  // Wechselt die Audiospur und wartet, bis sie abspielbar ist. Wichtig: Das
+  // Element hat preload="none" – ohne load() lädt der Browser die neue Spur
+  // nicht, "loadedmetadata" bleibt aus und die Wiedergabe bliebe stumm. Genau
+  // das passierte beim Springen aus dem Transkript (mehrere Spuren).
   function setSource(value) {
-    if (!value || value === currentSource) return;
+    if (!value) return Promise.resolve(false);
+    // Bereits geladene und funktionierende Quelle: Promise wiederverwenden.
+    if (value === currentSource && sourceReady && sourceOk) return sourceReady;
     currentSource = value;
-    player.src = "/api/sessions/" + sessionId + "/audio?track=" + encodeURIComponent(value);
+    sourceOk = false;
+    sourceReady = new Promise(function (resolve) {
+      function cleanup() {
+        player.removeEventListener("loadedmetadata", onReady);
+        player.removeEventListener("canplay", onReady);
+        player.removeEventListener("error", onFail);
+      }
+      function onReady() {
+        cleanup();
+        sourceOk = true;
+        resolve(true);
+      }
+      function onFail() {
+        cleanup();
+        resolve(false);
+      }
+      player.addEventListener("loadedmetadata", onReady);
+      player.addEventListener("canplay", onReady);
+      player.addEventListener("error", onFail);
+      if (player.preload !== "auto") player.preload = "auto";
+      player.src = "/api/sessions/" + sessionId + "/audio?track=" + encodeURIComponent(value);
+      player.load();
+    });
+    return sourceReady;
+  }
+
+  function ensureSource() {
+    if (!currentSource) return Promise.resolve(false);
+    return setSource(currentSource);
   }
 
   function stopPlayback() {
@@ -63,20 +110,36 @@
     return Math.min(20, Math.round(raw));
   }
 
-  function playRange(startMs, endMs, row, trackId) {
+  async function playRange(startMs, endMs, row, trackId) {
     if (!currentSource) { S.toast("Keine Audiodatei vorhanden.", "error"); return; }
     // Zweiter Klick auf denselben Abschnitt stoppt die Wiedergabe.
     if (isPlayingRow(row)) { stopPlayback(); return; }
     // Mix bleibt Mix (beide Stimmen), sonst auf die Spur des Abschnitts wechseln.
-    if (trackId && currentSource !== "mix" && trackId !== currentSource) {
-      if (trackSelect) trackSelect.value = trackId;
-      setSource(trackId);
+    const target = trackId && currentSource !== "mix" ? trackId : currentSource;
+    if (target !== currentSource) {
+      // Auswahl im Player an die Spur des Abschnitts anpassen (falls vorhanden).
+      if (trackSelect) {
+        const known = Array.from(trackSelect.options).some(function (option) {
+          return option.value === target;
+        });
+        if (known) trackSelect.value = target;
+      }
+      let ready = await setSource(target);
+      if (!ready && trackSelect && trackSelect.querySelector('option[value="mix"]')) {
+        // Spur nicht ladbar (z. B. Datei fehlt) -> auf den Mix ausweichen.
+        trackSelect.value = "mix";
+        ready = await setSource("mix");
+      }
+      if (!ready) {
+        S.toast("Audio konnte nicht geladen werden.", "error");
+        return;
+      }
     }
     playingUntil = Math.max(startMs / 1000 + 0.2, endMs / 1000);
     if (playingRow) playingRow.classList.remove("playing");
     playingRow = row || null;
     highlightPlaying();
-    playAt(startMs / 1000);
+    if (!(await playAt(startMs / 1000))) stopPlayback();
   }
 
   function highlightPlaying() {
@@ -129,14 +192,44 @@
       ? previous
       : fallback;
     if (wanted) trackSelect.value = wanted;
-    if (wanted && wanted !== currentSource) setSource(wanted);
+    if (wanted && wanted !== currentSource) {
+      setSource(wanted).then(function (ready) {
+        if (ready || wanted !== "mix" || !tracks.length) return;
+        // Mix nicht ladbar -> erste echte Spur versuchen.
+        trackSelect.value = tracks[0].id;
+        setSource(tracks[0].id);
+      });
+    }
     player.classList.toggle("hidden", !tracks.length);
   }
 
   trackSelect.addEventListener("change", function () {
     stopPlayback();
-    setSource(trackSelect.value);
+    setSource(trackSelect.value).then(function (ready) {
+      if (!ready) S.toast("Spur konnte nicht geladen werden.", "error");
+    });
   });
+
+  // Transkript: Suche und Ein-/Ausklappen (Zustand bleibt beim Polling erhalten).
+  const transcriptSearch = document.getElementById("transcript-search");
+  if (transcriptSearch) {
+    transcriptSearch.addEventListener("input", function () {
+      transcriptQuery = transcriptSearch.value.trim();
+      // Beim Suchen automatisch ausklappen – sonst sieht man keine Treffer.
+      if (transcriptQuery) transcriptCollapsed = false;
+      if (lastData) renderTranscript(lastData);
+      else updateTranscriptUi(0, 0);
+    });
+  }
+
+  const transcriptToggle = document.getElementById("transcript-toggle");
+  if (transcriptToggle) {
+    transcriptToggle.addEventListener("click", function () {
+      transcriptCollapsed = !transcriptCollapsed;
+      if (lastData) renderTranscript(lastData);
+      else updateTranscriptUi(0, 0);
+    });
+  }
 
   function describeLanguage(session, report) {
     const info = report || {};
@@ -358,16 +451,73 @@
     });
   }
 
+  function segmentMatches(segment) {
+    if (!transcriptQuery) return true;
+    const haystack = ((segment.text || "") + " " + (segment.speaker_label || "")).toLowerCase();
+    return haystack.indexOf(transcriptQuery.toLowerCase()) !== -1;
+  }
+
+  // Treffer im Text hervorheben (CSP-konform über DOM-Knoten, kein innerHTML).
+  function highlightedText(text) {
+    const span = S.el("span", { class: "transcript-text" });
+    const source = String(text || "");
+    const needle = transcriptQuery.toLowerCase();
+    if (!needle) {
+      span.textContent = source;
+      return span;
+    }
+    const lower = source.toLowerCase();
+    let position = 0;
+    let index = lower.indexOf(needle, position);
+    while (index !== -1) {
+      if (index > position) {
+        span.appendChild(document.createTextNode(source.slice(position, index)));
+      }
+      span.appendChild(S.el("mark", { text: source.slice(index, index + needle.length) }));
+      position = index + needle.length;
+      index = lower.indexOf(needle, position);
+    }
+    if (position < source.length) {
+      span.appendChild(document.createTextNode(source.slice(position)));
+    }
+    return span;
+  }
+
+  function updateTranscriptUi(total, shown) {
+    const toggle = document.getElementById("transcript-toggle");
+    if (toggle) {
+      toggle.textContent = transcriptCollapsed ? "Ausklappen" : "Einklappen";
+      toggle.setAttribute("aria-expanded", transcriptCollapsed ? "false" : "true");
+    }
+    const counter = document.getElementById("transcript-match-count");
+    if (counter) {
+      counter.textContent = transcriptQuery ? shown + " von " + total + " Abschnitten" : "";
+    }
+    const container = document.getElementById("transcript");
+    if (container) container.classList.toggle("hidden", transcriptCollapsed);
+  }
+
   function renderTranscript(data) {
     const container = document.getElementById("transcript");
+    if (!container) return;
     container.replaceChildren();
     const segments = data.segments || [];
     const speakers = speakerIndex(data);
     if (!segments.length) {
       container.appendChild(S.el("p", { class: "muted", text: "Noch kein Transkript vorhanden." }));
+      updateTranscriptUi(0, 0);
       return;
     }
-    segments.forEach(function (segment) {
+    const visible = segments.filter(segmentMatches);
+    if (!visible.length) {
+      container.appendChild(S.el("p", {
+        class: "transcript-empty",
+        text: "Keine Treffer für „" + transcriptQuery + "“.",
+      }));
+      updateTranscriptUi(segments.length, 0);
+      return;
+    }
+    visible.forEach(function (segment) {
       const row = S.el("div", {
         class: "transcript-row" + (segment.is_partial ? " partial" : ""),
         dataset: { segmentId: String(segment.id) },
@@ -413,10 +563,11 @@
         } catch (error) { S.toast(error.message, "error"); }
       });
 
-      row.append(playButton, time, select, S.el("span", { class: "transcript-text", text: segment.text }));
+      row.append(playButton, time, select, highlightedText(segment.text));
       container.appendChild(row);
     });
     highlightPlaying();
+    updateTranscriptUi(segments.length, visible.length);
   }
 
   function renderAnalyses(data) {
@@ -439,6 +590,7 @@
       const card = S.el("div", { class: "analysis-card" }, header);
       if (done && analysis.content) card.appendChild(S.renderMarkdown(analysis.content));
       else if (analysis.error) card.appendChild(S.el("p", { class: "error-line", text: analysis.error }));
+      if (done && analysis.content) card.appendChild(analysisActions(analysis));
       card.appendChild(S.el("div", {
         class: "muted",
         text: "Provider: " + (analysis.provider || "–")
@@ -447,6 +599,59 @@
       }));
       container.appendChild(card);
     });
+  }
+
+  // Export einer Auswertung: Zwischenablage, PDF und Word (DOCX).
+  function analysisActions(analysis) {
+    const actions = S.el("div", { class: "analysis-actions" });
+    const copyButton = S.el("button", {
+      class: "button ghost", type: "button", text: "Kopieren",
+      title: "Auswertung in die Zwischenablage kopieren",
+      onclick: function () { copyAnalysis(analysis, copyButton); },
+    });
+    actions.appendChild(copyButton);
+    const base = "/api/sessions/" + sessionId + "/analyses/" + analysis.id + "/export?format=";
+    [
+      { format: "pdf", text: "PDF", label: "Als PDF herunterladen" },
+      { format: "docx", text: "Word", label: "Als Word-Dokument (DOCX) herunterladen" },
+    ].forEach(function (item) {
+      actions.appendChild(S.el("a", {
+        class: "button ghost",
+        text: item.text,
+        title: item.label,
+        href: base + item.format,
+      }));
+    });
+    return actions;
+  }
+
+  async function copyAnalysis(analysis, button) {
+    const title = analysis.title || analysis.template_key || "Auswertung";
+    const text = title + "\n\n" + (analysis.content || "");
+    const label = button.textContent;
+    try {
+      await copyText(text);
+      button.textContent = "Kopiert";
+      S.toast("Auswertung in die Zwischenablage kopiert.", "ok");
+      window.setTimeout(function () { button.textContent = label; }, 1800);
+    } catch (error) {
+      S.toast("Kopieren fehlgeschlagen: " + error.message, "error");
+    }
+  }
+
+  async function copyText(text) {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return;
+    }
+    // Fallback für Browser ohne Clipboard-API (ältere Versionen, http://LAN).
+    const helper = S.el("textarea", { class: "clipboard-helper", readonly: "" });
+    helper.value = text;
+    document.body.appendChild(helper);
+    helper.select();
+    const copied = document.execCommand && document.execCommand("copy");
+    document.body.removeChild(helper);
+    if (!copied) throw new Error("Zwischenablage nicht verfügbar");
   }
 
   async function loadEvents() {
@@ -556,6 +761,7 @@
     if (pollTimer) { window.clearTimeout(pollTimer); pollTimer = null; }
     try {
       const data = await S.api("/api/sessions/" + sessionId);
+      lastData = data;
       renderMeta(data);
       renderSpeakers(data);
       renderTranscript(data);
