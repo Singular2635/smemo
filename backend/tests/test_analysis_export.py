@@ -185,6 +185,8 @@ def test_session_page_offers_transcript_tools_and_exports(client) -> None:
     assert page.status_code == 200
     assert 'id="transcript-search"' in page.text
     assert 'id="transcript-toggle"' in page.text
+    assert 'data-format="pdf"' in page.text
+    assert "Transkript als PDF" in page.text
     assert "/static/page-session.js" in page.text
 
     script = client.get("/static/page-session.js")

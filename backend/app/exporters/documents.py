@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from typing import Any
 from xml.sax.saxutils import escape as _xml_escape
 
-from ..utils import human_duration
+from ..utils import human_duration, ms_to_timestamp
 
 
 @dataclass(slots=True, frozen=True)
@@ -337,8 +337,8 @@ def _pdf_literal(text: str) -> str:
     return "".join(escaped)
 
 
-def analysis_pdf(session: dict[str, Any], analysis: dict[str, Any]) -> bytes:
-    """Auswertung als PDF (A4, Helvetica, automatischer Seitenumbruch)."""
+def _pdf_from_blocks(blocks: list[Block]) -> bytes:
+    """Rendert Dokument-Blöcke als PDF (A4, Helvetica, automatischer Umbruch)."""
     pages: list[list[str]] = []
     ops: list[str] = []
     y = _PAGE_HEIGHT - _MARGIN
@@ -366,7 +366,7 @@ def analysis_pdf(session: dict[str, Any], analysis: dict[str, Any]) -> bytes:
             )
             y -= leading
 
-    for block in analysis_blocks(session, analysis):
+    for block in blocks:
         if block.kind == "title":
             write(block.text, 18.0, True)
             y -= 6
@@ -392,6 +392,70 @@ def analysis_pdf(session: dict[str, Any], analysis: dict[str, Any]) -> bytes:
     if ops or not pages:
         pages.append(ops)
     return _pdf_objects(["\n".join(page) for page in pages])
+
+
+def analysis_pdf(session: dict[str, Any], analysis: dict[str, Any]) -> bytes:
+    """Auswertung als PDF (A4, Helvetica, automatischer Seitenumbruch)."""
+    return _pdf_from_blocks(analysis_blocks(session, analysis))
+
+
+# --- Aufnahme/Transkript als Dokument ---------------------------------------
+def _participants(segments: list[dict[str, Any]]) -> str:
+    labels: list[str] = []
+    for segment in segments:
+        label = str(segment.get("speaker_label") or "").strip()
+        if label and label not in labels:
+            labels.append(label)
+    return ", ".join(labels) if labels else "nicht erkannt"
+
+
+def transcript_blocks(
+    session: dict[str, Any],
+    segments: list[dict[str, Any]],
+    analyses: list[dict[str, Any]] | None = None,
+) -> list[Block]:
+    """Kopf, Transkript und (optional) Auswertungen als Dokument-Blöcke."""
+    blocks: list[Block] = [
+        Block("title", str(session.get("title") or "Aufnahme")),
+        Block(
+            "meta",
+            "Datum: " + str(session.get("created_at") or "")[:19].replace("T", " "),
+        ),
+        Block("meta", f"Dauer: {human_duration(session.get('duration_ms') or 0)}"),
+        Block(
+            "meta",
+            "Sprechertrennung: "
+            + ("aktiv" if session.get("diarization_used") else "inaktiv"),
+        ),
+        Block("meta", "Teilnehmende: " + _participants(segments)),
+    ]
+    if session.get("original_filename"):
+        blocks.append(Block("meta", "Datei: " + str(session["original_filename"])))
+    blocks.extend([Block("rule"), Block("heading", "Transkript", 1)])
+    if not segments:
+        blocks.append(Block("text", "Kein Transkript vorhanden."))
+    for segment in segments:
+        speaker = str(segment.get("speaker_label") or "Sprecher")
+        stamp = ms_to_timestamp(segment.get("start_ms") or 0)
+        text = str(segment.get("text") or "").strip()
+        blocks.append(Block("text", f"[{stamp}] {speaker}: {text}"))
+    if analyses:
+        blocks.extend([Block("rule"), Block("heading", "Auswertungen", 1)])
+        for analysis in analyses:
+            blocks.append(Block("heading", _analysis_title(analysis), 2))
+            content = str(analysis.get("content") or analysis.get("error") or "").strip()
+            if content:
+                blocks.extend(parse_markdown_blocks(content))
+    return blocks
+
+
+def transcript_pdf(
+    session: dict[str, Any],
+    segments: list[dict[str, Any]],
+    analyses: list[dict[str, Any]] | None = None,
+) -> bytes:
+    """Komplette Aufnahme (Kopf + Transkript + Auswertungen) als PDF."""
+    return _pdf_from_blocks(transcript_blocks(session, segments, analyses))
 
 
 def _pdf_objects(pages: list[str]) -> bytes:
@@ -483,4 +547,6 @@ __all__ = [
     "analysis_text",
     "build_analysis_export",
     "parse_markdown_blocks",
+    "transcript_blocks",
+    "transcript_pdf",
 ]

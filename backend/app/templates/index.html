@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% block title %}Aufnahmen – Smemo{% endblock %}
-{% block scripts %}<script src="/static/page-index.js" defer></script>{% endblock %}
+{% block scripts %}<script src="/static/page-index.js?v={{ asset_version }}" defer></script>{% endblock %}
 
 {% block content %}
 <section class="panel">
@@ -62,6 +62,30 @@
   <div class="panel-head">
     <h2>Aufnahmen</h2>
     <button type="button" class="button ghost" id="refresh-button">Aktualisieren</button>
+  </div>
+  <div class="row wrap session-filters" id="session-filters">
+    <input type="search" id="filter-q" placeholder="Titel suchen …" autocomplete="off" />
+    <label class="inline-check">Von
+      <input type="date" id="filter-from" />
+    </label>
+    <label class="inline-check">Bis
+      <input type="date" id="filter-to" />
+    </label>
+    <label class="inline-check hidden" id="filter-user-wrap">Benutzer
+      <select id="filter-user"><option value="">alle</option></select>
+    </label>
+    <label class="inline-check">Sortierung
+      <select id="filter-sort">
+        <option value="created_at:desc">Erstellt (neu → alt)</option>
+        <option value="created_at:asc">Erstellt (alt → neu)</option>
+        <option value="title:asc">Titel A–Z</option>
+        <option value="title:desc">Titel Z–A</option>
+        <option value="user:asc">Benutzer A–Z</option>
+        <option value="duration:desc">Dauer (lang → kurz)</option>
+      </select>
+    </label>
+    <button type="button" class="button ghost" id="filter-reset">Zurücksetzen</button>
+    <span class="muted" id="filter-count"></span>
   </div>
   <div id="session-table" class="table-wrap">
     <p class="muted">Lade Aufnahmen …</p>

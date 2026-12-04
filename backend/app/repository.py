@@ -46,6 +46,7 @@ def create_session(
     live: bool = False,
     original_filename: str = "",
     speaker_count: int = 0,
+    user_id: str | None = None,
 ) -> dict[str, Any]:
     now = utcnow_iso()
     identifier = session_id or new_id()
@@ -53,8 +54,8 @@ def create_session(
         """
         INSERT INTO sessions (id, title, status, stage_message, error, language, source,
                               capture_source, live, speaker_count, duration_ms,
-                              original_filename, diarization_used, created_at, updated_at)
-        VALUES (?, ?, ?, '', '', ?, ?, ?, ?, ?, 0, ?, 0, ?, ?)
+                              original_filename, diarization_used, user_id, created_at, updated_at)
+        VALUES (?, ?, ?, '', '', ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?)
         """,
         (
             identifier,
@@ -66,6 +67,7 @@ def create_session(
             int(bool(live)),
             max(0, int(speaker_count or 0)),
             original_filename,
+            user_id,
             now,
             now,
         ),
@@ -77,17 +79,69 @@ def get_session(db: Database, session_id: str) -> dict[str, Any] | None:
     return db.query_one("SELECT * FROM sessions WHERE id = ?", (session_id,))
 
 
-def list_sessions(db: Database, limit: int = 200) -> list[dict[str, Any]]:
+SESSION_SORT_COLUMNS = {
+    "created_at": "s.created_at",
+    "title": "lower(s.title)",
+    "duration": "s.duration_ms",
+    "status": "s.status",
+    "user": "lower(COALESCE(u.username, ''))",
+}
+
+
+def list_sessions(
+    db: Database,
+    limit: int = 200,
+    *,
+    user_id: str | None = None,
+    search: str = "",
+    created_from: str = "",
+    created_to: str = "",
+    owner: str = "",
+    sort: str = "created_at",
+    direction: str = "desc",
+) -> list[dict[str, Any]]:
+    """Sessions auflisten – mit Titel-Suche, Datumsbereich, Benutzer und Sortierung.
+
+    ``user_id`` erzwingt die Mandantentrennung (Benutzer sieht nur eigene),
+    ``owner`` filtert zusätzlich nach Benutzername (Admin-Ansicht).
+    """
+    clauses: list[str] = []
+    params: list[Any] = []
+    if user_id is not None:
+        clauses.append("s.user_id = ?")
+        params.append(user_id)
+    owner_name = (owner or "").strip()
+    if owner_name:
+        clauses.append("lower(u.username) = lower(?)")
+        params.append(owner_name)
+    needle = (search or "").strip()
+    if needle:
+        clauses.append("lower(s.title) LIKE ?")
+        params.append(f"%{needle.lower()}%")
+    date_from = (created_from or "").strip()[:10]
+    if date_from:
+        clauses.append("s.created_at >= ?")
+        params.append(f"{date_from}T00:00:00")
+    date_to = (created_to or "").strip()[:10]
+    if date_to:
+        clauses.append("s.created_at <= ?")
+        params.append(f"{date_to}T23:59:59.999999")
+    order = SESSION_SORT_COLUMNS.get(str(sort), SESSION_SORT_COLUMNS["created_at"])
+    order_dir = "ASC" if str(direction).lower() == "asc" else "DESC"
+    where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    params.append(max(1, min(int(limit), 1000)))
     return db.query(
-        """
-        SELECT s.*,
+        f"""
+        SELECT s.*, u.username AS owner_name,
                (SELECT COUNT(*) FROM segments g WHERE g.session_id = s.id AND g.is_partial = 0) AS segment_count,
                (SELECT COUNT(*) FROM analyses a WHERE a.session_id = s.id) AS analysis_count
         FROM sessions s
-        ORDER BY s.created_at DESC
+        LEFT JOIN users u ON u.id = s.user_id
+        {where}
+        ORDER BY {order} {order_dir}, s.id DESC
         LIMIT ?
         """,
-        (limit,),
+        tuple(params),
     )
 
 
@@ -371,30 +425,43 @@ def add_profile(
     name: str,
     embedding_path: str,
     sample_seconds: float = 0.0,
+    user_id: str | None = None,
 ) -> dict[str, Any]:
     identifier = new_id()
     db.execute(
         """
-        INSERT INTO voice_profiles (id, name, embedding_path, sample_seconds, created_at)
-        VALUES (?, ?, ?, ?, ?)
+        INSERT INTO voice_profiles (id, user_id, name, embedding_path, sample_seconds, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
         """,
-        (identifier, name, embedding_path, float(sample_seconds), utcnow_iso()),
+        (identifier, user_id, name, embedding_path, float(sample_seconds), utcnow_iso()),
     )
     return db.query_one("SELECT * FROM voice_profiles WHERE id = ?", (identifier,)) or {}
 
 
-def list_profiles(db: Database) -> list[dict[str, Any]]:
-    return db.query("SELECT * FROM voice_profiles ORDER BY created_at DESC")
+def list_profiles(db: Database, *, user_id: str | None = None) -> list[dict[str, Any]]:
+    if user_id is None:
+        return db.query("SELECT * FROM voice_profiles ORDER BY created_at DESC")
+    return db.query(
+        "SELECT * FROM voice_profiles WHERE user_id = ? ORDER BY created_at DESC", (user_id,)
+    )
 
 
 def get_profile(db: Database, profile_id: str) -> dict[str, Any] | None:
     return db.query_one("SELECT * FROM voice_profiles WHERE id = ?", (profile_id,))
 
 
-def find_profile_by_name(db: Database, name: str) -> dict[str, Any] | None:
+def find_profile_by_name(
+    db: Database, name: str, *, user_id: str | None = None
+) -> dict[str, Any] | None:
+    if user_id is None:
+        return db.query_one(
+            "SELECT * FROM voice_profiles WHERE lower(name) = lower(?) ORDER BY created_at LIMIT 1",
+            (name.strip(),),
+        )
     return db.query_one(
-        "SELECT * FROM voice_profiles WHERE lower(name) = lower(?) ORDER BY created_at LIMIT 1",
-        (name.strip(),),
+        "SELECT * FROM voice_profiles WHERE lower(name) = lower(?) AND user_id = ? "
+        "ORDER BY created_at LIMIT 1",
+        (name.strip(), user_id),
     )
 
 
@@ -525,3 +592,144 @@ def list_custom_prompts(db: Database) -> list[dict[str, Any]]:
 
 def delete_custom_prompt(db: Database, key: str) -> None:
     db.execute("DELETE FROM custom_prompts WHERE key = ?", (key,))
+
+
+# --- Benutzer ---------------------------------------------------------------
+USER_FIELDS = {
+    "password_hash",
+    "role",
+    "is_active",
+    "dek_wrapped",
+    "must_change_password",
+    "failed_attempts",
+    "locked_until",
+    "last_login",
+}
+
+
+def create_user(
+    db: Database,
+    *,
+    username: str,
+    password_hash: str,
+    dek_wrapped: str,
+    role: str = "user",
+    must_change_password: bool = False,
+    user_id: str | None = None,
+) -> dict[str, Any]:
+    identifier = user_id or new_id()
+    db.execute(
+        """
+        INSERT INTO users (id, username, password_hash, role, dek_wrapped, is_active,
+                           must_change_password, failed_attempts, created_at)
+        VALUES (?, ?, ?, ?, ?, 1, ?, 0, ?)
+        """,
+        (
+            identifier,
+            username,
+            password_hash,
+            role,
+            dek_wrapped,
+            int(bool(must_change_password)),
+            utcnow_iso(),
+        ),
+    )
+    return get_user(db, identifier) or {}
+
+
+def get_user(db: Database, user_id: str) -> dict[str, Any] | None:
+    return db.query_one("SELECT * FROM users WHERE id = ?", (user_id,))
+
+
+def get_user_by_name(db: Database, username: str) -> dict[str, Any] | None:
+    return db.query_one(
+        "SELECT * FROM users WHERE lower(username) = lower(?) LIMIT 1", (username.strip(),)
+    )
+
+
+def list_users(db: Database) -> list[dict[str, Any]]:
+    return db.query("SELECT * FROM users ORDER BY lower(username)")
+
+
+def update_user(db: Database, user_id: str, **fields: Any) -> None:
+    updates = {key: value for key, value in fields.items() if key in USER_FIELDS}
+    if not updates:
+        return
+    assignments = ", ".join(f"{key} = ?" for key in updates)
+    db.execute(
+        f"UPDATE users SET {assignments} WHERE id = ?",
+        (*updates.values(), user_id),
+    )
+
+
+def delete_user(db: Database, user_id: str) -> None:
+    db.execute("DELETE FROM auth_sessions WHERE user_id = ?", (user_id,))
+    db.execute("DELETE FROM users WHERE id = ?", (user_id,))
+
+
+def count_users(db: Database, *, role: str | None = None) -> int:
+    if role is None:
+        row = db.query_one("SELECT COUNT(*) AS total FROM users")
+    else:
+        row = db.query_one("SELECT COUNT(*) AS total FROM users WHERE role = ?", (role,))
+    return int((row or {}).get("total") or 0)
+
+
+def assign_orphan_sessions(db: Database, user_id: str) -> int:
+    """Übernimmt Sessions ohne Besitzer (Bestand vor der Benutzerverwaltung)."""
+    row = db.query_one("SELECT COUNT(*) AS total FROM sessions WHERE user_id IS NULL") or {}
+    total = int(row.get("total") or 0)
+    if total:
+        db.execute("UPDATE sessions SET user_id = ? WHERE user_id IS NULL", (user_id,))
+    return total
+
+
+# --- Anmelde-Sitzungen (Cookies/Bearer) -------------------------------------
+def create_auth_session(
+    db: Database,
+    *,
+    token_hash: str,
+    user_id: str,
+    csrf_token: str,
+    expires_at: str,
+    idle_expires_at: str,
+) -> None:
+    db.execute(
+        """
+        INSERT INTO auth_sessions (token_hash, user_id, csrf_token, created_at,
+                                   expires_at, idle_expires_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (token_hash, user_id, csrf_token, utcnow_iso(), expires_at, idle_expires_at),
+    )
+
+
+def get_auth_session(db: Database, token_hash: str) -> dict[str, Any] | None:
+    return db.query_one("SELECT * FROM auth_sessions WHERE token_hash = ?", (token_hash,))
+
+
+def touch_auth_session(db: Database, token_hash: str, idle_expires_at: str) -> None:
+    db.execute(
+        "UPDATE auth_sessions SET idle_expires_at = ? WHERE token_hash = ?",
+        (idle_expires_at, token_hash),
+    )
+
+
+def delete_auth_session(db: Database, token_hash: str) -> None:
+    db.execute("DELETE FROM auth_sessions WHERE token_hash = ?", (token_hash,))
+
+
+def delete_user_sessions(db: Database, user_id: str) -> None:
+    db.execute("DELETE FROM auth_sessions WHERE user_id = ?", (user_id,))
+
+
+def purge_expired_auth_sessions(db: Database, now_iso: str) -> int:
+    row = db.query_one(
+        "SELECT COUNT(*) AS total FROM auth_sessions WHERE expires_at < ? OR idle_expires_at < ?",
+        (now_iso, now_iso),
+    ) or {}
+    db.execute(
+        "DELETE FROM auth_sessions WHERE expires_at < ? OR idle_expires_at < ?",
+        (now_iso, now_iso),
+    )
+    return int(row.get("total") or 0)

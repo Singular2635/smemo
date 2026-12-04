@@ -16,10 +16,19 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
-from .api import routes_analysis, routes_capture, routes_profiles, routes_sessions
-from .api import routes_system, routes_ui
+from .api import (
+    routes_analysis,
+    routes_capture,
+    routes_profiles,
+    routes_sessions,
+    routes_system,
+    routes_ui,
+    routes_users,
+)
 from .api.deps import AppContext
+from .auth import AuthService
 from .config import Settings, __version__ as app_version, get_settings
+from .crypto import Keyring
 from .db import Database
 from .engines import build_engines
 from .llm import build_llm_router
@@ -27,6 +36,7 @@ from .pipeline import AnalysisService, LiveTranscriber, PipelineRunner, Pipeline
 from .security import require_token
 from .storage import Storage
 from .utils import utcnow
+from .vault import FileVault
 
 logger = logging.getLogger("smemo")
 
@@ -46,6 +56,22 @@ SECURITY_HEADERS = {
         "form-action 'self'; frame-ancestors 'none'"
     ),
 }
+
+
+def _asset_version() -> str:
+    """Cache-Busting-Token für ``/static`` (ändert sich bei jedem Image-Neubau).
+
+    Ohne Token liefern Browser nach einem Update u. U. die alte ``app.js`` bzw.
+    ``page-session.js`` aus dem Cache – neue UI-Funktionen blieben dann unsichtbar.
+    """
+    newest = 0.0
+    for directory in (TEMPLATES_DIR, STATIC_DIR):
+        for path in directory.rglob("*"):
+            try:
+                newest = max(newest, path.stat().st_mtime)
+            except OSError:
+                continue
+    return f"{app_version}-{int(newest)}"
 
 
 def _configure_logging(level: str) -> None:
@@ -75,10 +101,14 @@ def _recover_interrupted_sessions(db: Database) -> None:
 
 
 def _cleanup_once(context: AppContext) -> None:
-    """Abgelaufene Capture-Sessions und temporäre Dateien aufräumen."""
+    """Abgelaufene Capture-Sessions, Anmeldungen und temporäre Dateien aufräumen."""
     from . import repository as repo
 
     settings = context.settings
+    try:
+        context.auth.purge_expired()
+    except Exception:  # noqa: BLE001 - Wartung darf nie den Server beenden
+        logger.debug("Aufräumen abgelaufener Anmeldungen fehlgeschlagen", exc_info=True)
     now = utcnow()
     cutoff = now - timedelta(minutes=settings.capture_session_ttl_minutes)
     for row in context.db.query("SELECT id, created_at FROM sessions WHERE status = 'capturing'"):
@@ -121,17 +151,64 @@ async def _maintenance_loop(context: AppContext, interval_seconds: float = 300.0
             logger.exception("Wartungsdurchlauf fehlgeschlagen")
 
 
+def _warn_orphaned_files(storage: Storage) -> None:
+    """Warnt, wenn ein NEUER Master-Key erzeugt wurde, aber verschlüsselte Dateien existieren.
+
+    Dann fehlt ``data/keys/master.key`` (verloren/nie gesichert) und die Dateien
+    aus Stufe 2 sind ohne den alten Key nicht mehr entschlüsselbar.
+    """
+    from .crypto.files import is_sealed_file
+
+    checked = 0
+    for base in ("raw", "work", "profiles"):
+        folder = storage.root / base
+        if not folder.is_dir():
+            continue
+        for path in folder.rglob("*"):
+            if not path.is_file():
+                continue
+            checked += 1
+            if is_sealed_file(path):
+                logger.error(
+                    "Neuer Master-Key erzeugt, aber verschlüsselte Dateien gefunden "
+                    "(z. B. %s): Ohne den ALTEN data/keys/master.key sind diese Dateien "
+                    "nicht lesbar. Backup einspielen oder Aufnahmen neu hochladen.",
+                    path,
+                )
+                return
+            if checked >= 200:
+                return
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or get_settings()
     _configure_logging(settings.log_level)
     settings.ensure_directories()
+    if settings.multi_user and not settings.token_required:
+        logger.warning(
+            "Kein Zugangs-Token gesetzt (SMEMO_API_TOKEN leer): Die Oberfläche ist "
+            "ohne Gate erreichbar (/gate entfällt), es gilt nur die Benutzer-Anmeldung."
+        )
 
     database = Database(settings.db_path)
     database.init_schema()
+    keyring = Keyring(settings.keyring_path)
     storage = Storage(settings)
+    storage.attach_vault(
+        FileVault(
+            key=keyring.file_key,
+            root=storage.root,
+            tmp_dir=storage.tmp_dir,
+            key_id=keyring.key_id,
+            enabled=settings.encrypt_files,
+        )
+    )
     engines = build_engines(settings)
     llm = build_llm_router(settings)
+    if keyring.created:
+        _warn_orphaned_files(storage)
     analysis = AnalysisService(settings, database, llm)
+    auth = AuthService(settings, database, keyring)
     # Ein Arbeits-Thread für alle CPU-intensiven Schritte: ihm bleiben einige
     # Kerne für den HTTP-Server frei, damit die Web-UI erreichbar bleibt.
     worker = PipelineWorker(
@@ -150,19 +227,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         runner=runner,
         live=live,
         worker=worker,
+        keyring=keyring,
+        auth=auth,
     )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         maintenance = asyncio.create_task(_maintenance_loop(context))
         logger.info(
-            "Smemo %s bereit (data=%s, stt=%s, diarization=%s, llm=%s, worker=%s)",
+            "Smemo %s bereit (data=%s, stt=%s, diarization=%s, llm=%s, worker=%s, "
+            "multi_user=%s)",
             app_version,
             settings.data_root,
             engines.stt.name,
             engines.diarization.name,
             llm.default_provider,
             worker.describe(),
+            settings.multi_user,
         )
         try:
             yield
@@ -186,7 +267,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     app.state.settings = settings
     app.state.context = context
-    app.state.templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
+    templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
+    templates.env.globals["asset_version"] = _asset_version()
+    app.state.templates = templates
 
     @app.middleware("http")
     async def add_security_headers(request: Request, call_next):
@@ -201,11 +284,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(routes_capture.router, dependencies=protected)
     app.include_router(routes_analysis.router, dependencies=protected)
     app.include_router(routes_profiles.router, dependencies=protected)
+    app.include_router(routes_users.router, dependencies=protected)
     app.include_router(routes_system.router, dependencies=protected)
     app.include_router(routes_ui.router)
 
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
+    if settings.multi_user:
+        auth.bootstrap_admin()
     _recover_interrupted_sessions(database)
     return app
 

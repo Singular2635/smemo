@@ -37,6 +37,50 @@ def shade(color: str, factor: float) -> str:
     return f"#{mix(red):02x}{mix(green):02x}{mix(blue):02x}"
 
 
+def _style_checkbutton(
+    style: ttk.Style,
+    name: str,
+    *,
+    background: str,
+    foreground: str,
+    box: str,
+    border: str,
+    disabled: str,
+) -> None:
+    """Checkbox sichtbar machen: Kästchen, Rahmen und Haken in beiden Zuständen.
+
+    Wichtig: ``clam`` kennt **kein** ``indicatorcolor`` – den Haken färbt dort
+    ``indicatorforeground``. Ohne diese Option blieb der Haken schwarz auf
+    dunklem Grund, die Checkbox wirkte dadurch „nicht auswählbar“.
+    """
+
+    style.configure(name, background=background, foreground=foreground)
+    try:
+        supported = set(style.element_options("Checkbutton.indicator"))
+    except tk.TclError:  # Theme ohne Indicator-Element (z. B. Bild-basiert)
+        supported = set()
+    wanted: dict[str, object] = {
+        "indicatorbackground": box,
+        "indicatorforeground": foreground,
+        "indicatorsize": 14,
+        "indicatormargin": (2, 1, 6, 1),
+        "upperbordercolor": border,
+        "lowerbordercolor": border,
+    }
+    for option, value in wanted.items():
+        if option not in supported:
+            continue
+        try:
+            style.configure(name, **{option: value})
+        except tk.TclError:
+            continue
+    style.map(
+        name,
+        background=[("active", background)],
+        foreground=[("disabled", disabled)],
+    )
+
+
 def _flat_theme(style: ttk.Style, *, dark: bool) -> None:
     background = DARK_BG if dark else "#f3f4f6"
     card = DARK_CARD if dark else "#ffffff"
@@ -142,16 +186,14 @@ def _flat_theme(style: ttk.Style, *, dark: bool) -> None:
         foreground=[("selected", foreground), ("active", foreground)],
     )
 
-    style.configure("TCheckbutton", background=card, foreground=foreground)
-    for option, value in (("indicatorbackground", field_bg), ("indicatorcolor", foreground)):
-        try:
-            style.configure("TCheckbutton", **{option: value})
-        except tk.TclError:
-            pass
-    style.map(
+    _style_checkbutton(
+        style,
         "TCheckbutton",
-        background=[("active", card)],
-        foreground=[("disabled", shade(foreground, -0.45))],
+        background=card,
+        foreground=foreground,
+        box=field_bg,
+        border=field_edge,
+        disabled=shade(foreground, -0.45),
     )
     style.configure(
         "Vertical.TScrollbar",
@@ -206,14 +248,17 @@ def configure_theme(root: tk.Tk) -> Palette:
     muted = shade(foreground, -0.25 if dark else 0.30)
     style.configure("Card.TLabel", background=card, foreground=foreground)
     style.configure("Muted.TLabel", background=card, foreground=muted)
-    style.configure("Card.TCheckbutton", background=card, foreground=foreground)
-    style.map("Card.TCheckbutton", background=[("active", card)])
     field_bg = style.lookup("TEntry", "fieldbackground") or card
-    for option, value in (("indicatorbackground", field_bg), ("indicatorcolor", foreground)):
-        try:
-            style.configure("Card.TCheckbutton", **{option: value})
-        except tk.TclError:
-            pass
+    field_edge = style.lookup("TEntry", "bordercolor") or edge
+    _style_checkbutton(
+        style,
+        "Card.TCheckbutton",
+        background=card,
+        foreground=foreground,
+        box=field_bg,
+        border=field_edge,
+        disabled=muted,
+    )
     # Aufklapp-Liste der Comboboxen (Tk-Listbox, nicht per ttk-Style erreichbar).
     # Font als Tcl-Liste uebergeben: "Segoe UI 10" wuerde Tk beim Parsen zerlegen
     # ("expected integer but got UI") und das Aufklappen der Combobox verhindern.

@@ -216,6 +216,10 @@ button.transcript-time:hover { color: var(--accent); }
 #transcript-search { flex: 0 1 300px; min-width: 180px; }
 .transcript mark { background: rgba(242, 193, 78, 0.35); color: var(--text); border-radius: 3px; padding: 0 1px; }
 .transcript-empty { color: var(--muted); font-size: 13px; }
+.session-filters { margin: 0 0 12px; gap: 10px; }
+.session-filters input[type="date"] { width: 150px; }
+#filter-q { flex: 0 1 240px; min-width: 160px; }
+.session-filters .inline-check { flex-direction: row; align-items: center; gap: 6px; }
 .analysis-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0 4px; }
 .analysis-actions .button { padding: 6px 12px; font-size: 13px; }
 .clipboard-helper { position: fixed; top: -1000px; left: -1000px; opacity: 0; }
@@ -336,6 +340,9 @@ label.inline-check {
   transition: width 0.4s ease;
 }
 .error-line { color: var(--danger); font-size: 13px; white-space: pre-wrap; }
+.login-separator { border: none; border-top: 1px solid var(--border); margin: 16px 0; }
+button.nav-link { background: none; border: none; font: inherit; cursor: pointer; padding: 0; }
+button.nav-link:hover { color: var(--text); }
 
 .toast {
   position: fixed;

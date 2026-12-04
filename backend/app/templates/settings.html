@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% block title %}Einstellungen – Smemo{% endblock %}
-{% block scripts %}<script src="/static/page-settings.js" defer></script>{% endblock %}
+{% block scripts %}<script src="/static/page-settings.js?v={{ asset_version }}" defer></script>{% endblock %}
 
 {% block content %}
 <section class="panel">

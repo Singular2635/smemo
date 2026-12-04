@@ -17,12 +17,13 @@ from pydantic import BaseModel, Field
 from .. import repository as repo
 from ..audio import SAMPLE_RATE, decode_to_wav16k, mix_audio_files
 from ..audio.decode import DecodeError
+from ..crypto import CryptoError
 from ..exporters import FORMATS, export_session
 from ..languages import label, normalize_language
 from ..profiles import remember_voice
 from ..security import store_upload, validate_upload_name
 from ..storage import is_valid_session_id
-from .deps import context
+from .deps import can_access_session, context, current_user, is_admin, session_owner_id
 
 router = APIRouter(prefix="/api/sessions", tags=["sessions"])
 
@@ -79,14 +80,22 @@ def _ensure_mix(storage: Any, session_id: str, rows: list[dict]) -> Path:
     newest = max(path.stat().st_mtime for path in sources)
     if target.is_file() and target.stat().st_size > 44 and target.stat().st_mtime >= newest:
         return target
-    return mix_audio_files(sources, target, SAMPLE_RATE)
+    # Mix aus lesbaren Klartext-Kopien bauen und das Ergebnis versiegelt ablegen.
+    plain_sources = [storage.plain_path(path) for path in sources]
+    temp_mix = storage.tmp_dir / f"mix_{session_id}.wav"
+    try:
+        mix_audio_files(plain_sources, temp_mix, SAMPLE_RATE)
+        return storage.seal_from(temp_mix, target)
+    finally:
+        temp_mix.unlink(missing_ok=True)
 
 
 def _require_session(request: Request, session_id: str) -> dict:
     if not is_valid_session_id(session_id):
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Session nicht gefunden.")
     session = repo.get_session(context(request).db, session_id)
-    if session is None:
+    # Mandantentrennung: fremde Sessions sehen aus wie „nicht vorhanden“.
+    if session is None or not can_access_session(request, session):
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Session nicht gefunden.")
     return session
 
@@ -95,7 +104,7 @@ def session_detail(request: Request, session_id: str) -> dict:
     """Vollständiges Session-Paket für UI/Polling."""
     ctx = context(request)
     session = repo.get_session(ctx.db, session_id)
-    if session is None:
+    if session is None or not can_access_session(request, session):
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Session nicht gefunden.")
     include_partial = session["status"] == "capturing" or bool(session.get("live"))
     segments = repo.list_segments(ctx.db, session_id, include_partial=include_partial)
@@ -119,9 +128,40 @@ def session_detail(request: Request, session_id: str) -> dict:
     }
 
 
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _clean_date(value: str) -> str:
+    """Akzeptiert nur ``YYYY-MM-DD`` (sonst leer = kein Datumsfilter)."""
+    text = (value or "").strip()
+    return text if _DATE_RE.match(text) else ""
+
+
 @router.get("")
-async def list_sessions(request: Request) -> dict:
-    return {"sessions": repo.list_sessions(context(request).db)}
+async def list_sessions(
+    request: Request,
+    q: str = Query("", max_length=200),
+    created_from: str = Query("", max_length=10),
+    created_to: str = Query("", max_length=10),
+    user: str = Query("", max_length=64),
+    sort: str = Query("created_at", max_length=20),
+    direction: str = Query("desc", max_length=4),
+) -> dict:
+    ctx = context(request)
+    current = current_user(request)
+    # Benutzer sehen nur eigene Aufnahmen; Admins (und der Altbetrieb) alles.
+    scope = None if (current is None or is_admin(current)) else str(current.get("id") or "")
+    sessions = repo.list_sessions(
+        ctx.db,
+        user_id=scope,
+        search=q,
+        created_from=_clean_date(created_from),
+        created_to=_clean_date(created_to),
+        owner=user if scope is None else "",
+        sort=sort if sort in repo.SESSION_SORT_COLUMNS else "created_at",
+        direction=direction,
+    )
+    return {"sessions": sessions, "admin": is_admin(current)}
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)
@@ -146,16 +186,21 @@ async def create_session(
         language=normalize_language(language),
         original_filename=display_name,
         speaker_count=_clamp_speakers(speakers),
+        user_id=session_owner_id(request),
     )
     session_id = session["id"]
     destination = ctx.storage.upload_path(session_id, extension)
     try:
         await store_upload(file, destination, extension=extension, settings=settings)
+        # Stufe 2: Roh-Upload verschlüsselt ablegen.
+        ctx.storage.seal_in_place(destination)
         track = repo.add_track(
             ctx.db, session_id=session_id, role="upload", position=0, sample_rate=SAMPLE_RATE
         )
         wav = ctx.storage.wav_path(session_id, track["id"])
-        decoded = await asyncio.to_thread(decode_to_wav16k, destination, wav, settings)
+        plain_source = await asyncio.to_thread(ctx.storage.plain_path, destination)
+        decoded = await asyncio.to_thread(decode_to_wav16k, plain_source, wav, settings)
+        ctx.storage.seal_in_place(wav)
         if decoded.duration_ms <= 0:
             raise DecodeError("Audio enthält keine Samples.")
         repo.update_track(
@@ -293,7 +338,19 @@ async def get_audio(
 
     if not path.is_file():
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Audiodatei fehlt.")
-    return FileResponse(path, media_type="audio/wav", filename=f"{session_id}.wav")
+    # Verschlüsselte Datei für die Wiedergabe transparent entschlüsseln.
+    try:
+        plain = await asyncio.to_thread(ctx.storage.plain_path, path)
+    except CryptoError as exc:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            detail=(
+                "Audio kann nicht entschlüsselt werden: fehlt data/keys/master.key "
+                "oder passt der Key nicht? Ohne den ursprünglichen Master-Key sind "
+                "verschlüsselte Aufnahmen nicht lesbar."
+            ),
+        ) from exc
+    return FileResponse(plain, media_type="audio/wav", filename=f"{session_id}.wav")
 
 
 @router.get("/{session_id}/export")
@@ -323,13 +380,17 @@ async def patch_speaker(
     request: Request, session_id: str, cluster_id: str, payload: SpeakerPatch
 ) -> dict:
     """Sprecher umbenennen – optional Stimme für künftige Aufnahmen merken."""
-    _require_session(request, session_id)
+    session = _require_session(request, session_id)
     ctx = context(request)
     cluster = repo.get_cluster(ctx.db, cluster_id)
     if cluster is None or cluster["session_id"] != session_id:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Sprecher nicht gefunden.")
-    if payload.profile_id is not None and repo.get_profile(ctx.db, payload.profile_id) is None:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="Voice-Profil unbekannt.")
+    if payload.profile_id is not None:
+        profile = repo.get_profile(ctx.db, payload.profile_id)
+        if profile is None:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="Voice-Profil unbekannt.")
+        if profile.get("user_id") and profile.get("user_id") != session.get("user_id"):
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="Voice-Profil gehört zu einer anderen Person.")
 
     label = payload.label.strip()[:80]
     profile_id = payload.profile_id
@@ -348,8 +409,8 @@ async def patch_speaker(
             vector = None
             if cluster.get("embedding_path"):
                 try:
-                    vector = np.load(ctx.storage.resolve(cluster["embedding_path"]))
-                except (OSError, ValueError):
+                    vector = ctx.storage.load_npy(cluster["embedding_path"])
+                except (OSError, ValueError, CryptoError):
                     vector = None
             if vector is not None:
                 duration_ms = sum(
@@ -363,6 +424,7 @@ async def patch_speaker(
                     name=label,
                     vector=vector,
                     sample_seconds=duration_ms / 1000.0,
+                    user_id=session.get("user_id"),
                 )
                 if profile is not None:
                     profile_id = str(profile["id"])
@@ -413,7 +475,7 @@ async def patch_segment(
 @router.post("/{session_id}/speakers/merge")
 async def merge_speakers(request: Request, session_id: str, payload: SpeakerMerge) -> dict:
     """Führt zwei erkannte Sprecher zu einer Person zusammen (gleiche Stimme)."""
-    _require_session(request, session_id)
+    session = _require_session(request, session_id)
     ctx = context(request)
     source = repo.get_cluster(ctx.db, payload.source_cluster_id)
     target = repo.get_cluster(ctx.db, payload.target_cluster_id)
@@ -438,15 +500,17 @@ async def merge_speakers(request: Request, session_id: str, payload: SpeakerMerg
         if not candidate.get("embedding_path"):
             continue
         try:
-            vectors.append(np.load(ctx.storage.resolve(candidate["embedding_path"])))
-        except (OSError, ValueError):
+            vector = ctx.storage.load_npy(candidate["embedding_path"])
+        except (OSError, ValueError, CryptoError):
             continue
+        if vector is not None:
+            vectors.append(vector)
     if vectors:
         merged = np.mean(np.stack(vectors), axis=0)
         norm = float(np.linalg.norm(merged))
         if norm > 0:
             target_path = ctx.storage.cluster_embedding_path(session_id, target["cluster_key"])
-            np.save(target_path, merged / norm)
+            ctx.storage.save_npy(target_path, merged / norm)
             ctx.db.execute(
                 "UPDATE speaker_clusters SET embedding_path = ? "
                 "WHERE session_id = ? AND cluster_key = ?",
@@ -461,6 +525,7 @@ async def merge_speakers(request: Request, session_id: str, payload: SpeakerMerg
                         name=profile["name"],
                         vector=merged / norm,
                         sample_seconds=float(profile.get("sample_seconds") or 0.0),
+                        user_id=session.get("user_id"),
                     )
 
     repo.add_event(

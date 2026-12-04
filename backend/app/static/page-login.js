@@ -1,28 +1,89 @@
-/* Login: Token setzen (HttpOnly-Cookie über die API). */
+/* Login: Benutzerkonto (Mehrbenutzer) oder API-Token (Break-Glass). */
 (function () {
   "use strict";
   const S = window.Smemo;
   const form = document.getElementById("login-form");
+  const tokenForm = document.getElementById("token-form");
   const errorLine = document.getElementById("login-error");
+  const hint = document.getElementById("login-hint");
+  const tokenHint = document.getElementById("token-hint");
+  const separator = document.getElementById("login-separator");
 
   const params = new URLSearchParams(window.location.search);
   const next = params.get("next") || "/";
 
+  function showError(message) {
+    errorLine.textContent = message;
+    errorLine.classList.remove("hidden");
+  }
+
+  function clearError() {
+    errorLine.classList.add("hidden");
+    errorLine.textContent = "";
+  }
+
+  async function configure() {
+    try {
+      const status = await S.api("/api/auth/status");
+      if (!status.multi_user) {
+        // Altbetrieb: nur der gemeinsame Token funktioniert.
+        tokenForm.classList.remove("hidden");
+        tokenHint.classList.remove("hidden");
+        form.classList.add("hidden");
+        separator.classList.add("hidden");
+        hint.textContent = "Diese Instanz verlangt den gemeinsamen API-Token aus .env.";
+      } else {
+        // Mehrbenutzer: Zugangs-Token ist bereits über /gate erfolgt -> nur Login.
+        tokenForm.classList.add("hidden");
+        tokenHint.classList.add("hidden");
+        separator.classList.add("hidden");
+        hint.textContent = "Bitte mit Benutzername und Passwort anmelden.";
+      }
+    } catch (error) {
+      hint.textContent = "Status konnte nicht geladen werden: " + error.message;
+    }
+  }
+
+  async function submit(payload) {
+    const response = await S.api("/api/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (response && response.user && response.user.must_change_password) {
+      window.location.href = "/users";
+      return;
+    }
+    window.location.href = next.startsWith("/") ? next : "/";
+  }
+
   form.addEventListener("submit", async function (event) {
+    event.preventDefault();
+    const username = document.getElementById("username-input").value.trim();
+    const password = document.getElementById("password-input").value;
+    if (!username || !password) {
+      showError("Bitte Benutzername und Passwort eingeben.");
+      return;
+    }
+    clearError();
+    try {
+      await submit({ username: username, password: password });
+    } catch (error) {
+      showError(error.message);
+    }
+  });
+
+  tokenForm.addEventListener("submit", async function (event) {
     event.preventDefault();
     const token = document.getElementById("token-input").value.trim();
     if (!token) return;
-    errorLine.classList.add("hidden");
+    clearError();
     try {
-      await S.api("/api/auth/login", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ token: token }),
-      });
-      window.location.href = next.startsWith("/") ? next : "/";
+      await submit({ token: token });
     } catch (error) {
-      errorLine.textContent = error.message;
-      errorLine.classList.remove("hidden");
+      showError(error.message);
     }
   });
+
+  configure();
 })();

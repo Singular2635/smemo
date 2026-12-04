@@ -17,7 +17,7 @@ from .. import repository as repo
 from ..audio import SAMPLE_RATE, pcm16_duration_ms
 from ..languages import normalize_language
 from ..storage import is_valid_session_id
-from .deps import context
+from .deps import can_access_session, context, session_owner_id
 from .routes_sessions import session_detail
 
 router = APIRouter(prefix="/api/capture", tags=["capture"])
@@ -43,7 +43,7 @@ def _require_capturing(request: Request, session_id: str) -> dict:
     if not is_valid_session_id(session_id):
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Session nicht gefunden.")
     session = repo.get_session(context(request).db, session_id)
-    if session is None:
+    if session is None or not can_access_session(request, session):
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Session nicht gefunden.")
     if session["status"] != "capturing":
         raise HTTPException(
@@ -66,6 +66,7 @@ async def create_capture(request: Request, payload: CaptureCreate) -> dict:
         live=payload.live,
         language=normalize_language(payload.language),
         speaker_count=payload.speakers,
+        user_id=session_owner_id(request),
     )
     session_id = session["id"]
     tracks = []
@@ -167,6 +168,11 @@ async def finish_capture(request: Request, session_id: str) -> dict:
         repo.delete_session(ctx.db, session_id)
         ctx.storage.delete_session(session_id)
         raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="Aufnahme enthält kein Audio.")
+    # Stufe 2: Roh-PCM nach Aufnahmeende versiegeln (keine weiteren Chunks).
+    for track in tracks:
+        pcm_relative = track.get("pcm_path")
+        if pcm_relative:
+            ctx.storage.seal_in_place(ctx.storage.resolve(pcm_relative))
     repo.update_session(
         ctx.db,
         session_id,

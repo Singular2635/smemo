@@ -10,16 +10,21 @@ Grundhaltung („Security by Design“):
 
 from __future__ import annotations
 
+import hashlib
 import re
 import secrets
 from pathlib import Path
 
 from fastapi import HTTPException, Request, UploadFile, status
 
+from .auth import CSRF_HEADER, ROLE_ADMIN, SESSION_COOKIE
 from .config import Settings
 
 TOKEN_HEADER = "X-API-Token"
 TOKEN_COOKIE = "smemo_token"
+# "Zugangs-Token" (Gate): muss vor der Login-Seite/Anmeldung vorgelegt werden.
+# Im Cookie liegt nur der SHA-256-Digest des Tokens, nie der Token selbst.
+GATE_COOKIE = "smemo_gate"
 _READ_CHUNK = 1 << 20  # 1 MiB
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 
@@ -163,15 +168,91 @@ def extract_token(request: Request) -> str:
     return request.cookies.get(TOKEN_COOKIE, "").strip()
 
 
-async def require_token(request: Request) -> None:
-    """FastAPI-Dependency: prüft den Token, sofern einer konfiguriert ist."""
-    settings: Settings = request.app.state.settings
+def extract_session_token(request: Request) -> str:
+    """Anmelde-Token aus Cookie (Browser) oder ``Authorization: Bearer`` (App/CLI)."""
+    cookie = request.cookies.get(SESSION_COOKIE, "").strip()
+    if cookie:
+        return cookie
+    authorization = request.headers.get("Authorization", "").strip()
+    if authorization.lower().startswith("bearer "):
+        return authorization[7:].strip()
+    return ""
+
+
+def gate_digest(token: str) -> str:
+    """Digest des Zugangs-Tokens (wird im Gate-Cookie abgelegt)."""
+    return hashlib.sha256(str(token or "").encode("utf-8")).hexdigest()
+
+
+def gate_token_ok(request: Request, settings: Settings) -> bool:
+    """True, wenn der Zugangs-Token vorgelegt wurde (Cookie oder Header/Bearer)."""
     if not settings.token_required:
+        # Kein Token konfiguriert -> kein Gate (Altbetrieb/Test).
+        return True
+    expected = gate_digest(settings.api_token)
+    cookie = request.cookies.get(GATE_COOKIE, "").strip()
+    if cookie and secrets.compare_digest(cookie, expected):
+        return True
+    provided = request.headers.get(TOKEN_HEADER, "").strip()
+    if not provided:
+        authorization = request.headers.get("Authorization", "").strip()
+        if authorization.lower().startswith("bearer "):
+            provided = authorization[7:].strip()
+    return bool(provided) and secrets.compare_digest(provided, settings.api_token)
+
+
+SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+
+
+async def require_token(request: Request) -> None:
+    """FastAPI-Dependency: prüft Anmeldung (Benutzerkonten) bzw. den Shared-Token.
+
+    Im Mehrbenutzer-Betrieb wird der angemeldete Benutzer in ``request.state.user``
+    hinterlegt; der bisherige ``SMEMO_API_TOKEN`` bleibt als Break-Glass-Zugang
+    (Admin) gültig.
+    """
+    settings: Settings = request.app.state.settings
+    if not settings.multi_user:
+        if not settings.token_required:
+            return
+        provided = extract_token(request)
+        if not provided or not secrets.compare_digest(provided, settings.api_token):
+            raise HTTPException(
+                status.HTTP_401_UNAUTHORIZED,
+                detail="Ungültiger oder fehlender API-Token.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
         return
-    provided = extract_token(request)
-    if not provided or not secrets.compare_digest(provided, settings.api_token):
+
+    # Break-Glass: gültiger API-Token gilt als Admin.
+    provided_api = extract_token(request)
+    if settings.token_required and provided_api and secrets.compare_digest(
+        provided_api, settings.api_token
+    ):
+        request.state.user = {
+            "id": None,
+            "username": "(api-token)",
+            "role": ROLE_ADMIN,
+            "via": "token",
+        }
+        return
+
+    auth = request.app.state.context.auth
+    user = auth.user_for_token(extract_session_token(request))
+    if user is None:
         raise HTTPException(
             status.HTTP_401_UNAUTHORIZED,
-            detail="Ungültiger oder fehlender API-Token.",
+            detail="Anmeldung erforderlich.",
             headers={"WWW-Authenticate": "Bearer"},
         )
+    request.state.user = user
+
+    # CSRF-Schutz für zustandsändernde Anfragen, die über das Cookie kommen.
+    if request.method not in SAFE_METHODS and request.cookies.get(SESSION_COOKIE):
+        header = request.headers.get(CSRF_HEADER, "").strip()
+        expected = str(user.get("csrf_token") or "")
+        if not header or not expected or not secrets.compare_digest(header, expected):
+            raise HTTPException(
+                status.HTTP_403_FORBIDDEN,
+                detail="CSRF-Token fehlt oder ist ungültig.",
+            )

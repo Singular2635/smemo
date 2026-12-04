@@ -127,3 +127,66 @@ def test_combobox_popdown_opens(
         if dialog is not None:
             dialog.destroy()
         root.destroy()
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_checkbutton_indicator_is_visible(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """Regression: ``clam`` färbt den Haken über ``indicatorforeground``.
+
+    Fehlte diese Option, blieb der Haken schwarz auf dunklem Grund – die Checkbox
+    wirkte im Launcher „nicht auswählbar“.
+    """
+
+    monkeypatch.setenv("SMEMO_GUI_THEME", mode)
+    root = _new_root()
+    try:
+        configure_theme(root)
+        style = ttk.Style(root)
+        try:
+            options = set(style.element_options("Checkbutton.indicator"))
+        except tk.TclError:
+            pytest.skip("Theme ohne Indicator-Element")
+        if not {"indicatorbackground", "indicatorforeground"} <= options:
+            pytest.skip("Theme zeichnet den Indikator über Bilder (z. B. sv-ttk)")
+        box = style.lookup("Card.TCheckbutton", "indicatorbackground")
+        mark = style.lookup("Card.TCheckbutton", "indicatorforeground")
+        assert box and mark, "Indikator-Farben fehlen (Haken bleibt unsichtbar)"
+        ratio = contrast_ratio(box, mark)
+        assert ratio >= MIN_CONTRAST, f"{mode}: Haken/Kästchen nur {ratio:.2f}:1"
+    finally:
+        root.destroy()
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_checkbutton_toggles_on_click(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """Klick auf Kästchen **und** Text muss die Checkbox umschalten."""
+
+    monkeypatch.setenv("SMEMO_GUI_THEME", mode)
+    root = _new_root()
+    try:
+        palette = configure_theme(root)
+        root.deiconify()
+        root.geometry("320x120+80+80")
+        frame = tk.Frame(root, background=palette["card"])
+        frame.pack(fill="x", padx=8, pady=8)
+        var = tk.BooleanVar(value=False)
+        check = ttk.Checkbutton(
+            frame, text="Test", variable=var, style="Card.TCheckbutton"
+        )
+        check.pack(side="left")
+        root.update()
+        height = check.winfo_height()
+        assert height > 1
+        for x in (8, max(1, check.winfo_width() - 10)):
+            var.set(False)
+            root.update()
+            check.event_generate("<Button-1>", x=x, y=height // 2)
+            check.event_generate("<ButtonRelease-1>", x=x, y=height // 2)
+            root.update()
+            assert bool(var.get()) is True, f"Klick bei x={x} hat nicht umgeschaltet"
+    finally:
+        root.destroy()

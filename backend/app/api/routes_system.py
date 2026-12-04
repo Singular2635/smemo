@@ -7,20 +7,42 @@ Alles andere hängt an der Token-Dependency aus ``main.py``.
 from __future__ import annotations
 
 import asyncio
+import logging
 import secrets
 
-from fastapi import APIRouter, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from .. import repository as repo
 from ..audio import ffmpeg_available
+from ..auth import (
+    CSRF_COOKIE,
+    ROLE_ADMIN,
+    SESSION_COOKIE,
+    AuthError,
+)
 from ..config import __version__ as app_version
 from ..exporters import FORMATS
 from ..llm import is_local_llm_url
-from ..security import TOKEN_COOKIE
+from ..security import (
+    GATE_COOKIE,
+    TOKEN_COOKIE,
+    extract_session_token,
+    extract_token,
+    gate_digest,
+    gate_token_ok,
+)
 from ..utils import utcnow_iso
-from .deps import context
+from .deps import (
+    AppContext,
+    context,
+    current_user,
+    is_admin,
+    require_admin_in_multi_user,
+)
+
+logger = logging.getLogger(__name__)
 
 public_router = APIRouter(prefix="/api", tags=["system"])
 router = APIRouter(prefix="/api", tags=["system"])
@@ -37,8 +59,62 @@ def _stt_threads(engine: object, default: int) -> int:
     return int(default)
 
 
+def _profile_count(request: Request, ctx: AppContext) -> int:
+    """Anzahl sichtbarer Voice-Profile (Admin sieht alle)."""
+    user = current_user(request)
+    scope = None if (user is None or is_admin(user)) else str(user.get("id") or "")
+    return len(repo.list_profiles(ctx.db, user_id=scope))
+
+
 class LoginRequest(BaseModel):
+    # Entweder Benutzername+Passwort (Mehrbenutzer-Betrieb) oder API-Token.
+    token: str | None = Field(default=None, max_length=256)
+    username: str | None = Field(default=None, max_length=64)
+    password: str | None = Field(default=None, max_length=256)
+
+
+class GateRequest(BaseModel):
+    """Zugangs-Token (Gate) vor der Anmeldung."""
+
     token: str = Field(min_length=1, max_length=256)
+
+
+class PasswordChange(BaseModel):
+    current_password: str = Field(min_length=1, max_length=256)
+    new_password: str = Field(min_length=8, max_length=256)
+
+
+def _cookie_secure(request: Request) -> bool:
+    return request.url.scheme == "https"
+
+
+def _set_auth_cookies(response: Response, request: Request, token: str, csrf: str) -> None:
+    settings = context(request).settings
+    max_age = max(60, settings.session_ttl_hours * 3600)
+    response.set_cookie(
+        SESSION_COOKIE,
+        token,
+        httponly=True,
+        samesite="strict",
+        secure=_cookie_secure(request),
+        max_age=max_age,
+        path="/",
+    )
+    # CSRF-Cookie ist absichtlich für JavaScript lesbar (Double-Submit-Verfahren).
+    response.set_cookie(
+        CSRF_COOKIE,
+        csrf,
+        httponly=False,
+        samesite="strict",
+        secure=_cookie_secure(request),
+        max_age=max_age,
+        path="/",
+    )
+
+
+def _clear_auth_cookies(response: Response) -> None:
+    response.delete_cookie(SESSION_COOKIE, path="/")
+    response.delete_cookie(CSRF_COOKIE, path="/")
 
 
 @public_router.get("/health")
@@ -57,15 +133,106 @@ async def health(request: Request) -> dict:
 
 @public_router.get("/auth/status")
 async def auth_status(request: Request) -> dict:
-    return {"token_required": context(request).settings.token_required}
+    settings = context(request).settings
+    return {
+        "multi_user": settings.multi_user,
+        "token_required": settings.token_required,
+        # Gate: Zugangs-Token muss im Mehrbenutzer-Betrieb vor dem Login kommen.
+        "gate_required": bool(settings.multi_user and settings.token_required),
+        "gate_ok": gate_token_ok(request, settings),
+    }
+
+
+@public_router.post("/auth/gate")
+async def auth_gate(request: Request, payload: GateRequest) -> Response:
+    """Zugangs-Token prüfen und (als Digest) in einem HttpOnly-Cookie merken."""
+    settings = context(request).settings
+    if not settings.token_required:
+        return JSONResponse({"ok": True, "gate_required": False})
+    provided = (payload.token or "").strip()
+    if not provided or not secrets.compare_digest(provided, settings.api_token):
+        await asyncio.sleep(0.2)  # bremst Rate-Versuche
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED, detail="Ungültiger Zugangs-Token."
+        )
+    response = JSONResponse({"ok": True, "gate_required": True})
+    response.set_cookie(
+        GATE_COOKIE,
+        gate_digest(settings.api_token),
+        httponly=True,
+        samesite="strict",
+        secure=_cookie_secure(request),
+        max_age=max(60, settings.session_ttl_hours * 3600),
+        path="/",
+    )
+    return response
+
+
+@public_router.get("/auth/me")
+async def auth_me(request: Request) -> dict:
+    """Aktueller Anmeldezustand (immer 200; ``authenticated`` entscheidet)."""
+    settings = context(request).settings
+    if not settings.multi_user:
+        token = extract_token(request)
+        authenticated = bool(token) or not settings.token_required
+        return {
+            "multi_user": False,
+            "authenticated": authenticated,
+            "user": {"id": None, "username": "(token)", "role": ROLE_ADMIN}
+            if authenticated
+            else None,
+        }
+    user = context(request).auth.user_for_token(extract_session_token(request))
+    if user is None:
+        return {"multi_user": True, "authenticated": False, "user": None}
+    return {
+        "multi_user": True,
+        "authenticated": True,
+        "user": {key: value for key, value in user.items() if key != "csrf_token"},
+    }
 
 
 @public_router.post("/auth/login")
 async def login(request: Request, payload: LoginRequest) -> Response:
-    settings = context(request).settings
+    """Anmeldung per Benutzerkonto (Mehrbenutzer) oder per API-Token."""
+    ctx = context(request)
+    settings = ctx.settings
+
+    # Zugangs-Token (Gate): ohne gültigen Token ist keine Anmeldung möglich.
+    if settings.multi_user and settings.token_required and not gate_token_ok(request, settings):
+        await asyncio.sleep(0.2)
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            detail=(
+                "Zugangs-Token erforderlich – bitte zuerst den gemeinsamen Token "
+                "auf der Zugangsseite eingeben."
+            ),
+        )
+
+    if payload.username or payload.password:
+        if not settings.multi_user:
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST,
+                detail="Benutzerkonten sind deaktiviert (SMEMO_MULTI_USER=false).",
+            )
+        try:
+            user, token, csrf = ctx.auth.login(
+                payload.username or "", payload.password or ""
+            )
+        except AuthError as exc:
+            await asyncio.sleep(0.2)  # bremst Rate-Versuche
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail=str(exc)) from exc
+        response = JSONResponse(
+            {"ok": True, "multi_user": True, "user": user, "csrf_token": csrf}
+        )
+        _set_auth_cookies(response, request, token, csrf)
+        return response
+
+    # Legacy: Shared-Token (Break-Glass) – nur wenn einer konfiguriert ist.
+    provided = (payload.token or "").strip()
     if not settings.token_required:
         return JSONResponse({"ok": True, "token_required": False})
-    if not secrets.compare_digest(payload.token.strip(), settings.api_token):
+    if not provided or not secrets.compare_digest(provided, settings.api_token):
         await asyncio.sleep(0.3)  # bremst Rate-Versuche
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail="Ungültiger Token.")
     response = JSONResponse({"ok": True, "token_required": True})
@@ -74,20 +241,52 @@ async def login(request: Request, payload: LoginRequest) -> Response:
         settings.api_token,
         httponly=True,
         samesite="strict",
+        secure=_cookie_secure(request),
         max_age=12 * 60 * 60,
+        path="/",
     )
     return response
 
 
 @public_router.post("/auth/logout")
-async def logout() -> Response:
+async def logout(request: Request) -> Response:
+    ctx = context(request)
+    token = extract_session_token(request)
+    if token:
+        try:
+            ctx.auth.logout(token)
+        except Exception:  # noqa: BLE001 - Abmelden darf nie scheitern
+            logger.debug("Sitzung konnte nicht widerrufen werden", exc_info=True)
     response = JSONResponse({"ok": True})
-    response.delete_cookie(TOKEN_COOKIE)
+    _clear_auth_cookies(response)
+    response.delete_cookie(TOKEN_COOKIE, path="/")
     return response
 
 
+@router.post("/auth/password")
+async def change_password(request: Request, payload: PasswordChange) -> dict:
+    """Eigenes Passwort ändern (nur mit Benutzerkonto)."""
+    ctx = context(request)
+    user = current_user(request)
+    if user is None or not user.get("id"):
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            detail="Passwort ändern ist nur mit Benutzerkonto möglich.",
+        )
+    try:
+        ctx.auth.change_password(
+            str(user["id"]), payload.current_password, payload.new_password
+        )
+    except AuthError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return {"ok": True}
+
+
 @router.get("/system/info")
-async def system_info(request: Request) -> dict:
+async def system_info(
+    request: Request, _admin: None = Depends(require_admin_in_multi_user)
+) -> dict:
+    """Systemstatus/-diagnose. Im Mehrbenutzer-Betrieb nur für Admins."""
     ctx = context(request)
     settings = ctx.settings
     statuses = ctx.engines.statuses()
@@ -149,7 +348,16 @@ async def system_info(request: Request) -> dict:
         "llm_url_allowed": llm_allowed,
         "llm_url_reason": llm_reason,
         "ffmpeg_available": ffmpeg_available(settings),
-        "profile_count": len(repo.list_profiles(ctx.db)),
+        "profile_count": _profile_count(request, ctx),
+        "multi_user": settings.multi_user,
+        # Verschlüsselung: Dateien (Stufe 2) und Master-Key-Status.
+        "encryption": {
+            "files": bool(settings.encrypt_files),
+            "key_id": ctx.keyring.key_id,
+            "master_key_created_now": bool(getattr(ctx.keyring, "created", False)),
+        },
+        "user": {key: value for key, value in (current_user(request) or {}).items()
+                 if key != "csrf_token"},
         "formats": [
             {"key": item.key, "label": item.label, "extension": item.extension}
             for item in FORMATS.values()

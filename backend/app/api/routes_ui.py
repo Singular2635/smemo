@@ -7,15 +7,33 @@ serverseitiges Caching von Transkripten im HTML.
 
 from __future__ import annotations
 
+from typing import Any
+from urllib.parse import quote
+
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
 from ..config import __version__ as app_version
+from ..security import extract_session_token, gate_token_ok
 from ..storage import is_valid_session_id
-from .deps import context
+from .deps import context, current_user, is_admin
 
 router = APIRouter(tags=["ui"])
+
+
+def _ui_user(request: Request) -> dict[str, Any] | None:
+    """Angemeldeter Benutzer für HTML-Seiten (dort greift ``require_token`` nicht)."""
+    ctx = context(request)
+    if not ctx.settings.multi_user:
+        return None
+    token = extract_session_token(request)
+    if not token:
+        return None
+    try:
+        return ctx.auth.user_for_token(token)
+    except Exception:  # noqa: BLE001 - defekte Sitzung = nicht angemeldet
+        return None
 
 
 def _templates(request: Request) -> Jinja2Templates:
@@ -41,23 +59,87 @@ def _render(request: Request, template: str, page: str, **extra: object) -> HTML
     )
 
 
+def _safe_next(value: str) -> str:
+    """Nur lokale Pfade als Weiterleitung zulassen (kein Open Redirect)."""
+    candidate = str(value or "").strip()
+    if not candidate.startswith("/") or candidate.startswith("//"):
+        return "/"
+    if "\\" in candidate or "\n" in candidate or "\r" in candidate:
+        return "/"
+    return candidate
+
+
+def _gate_required(request: Request) -> bool:
+    settings = context(request).settings
+    return bool(settings.multi_user and settings.token_required)
+
+
+def _gate_redirect(request: Request, next_path: str) -> RedirectResponse | None:
+    """Ohne gültigen Zugangs-Token auf ``/gate`` umleiten (Mehrbenutzer-Betrieb)."""
+    if not _gate_required(request):
+        return None
+    if gate_token_ok(request, context(request).settings):
+        return None
+    return RedirectResponse(
+        url=f"/gate?next={quote(_safe_next(next_path))}", status_code=303
+    )
+
+
+@router.get("/gate", response_class=HTMLResponse)
+async def gate_page(request: Request) -> HTMLResponse:
+    """Zugangsseite: verlangt den gemeinsamen Token (SMEMO_API_TOKEN)."""
+    next_path = _safe_next(request.query_params.get("next", "/"))
+    if not _gate_required(request) or gate_token_ok(request, context(request).settings):
+        return RedirectResponse(url=next_path, status_code=303)
+    return _render(request, "gate.html", "gate", next_path=next_path)
+
+
 @router.get("/", response_class=HTMLResponse)
 async def index(request: Request) -> HTMLResponse:
+    redirect = _gate_redirect(request, "/")
+    if redirect is not None:
+        return redirect
     return _render(request, "index.html", "index")
 
 
 @router.get("/settings", response_class=HTMLResponse)
 async def settings_page(request: Request) -> HTMLResponse:
+    """Einstellungen/Systemstatus – im Mehrbenutzer-Betrieb nur für Admins."""
+    redirect = _gate_redirect(request, "/settings")
+    if redirect is not None:
+        return redirect
+    ctx = context(request)
+    if ctx.settings.multi_user:
+        user = _ui_user(request) or current_user(request)
+        if user is None:
+            return RedirectResponse(url="/login?next=/settings", status_code=303)
+        if not is_admin(user):
+            return RedirectResponse(url="/", status_code=303)
     return _render(request, "settings.html", "settings")
 
 
 @router.get("/login", response_class=HTMLResponse)
 async def login_page(request: Request) -> HTMLResponse:
+    redirect = _gate_redirect(request, "/login")
+    if redirect is not None:
+        return redirect
     return _render(request, "login.html", "login")
+
+
+@router.get("/users", response_class=HTMLResponse)
+async def account_page(request: Request) -> HTMLResponse:
+    """Konto-Seite: Passwort ändern; für Admins zusätzlich die Benutzerverwaltung."""
+    redirect = _gate_redirect(request, "/users")
+    if redirect is not None:
+        return redirect
+    return _render(request, "users.html", "users")
 
 
 @router.get("/sessions/{session_id}", response_class=HTMLResponse)
 async def session_page(request: Request, session_id: str) -> HTMLResponse:
+    redirect = _gate_redirect(request, f"/sessions/{session_id}")
+    if redirect is not None:
+        return redirect
     if not is_valid_session_id(session_id):
         raise HTTPException(status_code=404, detail="Session nicht gefunden.")
     return _render(request, "session.html", "session", session_id=session_id)

@@ -11,8 +11,9 @@ from pydantic import BaseModel, Field
 from .. import repository as repo
 from ..audio import SAMPLE_RATE, decode_to_wav16k, load_mono_16k
 from ..audio.decode import DecodeError
+from ..crypto import CryptoError
 from ..security import store_upload, validate_upload_name
-from .deps import context
+from .deps import context, current_user, is_admin
 from .routes_sessions import _require_session
 
 router = APIRouter(prefix="/api", tags=["profiles"])
@@ -20,6 +21,14 @@ router = APIRouter(prefix="/api", tags=["profiles"])
 
 class EnrollRequest(BaseModel):
     name: str = Field(min_length=1, max_length=80)
+
+
+def _profile_scope(request: Request) -> str | None:
+    """Benutzer-ID für Profil-Queries (``None`` = Admin/Altbetrieb sieht alles)."""
+    user = current_user(request)
+    if user is None or is_admin(user):
+        return None
+    return str(user.get("id") or "")
 
 
 def _public_profile(row: dict) -> dict:
@@ -34,7 +43,8 @@ def _public_profile(row: dict) -> dict:
 
 @router.get("/profiles")
 async def list_profiles(request: Request) -> dict:
-    return {"profiles": [_public_profile(row) for row in repo.list_profiles(context(request).db)]}
+    rows = repo.list_profiles(context(request).db, user_id=_profile_scope(request))
+    return {"profiles": [_public_profile(row) for row in rows]}
 
 
 @router.post("/profiles", status_code=status.HTTP_201_CREATED)
@@ -71,12 +81,13 @@ async def create_profile(
             )
         profile_id = repo.new_id()
         target = ctx.storage.profile_path(profile_id)
-        np.save(target, vector)
+        ctx.storage.save_npy(target, vector)
         profile = repo.add_profile(
             ctx.db,
             name=name.strip()[:80],
             embedding_path=ctx.storage.relative(target),
             sample_seconds=float(samples.size) / SAMPLE_RATE,
+            user_id=_profile_scope(request),
         )
     finally:
         raw.unlink(missing_ok=True)
@@ -88,7 +99,8 @@ async def create_profile(
 async def delete_profile(request: Request, profile_id: str) -> Response:
     ctx = context(request)
     profile = repo.get_profile(ctx.db, profile_id)
-    if profile is None:
+    scope = _profile_scope(request)
+    if profile is None or (scope is not None and str(profile.get("user_id") or "") != scope):
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Profil nicht gefunden.")
     repo.delete_profile(ctx.db, profile_id)
     ctx.storage.delete_file(ctx.storage.resolve(profile["embedding_path"]))
@@ -100,7 +112,7 @@ async def enroll_cluster(
     request: Request, session_id: str, cluster_id: str, payload: EnrollRequest
 ) -> dict:
     """Übernimmt die Stimme eines erkannten Sprechers als wiederverwendbares Profil."""
-    _require_session(request, session_id)
+    session = _require_session(request, session_id)
     ctx = context(request)
     cluster = repo.get_cluster(ctx.db, cluster_id)
     if cluster is None or cluster["session_id"] != session_id:
@@ -111,15 +123,29 @@ async def enroll_cluster(
             status.HTTP_400_BAD_REQUEST,
             detail="Für diesen Sprecher liegt kein Embedding vor (Sprechererkennung inaktiv?).",
         )
-    vector = np.load(ctx.storage.resolve(embedding_path))
+    try:
+        vector = ctx.storage.load_npy(embedding_path)
+    except CryptoError as exc:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            detail=(
+                "Sprecher-Embedding kann nicht entschlüsselt werden (Master-Key fehlt "
+                "oder passt nicht)."
+            ),
+        ) from exc
+    if vector is None:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST, detail="Sprecher-Embedding ist nicht lesbar."
+        )
     profile_id = repo.new_id()
     target = ctx.storage.profile_path(profile_id)
-    np.save(target, vector)
+    ctx.storage.save_npy(target, vector)
     profile = repo.add_profile(
         ctx.db,
         name=payload.name.strip()[:80],
         embedding_path=ctx.storage.relative(target),
         sample_seconds=float(cluster.get("duration_ms") or 0) / 1000.0,
+        user_id=session.get("user_id"),
     )
     repo.update_cluster(
         ctx.db, cluster_id, label=payload.name.strip()[:80], profile_id=profile_id

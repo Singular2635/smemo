@@ -115,6 +115,20 @@ def test_audio_and_export_endpoints(client, wav_bytes, wait_for) -> None:
     text = client.get(f"/api/sessions/{session_id}/export?format=text")
     assert text.status_code == 200
 
+    pdf = client.get(f"/api/sessions/{session_id}/export?format=pdf")
+    assert pdf.status_code == 200
+    assert pdf.headers["content-type"] == "application/pdf"
+    assert pdf.content.startswith(b"%PDF-1.4")
+    assert "attachment" in pdf.headers["content-disposition"]
+
+    # Stufe 2: Die Audiodatei liegt verschlüsselt auf der Platte, wird aber
+    # über den Endpunkt als gültige WAV ausgeliefert.
+    ctx = client.app.state.context
+    track = ctx.db.query_one("SELECT wav_path FROM tracks WHERE session_id = ?", (session_id,))
+    assert track and track["wav_path"]
+    assert ctx.storage.is_sealed(ctx.storage.resolve(track["wav_path"]))
+    assert ctx.storage.plain_path(ctx.storage.resolve(track["wav_path"])).read_bytes()[:4] == b"RIFF"
+
     invalid = client.get(f"/api/sessions/{session_id}/export?format=docx")
     assert invalid.status_code == 400
 

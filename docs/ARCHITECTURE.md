@@ -35,6 +35,9 @@
 | Komponente | Ort | Verantwortung |
 |---|---|---|
 | API/UI | `backend/app` | REST-API, Server-gerenderte Seiten, Orchestrierung, Storage, Exporte |
+| Auth | `backend/app/auth.py` | Benutzerkonten, Argon2id-Hashes, Anmelde-Sitzungen (Cookies/Bearer), CSRF, Rollen |
+| Krypto | `backend/app/crypto` | Master-Key, HKDF-KEK, DEK je Benutzer (AES-256-GCM), Feld-Sealing |
+| Benutzer-API | `backend/app/api/routes_users.py` | Admin-Verwaltung (anlegen, Rolle, Passwort-Reset, löschen) |
 | Pipeline | `backend/app/pipeline` | STT → Diarization → Speaker-Mapping → LLM-Auswertung |
 | Engines | `backend/app/engines` | `STTEngine`, `DiarizationEngine`, `SpeakerEmbeddingEngine` + Registry |
 | LLM | `backend/app/llm` | `LLMClient`-Protokoll, Ollama + OpenAI-kompatibler Client, Provider-Router, Modell-Katalog, Local-Only-Guard |
@@ -91,8 +94,11 @@ z. B. OpenRouter) geschickt. Ergebnis + Provider + Modell landen in `analyses`.
 Jede Auswertung lässt sich als **PDF**, **DOCX** (OOXML, Word-kompatibel) sowie
 Markdown/Klartext herunterladen:
 `GET /api/sessions/{id}/analyses/{analysis_id}/export?format=pdf|docx|markdown|text`.
-Erzeugt wird das in `exporters/documents.py` ohne Zusatzbibliotheken (PDF mit
-Helvetica/WinAnsi, DOCX als ZIP mit OOXML-Teilen).
+Die komplette Aufnahme (Kopf + Transkript + Auswertungen) gibt es zusätzlich als PDF,
+Markdown, TXT, JSON und SRT:
+`GET /api/sessions/{id}/export?format=pdf|markdown|text|json|srt`.
+Erzeugt wird das in `exporters/documents.py` (PDF) bzw. `exporters/formats.py` ohne
+Zusatzbibliotheken (PDF mit Helvetica/WinAnsi, DOCX als ZIP mit OOXML-Teilen).
 
 Der Router (`llm/router.py`) kennt Provider-Typen (`ollama`, `openai`, `mock`), liefert
 je Provider eine Modellliste mit Stärke-Einordnung (`llm/catalog.py`) und erzwingt den
