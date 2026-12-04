@@ -18,8 +18,12 @@ folgenden Skripte oder die installierten Smemo-Menüeinträge.
 ./scripts/android-emulator.sh # Android-Emulator und installierte App starten
 ```
 
-Die Weboberfläche liegt auf http://127.0.0.1:8080. Beim ersten Login den Token aus
-`.env` eingeben. Die Datei enthält einen zufälligen Token und hat Dateirechte 0600.
+Die Weboberfläche liegt auf http://127.0.0.1:8080. Im Mehrbenutzer-Betrieb zuerst
+den Zugangs-Token aus `.env` eingeben und danach mit einem Benutzerkonto anmelden
+(siehe Benutzerverwaltung in der Projekt-README). Die Datei enthält einen zufälligen
+Token und hat Dateirechte 0600. Bei deaktivierten Benutzerkonten gilt die bisherige
+Token-Anmeldung. Die mobile App und der Aufnahme-Client verwenden den API-Token
+direkt; dieser Zugriff hat im Mehrbenutzer-Betrieb Administratorrechte.
 Es wurde kein automatischer Start beim Anmelden eingerichtet.
 
 ## Einrichtung auf einem weiteren Linux-Rechner
