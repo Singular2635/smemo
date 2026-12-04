@@ -1,7 +1,7 @@
 # Linux / Fedora mit rootless Podman
 
 Dieser Weg ergänzt das vorhandene Docker-Setup. Er verwendet das vorhandene
-Dockerfile, isolierte Container und die Benutzerrechte des angemeldeten Linux-Nutzers.
+Server-Dockerfile unter `backend/`, isolierte Container und die Benutzerrechte des angemeldeten Linux-Nutzers.
 Der vorhandene Python-Tk-Launcher erwartet Docker. Verwende für dieses Setup die
 folgenden Skripte oder die installierten Smemo-Menüeinträge.
 

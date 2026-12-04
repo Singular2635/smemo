@@ -35,7 +35,7 @@ services:
 
   api:
     build:
-      context: .
+      context: ./backend
       dockerfile: Dockerfile
     container_name: smemo-api
     restart: unless-stopped
@@ -57,6 +57,7 @@ services:
       SMEMO_LOG_LEVEL: ${SMEMO_LOG_LEVEL:-INFO}
       # Benutzerkonten & Verschlüsselung (siehe README 5b / docs/SECURITY.md)
       SMEMO_MULTI_USER: ${SMEMO_MULTI_USER:-true}
+      SMEMO_ENCRYPT_FILES: ${SMEMO_ENCRYPT_FILES:-true}
       SMEMO_ADMIN_INITIAL_PASSWORD: ${SMEMO_ADMIN_INITIAL_PASSWORD:-}
       SMEMO_MASTER_KEY_FILE: ${SMEMO_MASTER_KEY_FILE:-}
       SMEMO_REMOTE_LLM_API_KEY: ${SMEMO_REMOTE_LLM_API_KEY:-}

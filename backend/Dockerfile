@@ -17,15 +17,17 @@ RUN groupadd --gid 10001 smemo \
 
 WORKDIR /app
 
-COPY backend/requirements.txt ./requirements.txt
+COPY requirements.txt ./requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY backend/app ./app
+COPY app ./app
+COPY config.json ./config.json
 
 ENV SMEMO_HOST=0.0.0.0 \
     SMEMO_PORT=8080 \
     SMEMO_DATA_DIR=/data \
     SMEMO_MODELS_DIR=/models \
+    SMEMO_CONFIG_FILE=/app/config.json \
     SMEMO_WHISPER_DOWNLOAD_ROOT=/models/whisper \
     HF_HOME=/models/hf \
     XDG_CACHE_HOME=/tmp/cache \
