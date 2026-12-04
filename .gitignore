@@ -5,6 +5,7 @@ recordings/
 
 # --- secrets ---------------------------------------------------------------
 .env
+.env.android
 *.secret
 *.token
 # Schlüssel (Master-Key der Verschlüsselung, Zertifikate) – nie ins Repo

@@ -50,10 +50,15 @@ scripts/              Modell-Download, lokaler Start, Verifikation
 docs/                 ARCHITECTURE.md, SECURITY.md
 data/                 Laufzeitdaten (nicht im Git): raw/, work/, exports/, smemo.sqlite3
 models/               lokale Modelle (sherpa-onnx, whisper, HF-Cache) – nicht im Git
+app/                  iOS-/Android-App (React Native, Expo, TypeScript)
 docker-compose.yml    api + ollama
 ```
 
 ## 3. Schnellstart
+
+**Neu:** Die native iOS-/Android-App liegt in [`app/`](app/README.md).
+Unter Fedora/Linux ist auch eine Installation ohne Docker möglich:
+[`docs/LINUX.md`](docs/LINUX.md) beschreibt den Betrieb mit rootless Podman.
 
 ### Launcher-Fenster (alles per Klick)
 
