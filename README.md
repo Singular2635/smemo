@@ -1062,3 +1062,7 @@ verändert, verbreitet oder weitergegeben werden. Einzelheiten:
 
 Anfragen für eine Nutzung oder Lizenzierung: Steven Zehnder – admin@smztech.ch
 
+Der Rechteinhaber behält sich vor, **künftige Versionen** unter einer freien
+Lizenz (z. B. Apache License 2.0) zu veröffentlichen. Für die vorliegende
+Version gilt ausschließlich die proprietäre Lizenz.
+
