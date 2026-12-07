@@ -1087,7 +1087,7 @@ schriftliche Zustimmung des Rechteinhabers weder genutzt noch kopiert,
 verändert, verbreitet oder weitergegeben werden. Einzelheiten:
 [`LICENSE`](LICENSE).
 
-Anfragen für eine Nutzung oder Lizenzierung: Steven Zehnder – admin@smztech.ch
+Anfragen für eine Nutzung oder Lizenzierung richten Sie an den Repository-Eigentümer.
 
 Der Rechteinhaber behält sich vor, **künftige Versionen** unter einer freien
 Lizenz (z. B. Apache License 2.0) zu veröffentlichen. Für die vorliegende
