@@ -53,12 +53,39 @@ print('version', '%d.%d' % sys.version_info[:2])
 import venv  # noqa: F401
 print('venv', 'ok')
 try:
+    import ensurepip  # noqa: F401
+except Exception as exc:
+    print('ensurepip', 'fehlt (%s)' % exc.__class__.__name__)
+else:
+    print('ensurepip', 'ok')
+try:
     import tkinter  # noqa: F401
 except Exception as exc:
     print('tkinter', 'fehlt (%s)' % exc.__class__.__name__)
 else:
     print('tkinter', 'ok')
 """
+
+
+def venv_hint() -> str:
+    """Konkreter Installationsbefehl für das ``venv``-Modul (je nach System)."""
+    version = f"{sys.version_info.major}.{sys.version_info.minor}"
+    if os.name == "nt":
+        return (
+            "Python reparieren/neu installieren (Modul 'venv' muss vorhanden sein): "
+            "py -3 -m ensurepip --upgrade"
+        )
+    if shutil.which("apt-get"):
+        return f"sudo apt install python3-venv python3.{version}-venv python3-tk"
+    if shutil.which("dnf") or shutil.which("yum"):
+        return "sudo dnf install python3 python3-pip python3-tkinter"
+    if shutil.which("pacman"):
+        return "sudo pacman -S python tk"
+    if shutil.which("zypper"):
+        return "sudo zypper install python3 python3-tk"
+    if sys.platform == "darwin":
+        return "brew install python"
+    return "Paket mit dem venv-Modul installieren (z. B. python3-venv)"
 
 
 class Reporter:
@@ -214,18 +241,80 @@ def ensure_dirs(root: Path, reporter: Reporter) -> None:
         reporter.skip("Ordner sind vorhanden (" + ", ".join(DIRECTORIES) + ")")
 
 
+def _last_line(text: str) -> str:
+    """Letzte aussagekräftige Zeile einer Fehlerausgabe."""
+    lines = [line.strip() for line in (text or "").strip().splitlines() if line.strip()]
+    return lines[-1] if lines else ""
+
+
+def create_venv(root: Path, name: str, reporter: Reporter) -> Path | None:
+    """Virtuelle Umgebung anlegen – mit klarer Diagnose bei Fehlschlag.
+
+    Häufigster Fall auf Debian/Ubuntu: ``venv`` ist importierbar, aber
+    ``ensurepip`` fehlt (Paket ``python3-venv``). Dann bricht die Erzeugung ab –
+    hier wird die Originalmeldung gezeigt und der passende Paketbefehl genannt.
+    """
+    target = root / name
+    python = venv_python(root, name)
+    if python.is_file():
+        reporter.skip(f"{name} ist vorhanden")
+        return python
+    if target.exists():
+        # Abgebrochene Umgebung ohne Interpreter: neu aufbauen.
+        reporter.warn(f"{name} existiert ohne Interpreter – wird neu angelegt")
+        if not reporter.dry_run:
+            shutil.rmtree(target, ignore_errors=True)
+    reporter.info(f"lege {name} an (einmalig) …")
+    if reporter.dry_run:
+        reporter.info(f"würde {name} anlegen")
+        return python
+    result = subprocess.run(
+        [sys.executable, "-m", "venv", str(target)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0 or not python.is_file():
+        detail = _last_line(result.stderr) or _last_line(result.stdout)
+        message = f"{name} konnte nicht angelegt werden"
+        if detail:
+            message += f" – {detail}"
+        reporter.fail(message)
+        reporter.info(f"Hilfe: {venv_hint()}")
+        return None
+    reporter.ok(f"{name} angelegt")
+    return python
+
+
+def venv_creation_works() -> tuple[bool, str]:
+    """Testet die venv-Erzeugung wirklich (nicht nur den Import des Moduls)."""
+    import tempfile
+
+    temp = Path(tempfile.mkdtemp(prefix="smemo-venv-check-"))
+    try:
+        probe = venv_python(temp, "probe")
+        result = subprocess.run(
+            [sys.executable, "-m", "venv", str(temp / "probe")],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if result.returncode != 0 or not probe.is_file():
+            return False, _last_line(result.stderr) or _last_line(result.stdout)
+        return True, ""
+    finally:
+        shutil.rmtree(temp, ignore_errors=True)
+
+
 def ensure_client(root: Path, reporter: Reporter, *, extras: str = CLIENT_EXTRAS) -> None:
     """Aufnahme-Client in ``.venv-client`` installieren."""
     source = root / "client"
     if not (source / "pyproject.toml").is_file():
         reporter.fail(f"Client-Quelle fehlt: {source}")
         return
-    python = venv_python(root, CLIENT_VENV)
-    if not python.is_file():
-        reporter.info(f"lege {CLIENT_VENV} an (einmalig) …")
-        if run([sys.executable, "-m", "venv", str(root / CLIENT_VENV)], reporter) != 0:
-            reporter.fail(f"{CLIENT_VENV} konnte nicht angelegt werden")
-            return
+    python = create_venv(root, CLIENT_VENV, reporter)
+    if python is None:
+        return
     if run([str(python), "-m", "pip", "install", "--upgrade", "--quiet", "pip"], reporter):
         reporter.warn("pip konnte nicht aktualisiert werden – fahre fort")
     spec = f"{source}[{extras}]" if extras else str(source)
@@ -254,12 +343,9 @@ def ensure_backend(root: Path, reporter: Reporter) -> None:
     if not requirements.is_file():
         reporter.fail(f"backend/requirements.txt fehlt in {root}")
         return
-    python = venv_python(root, BACKEND_VENV)
-    if not python.is_file():
-        reporter.info(f"lege {BACKEND_VENV} an (kann einige Minuten dauern) …")
-        if run([sys.executable, "-m", "venv", str(root / BACKEND_VENV)], reporter) != 0:
-            reporter.fail(f"{BACKEND_VENV} konnte nicht angelegt werden")
-            return
+    python = create_venv(root, BACKEND_VENV, reporter)
+    if python is None:
+        return
     if run([str(python), "-m", "pip", "install", "--upgrade", "--quiet", "pip"], reporter):
         reporter.warn("pip konnte nicht aktualisiert werden – fahre fort")
     if run([str(python), "-m", "pip", "install", "-r", str(requirements)], reporter):
@@ -353,7 +439,18 @@ def report_environment(root: Path, reporter: Reporter) -> bool:
     if info.get("venv") == "ok":
         reporter.ok("Modul venv vorhanden")
     else:
-        reporter.fail("Modul venv fehlt (Linux: python3-venv installieren)")
+        reporter.fail(f"Modul venv fehlt – {venv_hint()}")
+        healthy = False
+    if info.get("ensurepip") == "ok":
+        reporter.info("Modul ensurepip vorhanden (pip in der Umgebung)")
+    else:
+        reporter.warn("Modul ensurepip fehlt – venv kann kein pip anlegen")
+    works, detail = venv_creation_works()
+    if works:
+        reporter.ok("venv-Erzeugung funktioniert")
+    else:
+        reporter.fail("venv-Erzeugung schlägt fehl" + (f" – {detail}" if detail else ""))
+        reporter.info(f"Hilfe: {venv_hint()}")
         healthy = False
     tkinter = info.get("tkinter", "fehlt")
     if tkinter == "ok":

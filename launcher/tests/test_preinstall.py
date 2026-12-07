@@ -9,6 +9,7 @@ from __future__ import annotations
 import importlib.util
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -94,15 +95,22 @@ def test_dry_run_changes_nothing(project: Path) -> None:
 
 def test_client_install_uses_venv_and_extras(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     commands: list[list[str]] = []
+    created: list[str] = []
+    fake_python = project / ".venv-client" / "bin" / "python"
+    monkeypatch.setattr(
+        preinstall,
+        "create_venv",
+        lambda root, name, reporter: created.append(name) or fake_python,
+    )
     monkeypatch.setattr(
         preinstall, "run", lambda command, reporter, cwd=None: commands.append(list(command)) or 0
     )
     reporter = preinstall.Reporter()
     preinstall.ensure_client(project, reporter)
     assert not reporter.failures
+    assert created == [".venv-client"]
     joined = [" ".join(command) for command in commands]
-    assert any("-m venv" in text and ".venv-client" in text for text in joined)
-    assert any(f"client[mic,apps]" in text and "-e" in text for text in joined)
+    assert any("client[mic,apps]" in text and "-e" in text for text in joined)
 
 
 def test_speaker_models_and_whisper_are_fetched(
@@ -176,3 +184,70 @@ def test_windows_wrapper_uses_winget_and_core() -> None:
     text = raw.decode("utf-8-sig")
     for needle in ("winget", "Python.Python.3.12", "Docker.DockerDesktop", "preinstall.py"):
         assert needle in text, needle
+
+
+# -- venv-Erzeugung (Debian-Falle: venv ja, ensurepip nein) -------------------
+def test_create_venv_reports_ensurepip_problem(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stderr = (
+        "Error: Command '['python3', '-Im', 'ensurepip']' returned non-zero exit status 1.\n"
+        "The virtual environment was not created successfully because ensurepip is not "
+        "available. On Debian/Ubuntu systems, you need to install the python3-venv package."
+    )
+    monkeypatch.setattr(
+        preinstall.subprocess,
+        "run",
+        lambda *a, **k: SimpleNamespace(returncode=1, stdout="", stderr=stderr),
+    )
+    monkeypatch.setattr(preinstall, "venv_hint", lambda: "sudo apt install python3-venv")
+    reporter = preinstall.Reporter()
+    assert preinstall.create_venv(project, ".venv-client", reporter) is None
+    assert reporter.failures, "Fehlschlag muss gemeldet werden"
+    message = reporter.failures[0]
+    assert ".venv-client konnte nicht angelegt werden" in message
+    assert "ensurepip" in message  # Originalmeldung wird gezeigt
+
+
+def test_create_venv_cleans_up_broken_directory(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    broken = project / ".venv-client" / "lib"
+    broken.mkdir(parents=True)
+    monkeypatch.setattr(
+        preinstall.subprocess,
+        "run",
+        lambda *a, **k: SimpleNamespace(returncode=1, stdout="", stderr="kaputt"),
+    )
+    reporter = preinstall.Reporter()
+    assert preinstall.create_venv(project, ".venv-client", reporter) is None
+    assert not broken.exists(), "abgebrochene Umgebung muss aufgeräumt werden"
+
+
+def test_ensure_client_stops_without_environment(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(preinstall, "create_venv", lambda root, name, reporter: None)
+    commands: list[list[str]] = []
+    monkeypatch.setattr(
+        preinstall, "run", lambda command, reporter, cwd=None: commands.append(command) or 0
+    )
+    reporter = preinstall.Reporter()
+    preinstall.ensure_client(project, reporter)
+    assert commands == [], "ohne Umgebung darf pip nicht laufen"
+
+
+def test_check_reports_broken_venv(
+    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(
+        preinstall,
+        "probe_python",
+        lambda exe: {"version": "3.12", "venv": "ok", "ensurepip": "ok", "tkinter": "ok"},
+    )
+    monkeypatch.setattr(preinstall, "venv_creation_works", lambda: (False, "ensurepip fehlt"))
+    monkeypatch.setattr(preinstall, "detect_runtime", lambda: ("", ""))
+    monkeypatch.setattr(preinstall.shutil, "which", lambda name: None)
+    reporter = preinstall.Reporter()
+    assert preinstall.report_environment(project, reporter) is False
+    assert "venv-Erzeugung schlägt fehl" in capsys.readouterr().out

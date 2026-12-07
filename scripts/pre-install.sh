@@ -138,6 +138,43 @@ PYTHON_BIN="$(find_python)" || die "Kein Python 3.10+ mit venv-Modul gefunden.
 Hilfe: python3-venv installieren (Debian/Ubuntu) bzw. 'brew install python' (macOS)."
 say "Python: $PYTHON_BIN ($("$PYTHON_BIN" --version 2>&1))"
 
+# Das Modul 'venv' ist auch ohne 'ensurepip' importierbar (Debian!). Deshalb wird
+# die Erzeugung hier wirklich getestet.
+verify_venv() {
+  local tmp
+  tmp="$(mktemp -d 2>/dev/null)" || return 1
+  if "$1" -m venv "$tmp/probe" >/dev/null 2>&1; then
+    rm -rf "$tmp"
+    return 0
+  fi
+  rm -rf "$tmp"
+  return 1
+}
+
+if ! verify_venv "$PYTHON_BIN"; then
+  PY_VERSION="$("$PYTHON_BIN" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null)"
+  warn "venv-Erzeugung schlägt fehl (Modul venv ist da, aber ensurepip fehlt)."
+  if [[ "$SKIP_SYSTEM" != "1" && -n "$PM" ]]; then
+    say "Installiere venv-Paket nach (python3-venv / python3.${PY_VERSION}-venv) ..."
+    case "$PM" in
+      apt) run $SUDO apt-get install -y --no-install-recommends "python3.${PY_VERSION}-venv" python3-venv || true ;;
+      dnf|yum) run $SUDO dnf install -y python3-pip || true ;;
+      pacman) run $SUDO pacman -S --needed --noconfirm python || true ;;
+      zypper) run $SUDO zypper --non-interactive install python3-pip || true ;;
+      brew) run brew install python || true ;;
+    esac
+  fi
+  verify_venv "$PYTHON_BIN" || die "venv lässt sich nicht anlegen.
+Hilfe:
+  * Debian/Ubuntu: sudo apt install python3-venv python3.${PY_VERSION}-venv
+  * Fedora:        sudo dnf install python3 python3-pip
+  * Arch:          sudo pacman -S python
+  * Prüfen:        \"$PYTHON_BIN\" -m venv /tmp/probe && rm -rf /tmp/probe"
+  say "venv: funktioniert jetzt"
+else
+  say "venv: Erzeugung funktioniert"
+fi
+
 if "$PYTHON_BIN" -c 'import tkinter' >/dev/null 2>&1; then
   say "Tkinter: vorhanden"
 else
