@@ -66,25 +66,44 @@ docker-compose.yml    api + ollama + caddy (TLS); kanonische Compose-Datei
 
 ### Erstinstallation – in dieser Reihenfolge
 
+| Schritt | Windows (PowerShell/CMD) | Linux / macOS (Terminal) |
+|---|---|---|
+| **1. Installieren** (einmalig) | `powershell -ExecutionPolicy Bypass -File scripts\pre-install.ps1` | `./scripts/pre-install.sh` |
+| **2. Docker-Zugriff** (nur wenn nötig) | Launcher-Button **„Docker-Zugriff einrichten“** (Docker Desktop muss laufen) | `./scripts/docker-access.sh check`, bei Exitcode 1: `sudo ./scripts/docker-access.sh fix` |
+| **3. Starten** | `smemo.cmd` (oder Doppelklick auf `smemo.pyw`) | `./smemo.sh` |
+| **Diagnose in der Konsole** | `python smemo.pyw --check`<br>`python smemo.pyw --start-backend` | `./smemo.sh --check`<br>`./smemo.sh --start-backend` |
+
+**Linux / macOS**
+
 ```bash
-# 1) Einmalig: Systempakete (Docker, Tkinter, ffmpeg), .env + Token, Client,
-#    Modelle – startet am Ende auch das Backend.
+# 1) Einmalig: Systempakete (Docker, Tkinter, ffmpeg), .env + Token, Container-
+#    Benutzer (SMEMO_RUN_UID/GID), Client, Modelle – startet am Ende das Backend.
 ./scripts/pre-install.sh
 
-# 2) Einmalig: Docker-Socket-Zugriff einrichten. Nötig, wenn Schritt 1 mit
-#    „permission denied“ endet oder `check` es meldet – nach `usermod -aG docker`
-#    greift die Gruppe erst in der nächsten Sitzung, dieser Schritt überbrückt das.
-./scripts/docker-access.sh check     # Ist-Zustand (Exitcode 0 = alles nutzbar)
-./scripts/docker-access.sh fix       # Gruppe „docker“ einrichten + sofort prüfen
+# 2) Nur wenn der Socket-Zugriff fehlt („permission denied“):
+./scripts/docker-access.sh check      # Exitcode 0 = alles nutzbar
+sudo ./scripts/docker-access.sh fix   # Gruppe einrichten + sofort prüfen
 
-# 3) Starten (Backend, Frontend, Aufnahme-Fenster)
-./smemo.sh                           # macOS: ./smemo.sh, Windows: smemo.cmd
+# 3) Launcher starten (Backend, Frontend, Aufnahme-Fenster)
+./smemo.sh
 ```
 
-**Windows** (kein `bash` nötig): erst
-`powershell -ExecutionPolicy Bypass -File scripts\pre-install.ps1`, dann im Launcher
-den Button **„Docker-Zugriff einrichten“** verwenden – er ruft dieselbe Logik auf.
-Docker Desktop muss dafür gestartet sein.
+**Windows** (kein `bash` nötig, kein `usermod`/`sg`)
+
+```powershell
+# 1) Einmalig: winget installiert Python 3.12 (inkl. Tkinter), ffmpeg, Docker Desktop
+powershell -ExecutionPolicy Bypass -File scripts\pre-install.ps1
+
+# 2) Docker-Desktop starten und im Launcher „Docker-Zugriff einrichten“ wählen
+#    (nur nötig, wenn „Docker nicht bereit“ steht – dieselbe Logik wie oben)
+
+# 3) Launcher starten
+.\smemo.cmd        # alternativ: Doppelklick auf smemo.pyw
+```
+
+Nur den Projekt-Teil wiederholen (ohne Systempakete):
+`./scripts/pre-install.sh --skip-system` bzw.
+`powershell -ExecutionPolicy Bypass -File scripts\pre-install.ps1 -SkipSystem`.
 
 Wenn `./scripts/docker-access.sh check` weiterhin mit Exitcode 1 endet, nennt die
 Ausgabe die Ursache (Socket-Pfad und -Rechte, Gruppe des Sockets, `DOCKER_HOST`)
@@ -94,14 +113,16 @@ sowie den passenden nächsten Befehl.
 starten – dort ist jede Zeile sichtbar, bei einem Fehlschlag inklusive
 Container-Status und der letzten API-Protokollzeilen:
 
-```bash
-./smemo.sh --start-backend     # Windows: python smemo.pyw --start-backend
-```
+| Plattform | Befehl |
+|---|---|
+| Linux / macOS | `./smemo.sh --start-backend` |
+| Windows | `python smemo.pyw --start-backend` |
 
 Alle Ausgaben landen zusätzlich mit Zeitstempel in `launcher.log` im Projektordner
 (bei Bedarf direkt dort nachsehen).
 
-Diagnose ohne Änderungen: `./scripts/pre-install.sh --check`.
+Diagnose ohne Änderungen: `./scripts/pre-install.sh --check` bzw.
+`… -File scripts\pre-install.ps1 -CheckOnly`.
 
 **Neu:** Die native iOS-/Android-App liegt in [`app/`](app/README.md).
 Unter Fedora/Linux ist auch eine Installation ohne Docker möglich:
@@ -155,7 +176,9 @@ GUI: `python smemo.pyw --check` (oder `python smemo.py --check` – gleicher Cod
 ### Konfiguration: `.env` (Umgebung/Secrets) und `config.json` (Einstellungen)
 
 * **`.env`** enthält nur Umgebung und Secrets: `SMEMO_PORT`, `SMEMO_API_TOKEN`,
-  `SMEMO_ENABLE_DOCS`, `SMEMO_LOG_LEVEL`, `SMEMO_REMOTE_LLM_API_KEY`.
+  `SMEMO_ENABLE_DOCS`, `SMEMO_LOG_LEVEL`, `SMEMO_REMOTE_LLM_API_KEY` sowie
+  `SMEMO_RUN_UID`/`SMEMO_RUN_GID` (Benutzer, als der der `api`-Container läuft –
+  siehe „Dateirechte: Container läuft als du“).
 * **`config.json`** enthält alle Einstellungen: Whisper-Modell/Gerät/Sprache,
   Sprecher-Schwellen, LLM-Modell/Temperatur, Limits, Demo-Modus.
   Bequem editierbar im Launcher über **Einstellungen** (Registerkarten
@@ -168,10 +191,21 @@ GUI: `python smemo.pyw --check` (oder `python smemo.py --check` – gleicher Cod
 
 ### Ein Klick / ohne Eingaben
 
+**Windows** – `scripts\start.cmd`/`start.ps1` (Doppelklick im Explorer funktioniert
+ebenfalls):
+
 ```powershell
-.\scripts\start.cmd     # Doppelklick im Explorer funktioniert ebenfalls
-# oder
+.\scripts\start.cmd     # oder:
 .\scripts\start.ps1     # ohne Browser: .\scripts\start.ps1 -NoBrowser
+```
+
+**Linux / macOS** – dieselbe Aufgabe übernimmt `pre-install.sh` (Installation +
+Backend-Start), starten danach mit dem Launcher; ohne Docker:
+`./scripts/podman.sh start`:
+
+```bash
+./scripts/pre-install.sh    # installiert und startet das Backend
+./smemo.sh                  # Launcher-Fenster
 ```
 
 Das Skript erledigt alles selbst:
@@ -332,6 +366,9 @@ Login auf, bis du das Fenster schließt.
 **Reihenfolge:** `pre-install.sh` → `docker-access.sh fix` → `smemo.sh`.
 Der zweite Schritt ist nur nötig, wenn der Socket-Zugriff fehlt (Meldung
 „permission denied“) – er ist idempotent und lässt sich jederzeit wiederholen.
+`pre-install.sh` setzt außerdem `SMEMO_RUN_UID`/`SMEMO_RUN_GID` in die `.env` und
+übernimmt `data/`/`models/` auf deinen Benutzer (Details: „Dateirechte: Container
+läuft als du“).
 
 **Linux/macOS** – `pre-install.sh` installiert Docker, Tkinter, ffmpeg, richtet
 alles ein **und startet das Backend**:
@@ -365,7 +402,7 @@ Beide rufen denselben Kern auf (`scripts/preinstall.py`, läuft überall mit Pyt
 
 | Schritt | Ergebnis |
 |---|---|
-| `env` | `.env` aus `.env.example`, **Zugangs-Token wird zufällig erzeugt** (Rechte 0600); fehlt der Token in einer vorhandenen `.env`, wird er ergänzt |
+| `env` | `.env` aus `.env.example`, **Zugangs-Token wird zufällig erzeugt** (Rechte 0600); fehlt der Token oder `SMEMO_RUN_UID`/`SMEMO_RUN_GID` in einer vorhandenen `.env`, werden sie ergänzt |
 | `dirs` | `data/`, `models/sherpa`, `models/whisper`, `models/hf` |
 | `client` | `.venv-client` + Aufnahme-Client (`pip install -e client[mic,apps]`) |
 | `models` | **Sprecher-Modelle** über `scripts/fetch_models.py` (~35 MB) |
@@ -391,6 +428,10 @@ sudo ./scripts/docker-access.sh fix
 ./scripts/docker-access.sh check     # Exitcode 0 = bereit
 ```
 
+> **Nur Linux/macOS.** Unter Windows gibt es weder `usermod` noch `sg` – dort ist
+> Docker Desktop zuständig, und im Launcher erledigt der Button
+> **„Docker-Zugriff einrichten“** dasselbe.
+
 | Aufruf | Wirkung |
 |---|---|
 | `./scripts/docker-access.sh check` | Diagnose: Socket-Rechte, Gruppen, `DOCKER_HOST`, `sg`/`sudo`; Exitcode 0 = nutzbar |
@@ -412,13 +453,49 @@ dasselbe Skript – deshalb gibt es keine widersprüchlichen Meldungen mehr:
 Nach dem Lauf ist das Backend bereits gestartet (Ausgabe
 `Backend erreichbar: http://127.0.0.1:8080`); der Launcher findet es sofort.
 
+#### Dateirechte: Container läuft als du
+
+> **Nur Linux/macOS.** Unter Windows bildet Docker Desktop die Dateirechte ab –
+> dort ist nichts einzustellen (`SMEMO_RUN_UID`/`SMEMO_RUN_GID` bleiben leer).
+
+`./data` und `./models` sind **Bind-Mounts von deinem Rechner**. Das Image bringt
+den Benutzer `10001` mit – gehören die Ordner dir (`1000`), darf der Container sie
+nicht beschreiben und stirbt beim Start mit:
+
+```
+RuntimeError: Smemo kann die Datenordner nicht anlegen – das Backend startet deshalb nicht.
+Ordner:  /data/raw
+Fehler:  Permission denied (errno 13)
+Prozess: UID 10001, GID 10001
+```
+
+Deshalb läuft der `api`-Container mit **deiner** UID/GID:
+
+* `docker-compose.yml`: `user: "${SMEMO_RUN_UID:-10001}:${SMEMO_RUN_GID:-10001}"`
+* `./scripts/pre-install.sh` trägt deine IDs in die `.env` ein und übernimmt
+  Dateien aus älteren Läufen (`sudo chown -R $(id -u):$(id -g) data models`,
+  bei `sudo ./pre-install.sh` korrekt über `SUDO_USER`).
+* Die **Appliance-Variante** (`docker-compose.server.yml`, benannte Volumes) bleibt
+  bewusst bei `10001:10001`, damit die Volumes dem Image-Benutzer gehören.
+
+Manuell (ohne Vorinstallation):
+
+```bash
+printf 'SMEMO_RUN_UID=%s\nSMEMO_RUN_GID=%s\n' "$(id -u)" "$(id -g)" >> .env
+sudo chown -R "$(id -u):$(id -g)" data models
+docker compose up -d --force-recreate
+```
+
 #### Was die Vorinstallation anfasst (Sicherheit)
 
 * **Nur generierte Ordner**: `.venv-client` / `.venv`. Eine kaputte Umgebung wird
   **umbenannt** (`.venv-client.broken-<Zeitstempel>`), nicht gelöscht.
 * **Nie gelöscht**: `.env`, `data/`, `models/`, `config.json`, Aufnahmen.
-* **`.env`**: wird nicht überschrieben; nur ein leerer `SMEMO_API_TOKEN` wird
-  ergänzt (Rechte 0600).
+* **`.env`**: wird nicht überschrieben; ergänzt werden nur leere/fehlende Werte
+  – `SMEMO_API_TOKEN`, `SMEMO_RUN_UID`, `SMEMO_RUN_GID` (Rechte 0600).
+* **`data/` und `models/`**: bleiben erhalten. Gehören einzelne Dateien noch dem
+  alten Container-Benutzer (`10001`), werden sie per `chown -R` auf dich
+  übernommen (nur Linux, nur mit `sudo`/als root möglich).
 * **Kein `sudo`**, kein `apt`, kein `pip install --user` aus dem Python-Teil; nur
   `pre-install.sh`/`pre-install.ps1` installieren Systempakete (mit sudo/winget).
 * **Start als root wird abgelehnt** (sonst gehören die Dateien root) – Ausnahme
@@ -457,6 +534,8 @@ Interpreter fest vor: `--python /usr/bin/python3.12`.
 
 ### Manuell (Schritt für Schritt)
 
+**Windows (PowerShell)**
+
 ```powershell
 # 0) Konfiguration
 Copy-Item .env.example .env        # SMEMO_API_TOKEN setzen (empfohlen)
@@ -473,10 +552,39 @@ python scripts\fetch_models.py
 # 4) UI öffnen:  http://127.0.0.1:8080
 ```
 
+**Linux / macOS (bash)** – Schritt 0b ist dort **Pflicht** (Bind-Mount-Rechte,
+sonst stirbt der Container mit `Permission denied` auf `/data`):
+
+```bash
+# 0) Konfiguration
+cp .env.example .env                        # SMEMO_API_TOKEN setzen (empfohlen)
+
+# 0b) Container läuft als du: UID/GID in .env + alte Dateien übernehmen
+printf 'SMEMO_RUN_UID=%s\nSMEMO_RUN_GID=%s\n' "$(id -u)" "$(id -g)" >> .env
+sudo chown -R "$(id -u):$(id -g)" data models
+
+# 1) Backend + Ollama starten
+docker compose up -d --build
+
+# 2) LLM-Modell lokal ziehen (einmalig, benötigt Internet)
+docker compose exec ollama ollama pull llama3.1:8b
+
+# 3) Sprecher-Modelle lokal ziehen (einmalig, ~35 MB)
+python3 scripts/fetch_models.py
+
+# 4) UI öffnen:  http://127.0.0.1:8080
+```
+
+**Docker ohne Socket-Zugriff (nur Linux/macOS):**
+`sudo ./scripts/docker-access.sh fix` – unter Windows entfällt das (Docker Desktop,
+Button „Docker-Zugriff einrichten“).
+
 Ohne Token startet Smemo im „Local-Only“-Modus (nur 127.0.0.1, keine Authentifizierung).
 Sobald `SMEMO_API_TOKEN` gesetzt ist, verlangt jede `/api/*`-Route den Token.
 
 ### Aufnahme-Client (Mikrofon + Systemaudio)
+
+**Windows (PowerShell)**
 
 ```powershell
 python -m venv .venv-client
@@ -498,6 +606,29 @@ $env:SMEMO_TOKEN = "<dein Token>"
 ```
 
 `Ctrl+C` beendet die Aufnahme, lädt den Rest hoch und startet die Pipeline.
+
+**Linux / macOS (bash)** – gleiche Befehle, anderer Pfad im venv:
+
+```bash
+python3 -m venv .venv-client
+.venv-client/bin/python -m pip install -e client
+export SMEMO_TOKEN="<dein Token>"
+
+# Geräte auflisten (Mikrofon; Monitor-/Loopback-Quellen je nach Soundserver)
+.venv-client/bin/python -m smemo_client devices
+
+# Meeting aufnehmen: Mikro + Systemaudio getrennt
+.venv-client/bin/python -m smemo_client record --source split --title "Weekly" --live --speakers 3
+
+# Datei-Upload per CLI
+.venv-client/bin/python -m smemo_client upload ~/Downloads/meeting.m4a --title "Kunde XY"
+```
+
+> **Systemaudio:** unter Windows läuft es über WASAPI-Loopback (immer verfügbar).
+> Unter Linux/macOS hängt es vom Soundserver ab – im Aufnahme-Fenster werden nur
+> die Quellen angeboten, die das System tatsächlich liefert (PipeWire/PulseAudio-
+> Monitor bzw. macOS-Bildschirmton). Für ein reines Mikrofon-Interview genügt
+> `--source mic`.
 
 
 ## 4. Audioquellen im Detail
