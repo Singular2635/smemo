@@ -39,7 +39,7 @@ import sys
 from pathlib import Path
 
 MIN_PYTHON = (3, 10)
-PREINSTALL_VERSION = "1.2"
+PREINSTALL_VERSION = "1.3"
 CLIENT_VENV = ".venv-client"
 BACKEND_VENV = ".venv"
 DIRECTORIES = ("data", "models", "models/sherpa", "models/whisper", "models/hf")
@@ -91,6 +91,15 @@ def venv_hint() -> str:
 
 # Reihenfolge zählt: erster Treffer gewinnt.
 PIP_HINTS: tuple[tuple[str, str], ...] = (
+    (
+        "no module named pip",
+        "In der Umgebung fehlt pip – Debian/Ubuntu: sudo apt install python3-venv "
+        "python3.<version>-venv, danach 'rm -rf .venv-client' und erneut starten",
+    ),
+    (
+        "no module named ensurepip",
+        "ensurepip fehlt (Paket python3-venv) – venv kann kein pip anlegen",
+    ),
     (
         "no matching distribution",
         "Kein passendes Paket für dieses Python/System – hilft oft: Python 3.12 nutzen "
@@ -368,19 +377,52 @@ def _last_line(text: str) -> str:
     return lines[-1] if lines else ""
 
 
-def create_venv(root: Path, name: str, reporter: Reporter) -> Path | None:
-    """Virtuelle Umgebung anlegen – mit klarer Diagnose bei Fehlschlag.
+def _repair_pip(
+    python: Path,
+    reporter: Reporter,
+    *,
+    root: Path,
+    log_name: str,
+) -> bool:
+    """``pip`` in eine vorhandene Umgebung nachziehen (ensurepip)."""
+    code, _ = run_pip(
+        [str(python), "-m", "ensurepip", "--upgrade"],
+        reporter,
+        root=root,
+        log_name=log_name,
+    )
+    return code == 0 and pip_available(python)
 
-    Häufigster Fall auf Debian/Ubuntu: ``venv`` ist importierbar, aber
-    ``ensurepip`` fehlt (Paket ``python3-venv``). Dann bricht die Erzeugung ab –
-    hier wird die Originalmeldung gezeigt und der passende Paketbefehl genannt.
+
+def create_venv(
+    root: Path,
+    name: str,
+    reporter: Reporter,
+    *,
+    log_name: str = "pip-client.log",
+) -> Path | None:
+    """Virtuelle Umgebung mit **funktionierendem pip** bereitstellen.
+
+    Zwei typische Fälle auf Debian/Ubuntu:
+
+    * ``venv`` ist importierbar, aber ``ensurepip`` fehlt (Paket ``python3-venv``)
+      → die Erzeugung bricht ab (Originalmeldung + Paketbefehl werden gezeigt).
+    * Eine frühere Umgebung liegt ohne ``pip`` herum (``bin/python`` existiert) →
+      ``pip`` wird per ``ensurepip`` nachgezogen, sonst die Umgebung neu gebaut.
     """
     target = root / name
     python = venv_python(root, name)
     if python.is_file():
-        reporter.skip(f"{name} ist vorhanden")
-        return python
-    if target.exists():
+        if reporter.dry_run or pip_available(python):
+            reporter.skip(f"{name} ist vorhanden (mit pip)")
+            return python
+        reporter.warn(f"{name} hat kein pip – wird nachgezogen")
+        if _repair_pip(python, reporter, root=root, log_name=log_name):
+            reporter.ok(f"{name}: pip nachgezogen")
+            return python
+        reporter.warn(f"{name} ohne pip bleibt unbrauchbar – wird neu angelegt")
+        shutil.rmtree(target, ignore_errors=True)
+    elif target.exists():
         # Abgebrochene Umgebung ohne Interpreter: neu aufbauen.
         reporter.warn(f"{name} existiert ohne Interpreter – wird neu angelegt")
         if not reporter.dry_run:
@@ -403,7 +445,12 @@ def create_venv(root: Path, name: str, reporter: Reporter) -> Path | None:
         reporter.fail(message)
         reporter.info(f"Hilfe: {venv_hint()}")
         return None
-    reporter.ok(f"{name} angelegt")
+    if not pip_available(python):
+        reporter.fail(f"{name} wurde ohne pip angelegt (ensurepip fehlt)")
+        reporter.info(f"Hilfe: {venv_hint()}")
+        reporter.info(f"Danach: rm -rf {target} und erneut ausführen")
+        return None
+    reporter.ok(f"{name} angelegt (mit pip)")
     return python
 
 
@@ -439,7 +486,7 @@ def ensure_client(
     if not (source / "pyproject.toml").is_file():
         reporter.fail(f"Client-Quelle fehlt: {source}")
         return
-    python = create_venv(root, CLIENT_VENV, reporter)
+    python = create_venv(root, CLIENT_VENV, reporter, log_name="pip-client.log")
     if python is None:
         return
     index = pip_index_args(index_url)
@@ -486,7 +533,7 @@ def ensure_backend(root: Path, reporter: Reporter, *, index_url: str = "") -> No
     if not requirements.is_file():
         reporter.fail(f"backend/requirements.txt fehlt in {root}")
         return
-    python = create_venv(root, BACKEND_VENV, reporter)
+    python = create_venv(root, BACKEND_VENV, reporter, log_name="pip-backend.log")
     if python is None:
         return
     index = pip_index_args(index_url)

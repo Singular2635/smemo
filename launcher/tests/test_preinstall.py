@@ -100,7 +100,7 @@ def test_client_install_uses_venv_and_extras(project: Path, monkeypatch: pytest.
     monkeypatch.setattr(
         preinstall,
         "create_venv",
-        lambda root, name, reporter: created.append(name) or fake_python,
+        lambda root, name, reporter, **kwargs: created.append(name) or fake_python,
     )
 
     def fake_run_pip(command, reporter, *, root, log_name):
@@ -231,7 +231,7 @@ def test_create_venv_cleans_up_broken_directory(
 def test_ensure_client_stops_without_environment(
     project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(preinstall, "create_venv", lambda root, name, reporter: None)
+    monkeypatch.setattr(preinstall, "create_venv", lambda root, name, reporter, **kwargs: None)
     commands: list[list[str]] = []
     monkeypatch.setattr(
         preinstall, "run", lambda command, reporter, cwd=None: commands.append(command) or 0
@@ -263,7 +263,59 @@ def test_pip_hint_matches_common_causes() -> None:
     assert "Proxy" in preinstall.pip_hint("HTTPSConnectionPool: Connection refused")
     assert "DNS" in preinstall.pip_hint("Temporary failure in name resolution")
     assert "Python 3.12" in preinstall.pip_hint("ERROR: No matching distribution found for numpy")
+    assert "python3-venv" in preinstall.pip_hint(
+        "/home/smemo/.venv-client/bin/python: No module named pip"
+    )
     assert "Protokoll" in preinstall.pip_hint("irgendein anderer Fehler")
+
+
+def test_create_venv_repairs_missing_pip(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Vorhandene Umgebung ohne pip (Debian-Altlast) → ensurepip zieht pip nach."""
+    python = project / ".venv-client" / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.write_text("", encoding="utf-8")
+    monkeypatch.setattr(preinstall, "venv_python", lambda root, name: python)
+    state = {"pip": False}
+    monkeypatch.setattr(preinstall, "pip_available", lambda path: state["pip"])
+
+    def fake_run_pip(command, reporter, *, root, log_name):
+        assert "ensurepip" in command
+        state["pip"] = True
+        return 0, ""
+
+    monkeypatch.setattr(preinstall, "run_pip", fake_run_pip)
+    reporter = preinstall.Reporter()
+    assert preinstall.create_venv(project, ".venv-client", reporter) == python
+    assert not reporter.failures
+
+
+def test_create_venv_fails_without_ensurepip(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ohne ensurepip bleibt keine Umgebung – klare Meldung statt pip-Fehler."""
+    python = project / ".venv-client" / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.write_text("", encoding="utf-8")
+    monkeypatch.setattr(preinstall, "venv_python", lambda root, name: python)
+    monkeypatch.setattr(preinstall, "pip_available", lambda path: False)
+    monkeypatch.setattr(
+        preinstall,
+        "run_pip",
+        lambda command, reporter, *, root, log_name: (1, "No module named ensurepip"),
+    )
+    monkeypatch.setattr(preinstall, "venv_hint", lambda: "sudo apt install python3-venv")
+
+    def fake_run(*args, **kwargs):
+        python.parent.mkdir(parents=True, exist_ok=True)
+        python.write_text("", encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(preinstall.subprocess, "run", fake_run)
+    reporter = preinstall.Reporter()
+    assert preinstall.create_venv(project, ".venv-client", reporter) is None
+    assert any("ohne pip" in item for item in reporter.failures)
 
 
 def test_run_pip_writes_log_on_failure(
@@ -286,7 +338,7 @@ def test_client_install_failure_shows_hint(
     project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     fake_python = project / ".venv-client" / "bin" / "python"
-    monkeypatch.setattr(preinstall, "create_venv", lambda root, name, reporter: fake_python)
+    monkeypatch.setattr(preinstall, "create_venv", lambda root, name, reporter, **kwargs: fake_python)
     monkeypatch.setattr(preinstall, "pip_available", lambda python: True)
     calls = {"count": 0}
 
