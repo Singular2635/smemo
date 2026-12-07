@@ -200,8 +200,7 @@ SOCKET_DENIED = [
 
 def test_docker_problem_detects_missing_group(tmp_path: Path, monkeypatch) -> None:
     """Daemon läuft, aber ohne Socket-Zugriff – darf nicht 'läuft nicht' heißen."""
-    monkeypatch.setattr(actions_module, "WINDOWS", False)
-    monkeypatch.setattr(actions_module.docker_access, "group_gid", lambda: None)
+    no_docker_access(monkeypatch)
     actions = make_actions(
         tmp_path, capture=capture_text({("docker", "info"): (1, SOCKET_DENIED)})
     )
@@ -212,8 +211,7 @@ def test_docker_problem_detects_missing_group(tmp_path: Path, monkeypatch) -> No
 
 
 def test_start_docker_explains_group_problem(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setattr(actions_module, "WINDOWS", False)
-    monkeypatch.setattr(actions_module.docker_access, "group_gid", lambda: None)
+    no_docker_access(monkeypatch)
     lines: list[str] = []
     actions = make_actions(
         tmp_path,
@@ -226,8 +224,7 @@ def test_start_docker_explains_group_problem(tmp_path: Path, monkeypatch) -> Non
 
 
 def test_requirements_marks_socket_permission(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setattr(actions_module, "WINDOWS", False)
-    monkeypatch.setattr(actions_module.docker_access, "group_gid", lambda: None)
+    no_docker_access(monkeypatch)
     actions = make_actions(
         tmp_path, capture=capture_text({("docker", "info"): (1, SOCKET_DENIED)})
     )
@@ -331,39 +328,38 @@ def test_install_runs_setup_steps(tmp_path: Path) -> None:
     assert (tmp_path / ".env").is_file()
 
 
-# -- Docker-Zugriff herstellen (Gruppe "docker" noch nicht in der Sitzung) -----
+# -- Docker-Zugriff (Gruppe "docker" ohne Neuanmeldung) -----------------------
 def docker_access_as(
     monkeypatch,
+    kind: str,
     *,
-    gid: int | None = 999,
-    active: bool = False,
-    member: bool = True,
-    sg: bool = True,
+    group: str = "docker",
 ) -> None:
-    """Zustand der Gruppe ``docker`` für den Test festlegen."""
-    monkeypatch.setattr(actions_module.docker_access, "group_gid", lambda: gid)
-    monkeypatch.setattr(actions_module.docker_access, "group_active", lambda: active)
+    """Zugriff für den Test fest vorgeben (``docker-access.sh`` wird nicht befragt)."""
+    access = docker_access.Access(kind, group)
     monkeypatch.setattr(
-        actions_module.docker_access, "member_of_group", lambda user=None: member
+        actions_module.docker_access,
+        "resolve",
+        lambda probe, *, script=None, root=None: access,
     )
-    monkeypatch.setattr(actions_module.docker_access, "sg_available", lambda: sg)
+
+
+def no_docker_access(monkeypatch) -> None:
+    """Kein Eintrag in der Gruppe und kein sudo – es bleibt beim klaren Hinweis."""
+    monkeypatch.setattr(actions_module, "WINDOWS", False)
+    docker_access_as(monkeypatch, docker_access.DENIED)
+    monkeypatch.setattr(
+        actions_module.docker_access, "member_of_group", lambda user=None: False
+    )
 
 
 def test_docker_uses_group_without_relogin(tmp_path: Path, monkeypatch) -> None:
     """Nach ``usermod -aG docker`` startet das Backend trotzdem (über ``sg``)."""
     monkeypatch.setattr(actions_module, "WINDOWS", False)
-    docker_access_as(monkeypatch)
+    docker_access_as(monkeypatch, docker_access.GROUP_ACCESS)
     lines: list[str] = []
     runner = FakeRunner()
-    capture = capture_text(
-        {
-            ("docker", "info"): (1, SOCKET_DENIED),
-            ("sg", "docker", "-c", "docker info"): (0, []),
-        }
-    )
-    actions = make_actions(
-        tmp_path, runner=runner, capture=capture, on_output=lines.append
-    )
+    actions = make_actions(tmp_path, runner=runner, on_output=lines.append)
 
     assert actions.docker_problem() is None
     assert actions.docker("compose", "up", "-d") == [
@@ -377,20 +373,27 @@ def test_docker_uses_group_without_relogin(tmp_path: Path, monkeypatch) -> None:
     assert any("ohne Abmelden" in line for line in lines)
 
 
-def test_docker_stays_direct_when_group_is_active(tmp_path: Path, monkeypatch) -> None:
+def test_status_marks_socket_problem_as_fixable(tmp_path: Path, monkeypatch) -> None:
+    """Ohne Zugriff nennt der Status den Einrichten-Weg (Button)."""
     monkeypatch.setattr(actions_module, "WINDOWS", False)
-    docker_access_as(monkeypatch, active=True)
-    actions = make_actions(
-        tmp_path, capture=capture_text({("docker", "info"): (1, SOCKET_DENIED)})
-    )
-    assert actions.docker("info") == ["docker", "info"]
-    assert "usermod -aG docker" in (actions.docker_problem() or "")
+    docker_access_as(monkeypatch, docker_access.DENIED)
+    status = make_actions(tmp_path).status()
+    assert status["docker"] is False
+    assert status["docker_fix"] is True
+    assert "Docker-Zugriff einrichten" in str(status["docker_problem"])
+
+
+def test_status_uses_group_without_complaining(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(actions_module, "WINDOWS", False)
+    docker_access_as(monkeypatch, docker_access.GROUP_ACCESS)
+    status = make_actions(tmp_path).status()
+    assert status["docker"] is True
+    assert status["docker_problem"] is None
 
 
 def test_docker_stays_direct_without_group_entry(tmp_path: Path, monkeypatch) -> None:
     """Ohne Eintrag in der Gruppe bleibt der klare Hinweis (kein Wrapper)."""
-    monkeypatch.setattr(actions_module, "WINDOWS", False)
-    docker_access_as(monkeypatch, member=False)
+    no_docker_access(monkeypatch)
     actions = make_actions(
         tmp_path, capture=capture_text({("docker", "info"): (1, SOCKET_DENIED)})
     )
@@ -398,31 +401,43 @@ def test_docker_stays_direct_without_group_entry(tmp_path: Path, monkeypatch) ->
     assert "usermod -aG docker" in (actions.docker_problem() or "")
 
 
-def test_docker_stays_direct_without_sg(tmp_path: Path, monkeypatch) -> None:
+def test_fix_docker_access_runs_the_script(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(actions_module, "WINDOWS", False)
-    docker_access_as(monkeypatch, sg=False)
-    actions = make_actions(
-        tmp_path, capture=capture_text({("docker", "info"): (1, SOCKET_DENIED)})
-    )
-    assert actions.docker("compose", "down") == ["docker", "compose", "down"]
+    monkeypatch.setattr(actions_module.shutil, "which", lambda name: None)
+    script = tmp_path / "scripts" / "docker-access.sh"
+    script.parent.mkdir(parents=True)
+    script.write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+    docker_access_as(monkeypatch, docker_access.DIRECT)
+    runner = FakeRunner()
+    actions = make_actions(tmp_path, runner=runner)
+    assert actions.fix_docker_access() is True
+    assert runner.calls[0] == ("bash", str(script), "fix")
 
 
-def test_docker_group_without_sg_access_keeps_direct_command(
-    tmp_path: Path, monkeypatch
-) -> None:
-    """``sg`` liefert weiterhin „permission denied“ → nicht blind umstellen."""
-    monkeypatch.setattr(actions_module, "WINDOWS", False)
-    docker_access_as(monkeypatch)
-    actions = make_actions(
-        tmp_path,
-        capture=capture_text(
-            {
-                ("docker", "info"): (1, SOCKET_DENIED),
-                ("sg", "docker", "-c", "docker info"): (1, SOCKET_DENIED),
-            }
-        ),
-    )
-    assert actions.docker("info") == ["docker", "info"]
+def test_fix_docker_access_without_script_is_reported(tmp_path: Path) -> None:
+    lines: list[str] = []
+    actions = make_actions(tmp_path, on_output=lines.append)
+    assert actions.fix_docker_access() is False
+    assert any("Reparatur-Skript fehlt" in line for line in lines)
+
+
+# -- gemeinsame Zugriffslogik (``launcher/docker_access.py``) -----------------
+def test_parse_prefix_output() -> None:
+    assert docker_access.parse("direct\n").kind == docker_access.DIRECT
+    assert docker_access.parse("sg:docker\n") == docker_access.Access("sg", "docker")
+    assert docker_access.parse("sudo") == docker_access.Access("sudo")
+    assert docker_access.parse("denied") == docker_access.Access("denied")
+    assert docker_access.parse("quatsch") is None
+    assert docker_access.parse("") is None
+
+
+def test_access_usable_and_explain() -> None:
+    assert docker_access.Access("direct").usable
+    assert docker_access.Access("sg", "docker").usable
+    assert docker_access.Access("sudo").usable
+    assert not docker_access.Access("denied").usable
+    assert not docker_access.Access("stopped").usable
+    assert "Gruppe" in docker_access.explain(docker_access.Access("sg", "docker"))
 
 
 def test_permission_denied_markers() -> None:
@@ -433,16 +448,58 @@ def test_permission_denied_markers() -> None:
     assert not docker_access.permission_denied("Docker version 27.0.3, build abc")
 
 
-def test_wrap_quotes_group_command_with_spaces() -> None:
-    wrapped = docker_access.wrap(
-        ["docker", "compose", "-f", "/tmp/Pfad mit Leerzeichen/docker-compose.yml"],
-        docker_access.GROUP_PREFIX,
+def test_command_prefixes() -> None:
+    group = docker_access.Access("sg", "docker")
+    assert docker_access.command(["docker", "info"], group) == [
+        "sg",
+        "docker",
+        "-c",
+        "docker info",
+    ]
+    spaced = docker_access.command(["docker", "-c", "/tmp/a b"], group)
+    assert spaced[3] == "docker -c '/tmp/a b'"
+    sudo = docker_access.Access("sudo")
+    assert docker_access.command(["docker", "info"], sudo) == [
+        "sudo",
+        "-n",
+        "docker",
+        "info",
+    ]
+    direct = docker_access.Access("direct")
+    assert docker_access.command(["docker", "info"], direct) == ["docker", "info"]
+
+
+def test_resolve_asks_the_script(tmp_path: Path) -> None:
+    script = tmp_path / "scripts" / "docker-access.sh"
+    script.parent.mkdir(parents=True)
+    script.write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+
+    def probe(command):
+        # relativer Aufruf: POSIX-Shells verstehen "C:\…" nicht
+        assert command[:2] == ["bash", "scripts/docker-access.sh"]
+        return 0, "sg:docker\n"
+
+    assert docker_access.resolve(probe, script=script, root=tmp_path) == (
+        docker_access.Access("sg", "docker")
     )
-    assert wrapped[:3] == ["sg", "docker", "-c"]
-    assert wrapped[3].count("'") == 2
-    assert "Pfad mit Leerzeichen" in wrapped[3]
 
 
-def test_wrap_without_prefix_returns_plain_command() -> None:
-    assert docker_access.wrap(["docker", "info"]) == ["docker", "info"]
+def test_resolve_falls_back_when_script_is_unusable(
+    tmp_path: Path, monkeypatch
+) -> None:
+    script = tmp_path / "scripts" / "docker-access.sh"
+    script.parent.mkdir(parents=True)
+    script.write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+    monkeypatch.setattr(docker_access, "group_gid", lambda: None)
+
+    def probe(command):
+        if command[0] == "bash":
+            return 1, "kaputt\n"
+        if command[1] == "--version":
+            return 0, "Docker version 27.0.3"
+        return 1, "permission denied while trying to connect to the Docker daemon"
+
+    assert docker_access.resolve(probe, script=script) == docker_access.Access(
+        "denied"
+    )
 

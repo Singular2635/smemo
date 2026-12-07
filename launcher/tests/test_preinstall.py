@@ -759,12 +759,20 @@ def test_allow_root_flag_continues(
     assert code == 0
 
 
-def test_docker_daemon_state_ok(monkeypatch: pytest.MonkeyPatch) -> None:
+def set_access(monkeypatch: pytest.MonkeyPatch, kind: str, group: str = "docker"):
+    """Docker-Zugriff für Tests fest vorgeben (gemeinsames Launcher-Modul)."""
+    module = preinstall.docker_access_module()
+    assert module is not None
+    access = module.Access(kind, group)
     monkeypatch.setattr(
-        preinstall.subprocess,
-        "run",
-        lambda *a, **k: SimpleNamespace(returncode=0, stdout="", stderr=""),
+        module, "resolve", lambda probe, *, script=None, root=None: access
     )
+    monkeypatch.setattr(preinstall, "_ACCESS", None)
+    return module
+
+
+def test_docker_daemon_state_ok(monkeypatch: pytest.MonkeyPatch) -> None:
+    set_access(monkeypatch, "direct")
     assert preinstall.docker_daemon_state() == (True, "")
 
 
@@ -772,53 +780,77 @@ def test_docker_daemon_state_detects_permission_denied(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Daemon läuft, Socket-Zugriff fehlt (Gruppe docker) – klare Meldung."""
-    monkeypatch.setattr(
-        preinstall.subprocess,
-        "run",
-        lambda *a, **k: SimpleNamespace(
-            returncode=1,
-            stdout="",
-            stderr=(
-                "permission denied while trying to connect to the Docker daemon "
-                "socket at unix:///var/run/docker.sock"
-            ),
-        ),
-    )
+    set_access(monkeypatch, "denied")
     ok, note = preinstall.docker_daemon_state()
     assert ok is False
     assert "usermod -aG docker" in note
 
 
-def test_linux_wrapper_distinguishes_docker_permission() -> None:
+def test_docker_daemon_state_uses_group_without_relogin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    set_access(monkeypatch, "sg")
+    assert preinstall.docker_daemon_state() == (True, "")
+
+
+def test_docker_daemon_state_without_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
+    set_access(monkeypatch, "none")
+    assert preinstall.docker_daemon_state() == (False, "")
+
+
+# -- zentrale Zugriffslogik: scripts/docker-access.sh -------------------------
+def test_docker_access_script_is_complete() -> None:
+    """Eine Datei für check/prefix/run/fix – von Shell und Python genutzt."""
+    raw = (REPO_ROOT / "scripts" / "docker-access.sh").read_bytes()
+    assert raw.startswith(b"#!/usr/bin/env bash")
+    assert b"\r\n" not in raw  # CRLF bricht bash
+    text = raw.decode("utf-8")
+    for needle in (
+        "cmd_check()",
+        "cmd_prefix()",
+        "cmd_run()",
+        "cmd_fix()",
+        "usermod -aG",
+        "visudo",
+        "SUDO_USER",
+        "socket_group",
+    ):
+        assert needle in text, needle
+
+
+def test_docker_access_script_targets_correct_user() -> None:
+    """Bei ``sudo ./scripts/pre-install.sh`` ist $USER = root – SUDO_USER zählt."""
+    text = (REPO_ROOT / "scripts" / "docker-access.sh").read_text(encoding="utf-8")
+    assert 'for name in "${SUDO_USER:-}" "${USER:-}"' in text
+    assert "if [[ -n \"$name\" && \"$name\" != \"root\" ]]" in text
+
+
+def test_linux_wrapper_delegates_to_docker_access() -> None:
+    """Die Gruppe wird NICHT mehr im Wrapper gesetzt (eine Stelle)."""
     text = (REPO_ROOT / "scripts" / "pre-install.sh").read_text(encoding="utf-8")
-    assert "permission denied" in text
-    assert "usermod -aG docker" in text
-    assert text.count("docker info 2>&1") == 1  # nur eine Prüfung, keine Dopplung
+    assert "docker-access.sh" in text
+    assert "usermod" not in text
+    assert "--fix-access" in text
 
 
-def test_linux_wrapper_announces_group_access() -> None:
-    """Ohne Neuanmeldung: der Wrapper erklärt den Zugriff über die Gruppe."""
-    text = (REPO_ROOT / "scripts" / "pre-install.sh").read_text(encoding="utf-8")
-    assert "ohne Neuanmeldung" in text
-    assert "sg docker" in text or 'grep -qx docker' in text
-
-
-# -- Docker-Zugriff (Gruppe "docker" noch nicht in der Sitzung) ---------------
+# -- Docker-Befehle über das gemeinsame Modul --------------------------------
 def test_docker_command_is_plain_without_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(preinstall, "_DOCKER_PREFIX", [])
+    set_access(monkeypatch, "direct")
     assert preinstall.docker_command(["docker", "info"]) == ["docker", "info"]
 
 
 def test_docker_command_uses_group_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
     """``sg`` erwartet eine Shell-Zeile – Argumente werden korrekt gequotet."""
-    monkeypatch.setattr(preinstall, "_DOCKER_PREFIX", ["sg", "docker", "-c"])
-    command = preinstall.docker_command(["docker", "compose", "-f", "/tmp/a b.yml", "up"])
+    set_access(monkeypatch, "sg")
+    command = preinstall.docker_command(
+        ["docker", "compose", "-f", "/tmp/a b.yml", "up"]
+    )
     assert command[:3] == ["sg", "docker", "-c"]
     assert command[3] == "docker compose -f '/tmp/a b.yml' up"
 
 
 def test_docker_command_uses_sudo_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(preinstall, "_DOCKER_PREFIX", ["sudo", "-n"])
+    set_access(monkeypatch, "sudo")
     assert preinstall.docker_command(["docker", "compose", "up", "-d"]) == [
         "sudo",
         "-n",
@@ -827,44 +859,6 @@ def test_docker_command_uses_sudo_prefix(monkeypatch: pytest.MonkeyPatch) -> Non
         "up",
         "-d",
     ]
-
-
-def test_docker_access_prefix_detects_stale_group(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Benutzer ist eingetragen, Sitzung kennt die Gruppe nicht → ``sg docker``."""
-    denied = "permission denied while trying to connect to the Docker daemon socket"
-
-    def fake_quiet(command):
-        argv = tuple(str(part) for part in command)
-        if argv == ("docker", "info"):
-            return 1, denied
-        if argv == ("sg", "docker", "-c", "docker info"):
-            return 0, ""
-        return 1, ""
-
-    monkeypatch.setattr(preinstall, "_DOCKER_PREFIX", None)
-    monkeypatch.setattr(preinstall, "_quiet", fake_quiet)
-    monkeypatch.setattr(preinstall, "docker_group_active", lambda: False)
-    monkeypatch.setattr(preinstall, "user_in_docker_group", lambda: True)
-    monkeypatch.setattr(
-        preinstall.shutil,
-        "which",
-        lambda name: "/usr/bin/sg" if name == "sg" else None,
-    )
-    assert preinstall.docker_access_prefix() == ["sg", "docker", "-c"]
-    assert preinstall.docker_command(["docker", "info"]) == [
-        "sg",
-        "docker",
-        "-c",
-        "docker info",
-    ]
-
-
-def test_docker_access_prefix_stays_direct_when_accessible(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(preinstall, "_DOCKER_PREFIX", None)
-    monkeypatch.setattr(preinstall, "_quiet", lambda command: (0, ""))
-    assert preinstall.docker_access_prefix() == []
 
 
 # -- Schritt "start": Backend gleich mitstarten ------------------------------
@@ -885,7 +879,7 @@ def test_start_backend_runs_compose_and_waits(
     project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     commands: list[list[str]] = []
-    monkeypatch.setattr(preinstall, "_quiet", lambda command: (0, ""))  # Image existiert
+    monkeypatch.setattr(preinstall, "_quiet", lambda command, **kwargs: (0, ""))  # Image existiert
     monkeypatch.setattr(preinstall, "docker_command", lambda args: list(args))
     monkeypatch.setattr(
         preinstall,
@@ -909,7 +903,7 @@ def test_start_backend_builds_on_first_run(
     project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     commands: list[list[str]] = []
-    monkeypatch.setattr(preinstall, "_quiet", lambda command: (1, ""))  # kein Image
+    monkeypatch.setattr(preinstall, "_quiet", lambda command, **kwargs: (1, ""))  # kein Image
     monkeypatch.setattr(preinstall, "docker_command", lambda args: list(args))
     monkeypatch.setattr(
         preinstall,

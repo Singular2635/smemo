@@ -42,6 +42,7 @@ class CommandRunner:
         env: dict[str, str] | None = None,
         timeout: float | None = None,
         check: bool = False,
+        stdin: int | None = None,
     ) -> CommandResult:
         argv = tuple(str(part) for part in command)
         self.on_output("$ " + " ".join(argv))
@@ -55,6 +56,7 @@ class CommandRunner:
                 list(argv),
                 cwd=str(cwd or project_root()),
                 env=merged_env,
+                stdin=stdin,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -103,6 +105,12 @@ def run_capture(
     env: dict[str, str] | None = None,
     timeout: float = 15.0,
 ) -> CommandResult:
-    """Befehl ohne Live-Ausgabe (für kurze Prüfungen wie ``docker info``)."""
+    """Befehl ohne Live-Ausgabe (für kurze Prüfungen wie ``docker info``).
+
+    ``stdin`` zeigt auf ``/dev/null``: ein Befehl, der nach einem Passwort fragen
+    würde (``sudo``, ``sg``), bekommt sofort EOF und blockiert nicht.
+    """
     collector = CommandRunner(on_output=lambda _line: None)
-    return collector.run(command, cwd=cwd, env=env, timeout=timeout)
+    return collector.run(
+        command, cwd=cwd, env=env, timeout=timeout, stdin=subprocess.DEVNULL
+    )

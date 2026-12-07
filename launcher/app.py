@@ -38,6 +38,7 @@ class LauncherApp:
         self._busy = False
         self._closing = False
         self._docker_ok = True
+        self._docker_fixable = False
         self._status_job: str | None = None
         self._poll_job: str | None = None
 
@@ -152,6 +153,7 @@ class LauncherApp:
         client = "Client bereit" if status.get("client") else "Client fehlt"
         self.hint_meta.configure(text=f"{docker} · {client} · {status.get('url')}")
         self._docker_ok = bool(status.get("docker"))
+        self._docker_fixable = bool(status.get("docker_fix"))
         if self._docker_ok:
             self.docker_label.configure(text="", foreground=self.colors["bad"])
         else:
@@ -172,6 +174,9 @@ class LauncherApp:
         for key, button in self.buttons.items():
             # Backend-Start ist ohne Docker nicht möglich (sonst nur Fehlermeldung).
             disabled = self._busy or (key == "backend" and not self._docker_ok)
+            if key == "dockaccess":
+                # Nur anbieten, wenn der Socket-Zugriff wirklich fehlt.
+                disabled = self._busy or not self._docker_fixable
             button.configure(state="disabled" if disabled else "normal")
 
     def _log(self, message: str) -> None:
@@ -390,6 +395,13 @@ class LauncherApp:
             "Fehlendes installieren",
             self._cmd_install,
             style="Accent.TButton",
+            padx=(0, 10),
+        )
+        self._button(
+            row,
+            "dockaccess",
+            "Docker-Zugriff einrichten",
+            self._cmd_fix_docker,
             padx=(0, 14),
         )
         self.rebuild_var = tk.BooleanVar(value=False)
@@ -399,6 +411,11 @@ class LauncherApp:
             variable=self.rebuild_var,
             style="Card.TCheckbutton",
         ).pack(side="left")
+        self._text(
+            inner,
+            "Fehlt der Zugriff auf den Docker-Socket, richtet „Docker-Zugriff "
+            "einrichten“ die Gruppe ein – ohne Ab- und Anmelden.",
+        )
         self.checks_widget = tk.Text(
             inner,
             height=7,
@@ -532,6 +549,10 @@ class LauncherApp:
             "Fehlendes installieren",
             lambda: self.actions.install(rebuild=rebuild),
         )
+
+    def _cmd_fix_docker(self) -> None:
+        """Gruppe „docker“ einrichten (ohne Ab- und Anmelden)."""
+        self._run("Docker-Zugriff einrichten", self.actions.fix_docker_access)
 
     def _on_close(self) -> None:
         self._closing = True

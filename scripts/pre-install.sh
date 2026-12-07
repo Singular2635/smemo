@@ -6,12 +6,14 @@
 #   ./scripts/pre-install.sh --runtime podman
 #   ./scripts/pre-install.sh --skip-system   # nur der Projekt-Teil
 #   ./scripts/pre-install.sh --skip start    # ohne Backend-Start
+#   ./scripts/pre-install.sh --fix-access    # nur den Docker-Zugriff einrichten
 #   ./scripts/pre-install.sh --dry-run       # nur zeigen, nichts ändern
 #   ./scripts/pre-install.sh --check         # nur prüfen
 #
 # Nach dem Lauf startet ./smemo.sh den Launcher – ohne Ab- und Anmelden, auch
-# wenn die Gruppe "docker" in dieser Sitzung noch nicht aktiv ist.
-# Alles, was nicht hier steht (z. B. --skip models), geht an preinstall.py.
+# wenn die Gruppe "docker" in dieser Sitzung noch nicht aktiv ist (dafür sorgt
+# scripts/docker-access.sh). Alles, was nicht hier steht (z. B. --skip models),
+# geht an preinstall.py.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 ROOT="$PWD"
@@ -20,11 +22,13 @@ ASSUME_YES=0
 SKIP_SYSTEM=0
 DRY_RUN=0
 NO_BUILD_TOOLS=0
+NO_ACCESS_FIX=0
+FIX_ACCESS_ONLY=0
 RUNTIME="auto"       # auto | docker | podman | none
 EXTRA=""             # Weitergabe an preinstall.py
 
 usage() {
-  sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [[ $# -gt 0 ]]; do
@@ -33,6 +37,8 @@ while [[ $# -gt 0 ]]; do
     --skip-system) SKIP_SYSTEM=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     --no-build-tools) NO_BUILD_TOOLS=1; shift ;;
+    --no-access-fix) NO_ACCESS_FIX=1; shift ;;
+    --fix-access) FIX_ACCESS_ONLY=1; shift ;;
     --runtime) RUNTIME="${2:?--runtime braucht einen Wert}"; shift 2 ;;
     --check) SKIP_SYSTEM=1; EXTRA="$EXTRA --check"; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -53,6 +59,15 @@ run() {
   printf '       $ %s\n' "$*"
   "$@"
 }
+
+ACCESS_SCRIPT="$ROOT/scripts/docker-access.sh"
+
+# --fix-access: nur den Docker-Zugriff einrichten (braucht sudo, richtet die
+# Gruppe ein und verifiziert sie – ohne Ab- und Anmelden).
+if [[ "$FIX_ACCESS_ONLY" == "1" ]]; then
+  [[ -f "$ACCESS_SCRIPT" ]] || die "scripts/docker-access.sh fehlt"
+  exec bash "$ACCESS_SCRIPT" fix
+fi
 
 # --- Python mit venv finden -------------------------------------------------
 find_python() {
@@ -138,48 +153,26 @@ else
   install_runtime
 fi
 
-# Docker-Dienst starten und Benutzergruppe setzen (best effort, nur Linux).
-if [[ "$(uname -s)" == "Linux" && "$SKIP_SYSTEM" != "1" ]]; then
-  if command -v systemctl >/dev/null 2>&1; then
-    run $SUDO systemctl enable --now docker 2>/dev/null || warn "docker-Dienst konnte nicht gestartet werden"
-  fi
-  if [[ -n "$SUDO" ]] && command -v usermod >/dev/null 2>&1; then
-    # Die Gruppe gilt erst in der nächsten Sitzung – Launcher und preinstall.py
-    # nutzen sie bis dahin automatisch über "sg docker" (kein Passwort nötig).
-    run $SUDO usermod -aG docker "$USER" 2>/dev/null || warn "usermod -aG docker fehlgeschlagen"
-  fi
+# Docker-Dienst starten. Rechte, Gruppe und Verifikation regelt ausschließlich
+# scripts/docker-access.sh – dieselbe Logik nutzen Launcher und preinstall.py
+# (deshalb funktioniert es sofort, ohne Ab- und Anmelden).
+if [[ "$(uname -s)" == "Linux" && "$SKIP_SYSTEM" != "1" ]] && command -v systemctl >/dev/null 2>&1; then
+  run $SUDO systemctl enable --now docker 2>/dev/null || warn "docker-Dienst konnte nicht gestartet werden"
 fi
 
-if command -v docker >/dev/null 2>&1; then
-  say "Docker: $(docker --version 2>/dev/null || echo 'vorhanden')"
-  # "permission denied" heißt NICHT, dass der Daemon steht: die Gruppe "docker"
-  # wird erst nach einer neuen Anmeldung aktiv.
-  docker_error="$(docker info 2>&1 >/dev/null || true)"
-  if [[ -z "$docker_error" ]]; then
-    say "Docker-Daemon: erreichbar"
-  elif printf '%s' "$docker_error" | grep -qi 'permission denied\|zugriff verweigert'; then
-    if id -nG "$USER" 2>/dev/null | tr ' ' '\n' | grep -qx docker && command -v sg >/dev/null 2>&1; then
-      say "Docker-Daemon: erreichbar über die Gruppe „docker“ (ohne Neuanmeldung)"
-      say "  Benutzer ist eingetragen; Smemo nutzt die Gruppe automatisch."
-    else
-      warn "Docker läuft, aber dein Benutzer hat keinen Zugriff auf den Socket."
-      warn "  Einmalig: sudo usermod -aG docker \$USER"
-      warn "  Danach ab- und wieder anmelden (oder in dieser Sitzung: newgrp docker)"
-      warn "  Mit sudo-Rechten übernimmt das dieses Skript automatisch."
-    fi
-  else
-    warn "Docker-Daemon nicht erreichbar – versuche zu starten:"
-    run $SUDO systemctl start docker 2>/dev/null || true
-    if docker info >/dev/null 2>&1; then
-      say "Docker-Daemon: jetzt erreichbar"
-    else
-      warn "  Starten mit: sudo systemctl start docker"
-    fi
-  fi
-elif command -v podman >/dev/null 2>&1; then
-  say "Podman: $(podman --version 2>/dev/null)"
-else
+head "Docker-Zugriff"
+if ! command -v docker >/dev/null 2>&1 && ! command -v podman >/dev/null 2>&1; then
   warn "Weder docker noch podman gefunden – Backend kann nur lokal laufen"
+elif [[ ! -f "$ACCESS_SCRIPT" ]]; then
+  warn "scripts/docker-access.sh fehlt – Docker-Zugriff wird nicht geprüft"
+elif [[ "$DRY_RUN" == "1" ]]; then
+  say "würde ausführen: bash $ACCESS_SCRIPT check && bash $ACCESS_SCRIPT fix"
+elif [[ "$NO_ACCESS_FIX" == "1" ]]; then
+  bash "$ACCESS_SCRIPT" check || warn "Docker-Zugriff noch nicht nutzbar (--no-access-fix)"
+else
+  # check = Ist-Zustand, fix = Gruppe/Socket-Rechte einrichten und verifizieren
+  bash "$ACCESS_SCRIPT" check || true
+  run bash "$ACCESS_SCRIPT" fix || warn "Docker-Zugriff konnte nicht automatisch eingerichtet werden"
 fi
 
 # PyPI erreichbar? Sonst scheitert gleich die Client-Installation.

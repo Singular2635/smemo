@@ -34,7 +34,6 @@ from __future__ import annotations
 import argparse
 import os
 import secrets
-import shlex
 import shutil
 import subprocess
 import sys
@@ -53,7 +52,6 @@ CLIENT_EXTRAS = "mic,apps"
 LLM_MODEL = "llama3.1:8b"
 API_IMAGE = "localhost/smemo-api:local"
 STEPS = ("env", "dirs", "client", "models", "whisper", "backend", "docker", "llm", "start")
-DOCKER_GROUP = "docker"
 
 PROBE = """
 import sys
@@ -432,28 +430,25 @@ def detect_runtime() -> tuple[str, str]:
     return "", ""
 
 
-# -- Docker-Zugriff (Linux: Gruppe "docker") ---------------------------------
-# Nach ``sudo usermod -aG docker $USER`` steht der Benutzer in ``/etc/group``,
-# die laufende Sitzung kennt die Gruppe aber erst nach einer neuen Anmeldung.
-# Damit die Vorinstallation trotzdem durchläuft, werden Docker-Befehle in diesem
-# Fall über ``sg docker -c …`` (kein Passwort nötig) oder ``sudo -n`` ausgeführt.
-_DOCKER_PREFIX: list[str] | None = None
+# -- Docker-Zugriff (gemeinsam mit dem Launcher) ------------------------------
+# Die Entscheidung trifft ``scripts/docker-access.sh`` – dasselbe Skript nutzt
+# der Launcher und alle Shell-Wrapper. Hier wird nur dessen Ergebnis übernommen,
+# damit Vorinstallation und Launcher nie auseinanderlaufen.
+_ACCESS: object | None = None
 
 
-def reset_docker_access() -> None:
-    """Prefix neu bestimmen (z. B. nachdem Docker installiert wurde)."""
-    global _DOCKER_PREFIX
-    _DOCKER_PREFIX = None
-
-
-def _quiet(command: Sequence[str]) -> tuple[int, str]:
+def _quiet(
+    command: Sequence[str], *, cwd: Path | None = None
+) -> tuple[int, str]:
     """Kurzen Befehl ohne Ausgabe ausführen: ``(Rückgabecode, Ausgabe)``."""
     try:
         result = subprocess.run(
             [str(part) for part in command],
+            cwd=str(cwd) if cwd is not None else None,
             capture_output=True,
             text=True,
             check=False,
+            stdin=subprocess.DEVNULL,
             timeout=30,
         )
     except (OSError, subprocess.SubprocessError):
@@ -461,76 +456,60 @@ def _quiet(command: Sequence[str]) -> tuple[int, str]:
     return result.returncode, (result.stdout or "") + (result.stderr or "")
 
 
-def docker_group_gid() -> int | None:
-    """GID der Gruppe ``docker`` (``None``, wenn es sie nicht gibt)."""
+def docker_access_module():
+    """Gemeinsame Zugriffslogik (``launcher/docker_access.py``)."""
+    root = repo_root()
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
     try:
-        import grp
-    except ImportError:  # Windows/macOS ohne grp
+        from launcher import docker_access as module
+    except Exception:  # noqa: BLE001 - Skript einzeln kopiert
         return None
-    try:
-        return int(grp.getgrnam(DOCKER_GROUP).gr_gid)
-    except KeyError:
-        return None
+    return module
 
 
-def docker_group_active() -> bool:
-    """Kennt diese Sitzung die Gruppe ``docker`` schon?"""
-    gid = docker_group_gid()
-    if gid is None:
-        return False
-    try:
-        return gid == os.getgid() or gid in os.getgroups()
-    except (AttributeError, OSError):
-        return False
+def reset_docker_access() -> None:
+    """Zugriff neu bestimmen (z. B. nachdem Docker installiert wurde)."""
+    global _ACCESS
+    _ACCESS = None
 
 
-def user_in_docker_group() -> bool:
-    """Steht der aktuelle Benutzer in ``/etc/group`` bei der Gruppe ``docker``?"""
-    try:
-        import grp
-    except ImportError:
-        return False
-    try:
-        members = grp.getgrnam(DOCKER_GROUP).gr_mem
-    except KeyError:
-        return False
-    user = os.environ.get("USER") or os.environ.get("LOGNAME") or ""
-    return bool(user) and user in members
+def docker_access():
+    """Aufgelöster Zugriff (``Access``) oder ``None`` ohne Launcher-Modul."""
+    global _ACCESS
+    if _ACCESS is None:
+        module = docker_access_module()
+        if module is None:
+            return None
+        root = repo_root()
+        _ACCESS = module.resolve(
+            lambda command: _quiet(command, cwd=root),
+            script=module.script_path(root),
+            root=root,
+        )
+    return _ACCESS
 
 
-def docker_access_prefix() -> list[str]:
-    """Wie ``docker`` aufgerufen werden kann (einmal ermittelt).
-
-    * ``[]`` – direkt, der Socket ist zugänglich.
-    * ``["sg", "docker", "-c"]`` – Gruppe eingetragen, Sitzung noch veraltet.
-    * ``["sudo", "-n"]`` – nur über sudo ohne Passwort.
-    """
-    global _DOCKER_PREFIX
-    if _DOCKER_PREFIX is not None:
-        return list(_DOCKER_PREFIX)
-    prefix: list[str] = []
-    code, text = _quiet(["docker", "info"])
-    denied = "permission denied" in text.lower() or "zugriff verweigert" in text.lower()
-    if code != 0 and denied:
-        if not docker_group_active() and user_in_docker_group() and shutil.which("sg"):
-            if _quiet(["sg", DOCKER_GROUP, "-c", "docker info"])[0] == 0:
-                prefix = ["sg", DOCKER_GROUP, "-c"]
-        if not prefix and shutil.which("sudo"):
-            if _quiet(["sudo", "-n", "docker", "info"])[0] == 0:
-                prefix = ["sudo", "-n"]
-    _DOCKER_PREFIX = prefix
-    return list(prefix)
+def docker_doctor() -> str:
+    """Diagnose-Ausgabe von ``docker-access.sh check`` (leer, wenn möglich)."""
+    module = docker_access_module()
+    if module is None:
+        return ""
+    root = repo_root()
+    if not module.script_path(root).is_file() or not shutil.which("bash"):
+        return ""
+    # Relativer Aufruf: POSIX-Shells (Git Bash/WSL) verstehen "C:\\…" nicht.
+    code, text = _quiet(["bash", "scripts/docker-access.sh", "check"], cwd=root)
+    return "" if code == 0 else (text or "").strip()
 
 
 def docker_command(args: Sequence[str]) -> list[str]:
-    """``docker …`` mit dem Prefix, der auf diesem Rechner funktioniert."""
-    argv = [str(part) for part in args]
-    prefix = docker_access_prefix()
-    if not prefix:
-        return argv
-    if prefix[-1] == "-c":  # "sg" erwartet eine Shell-Zeile, keine Argumentliste
-        return [*prefix, " ".join(shlex.quote(part) for part in argv)]
-    return [*prefix, *argv]
+    """``docker …`` mit dem Zugriff, der auf diesem Rechner funktioniert."""
+    module = docker_access_module()
+    access = docker_access()
+    if module is None or access is None:
+        return [str(part) for part in args]
+    return module.command([str(part) for part in args], access)
 
 
 def docker_daemon_state() -> tuple[bool, str]:
@@ -539,6 +518,18 @@ def docker_daemon_state() -> tuple[bool, str]:
     Wichtig für Linux: ``docker info`` scheitert mit „permission denied", wenn der
     Benutzer nicht in der Gruppe ``docker`` ist – der Daemon läuft trotzdem.
     """
+    module = docker_access_module()
+    access = docker_access()
+    if module is not None and access is not None:
+        if access.usable:
+            return True, ""
+        if access.kind in (module.STOPPED, module.MISSING):
+            return False, ""
+        hint = (
+            "Docker-Daemon läuft, aber ohne Zugriff: ./scripts/docker-access.sh fix "
+            "(oder sudo usermod -aG docker $USER) – ohne neue Anmeldung"
+        )
+        return False, hint
     try:
         result = subprocess.run(
             docker_command(["docker", "info"]),
@@ -553,13 +544,10 @@ def docker_daemon_state() -> tuple[bool, str]:
         return True, ""
     text = ((result.stdout or "") + (result.stderr or "")).lower()
     if "permission denied" in text or "zugriff verweigert" in text:
-        hint = (
+        return False, (
             "Docker-Daemon läuft, aber ohne Zugriff: sudo usermod -aG docker $USER, "
-            "danach ab- und wieder anmelden (oder sofort: newgrp docker)"
+            "danach ab- und wieder anmelden – oder ./scripts/docker-access.sh fix"
         )
-        if user_in_docker_group() and not docker_group_active():
-            return False, hint + " – Launcher und Start nutzen die Gruppe automatisch"
-        return False, hint
     return False, ""
 
 
@@ -1431,14 +1419,30 @@ def report_environment(root: Path, reporter: Reporter) -> bool:
     if runtime:
         reporter.ok(f"Container: {runtime} ({detail})")
         if runtime == "docker":
-            daemon_ok, daemon_note = docker_daemon_state()
-            if daemon_ok:
-                reporter.ok("Docker-Daemon erreichbar")
-            elif daemon_note:
-                reporter.fail(daemon_note)
-                healthy = False
+            module = docker_access_module()
+            access = docker_access()
+            if module is not None and access is not None and access.usable:
+                reporter.ok(module.explain(access))
             else:
-                reporter.warn("Docker-Daemon nicht erreichbar – sudo systemctl start docker")
+                daemon_ok, daemon_note = docker_daemon_state()
+                if daemon_ok:
+                    reporter.ok("Docker-Daemon erreichbar")
+                else:
+                    healthy = False
+                    report = docker_doctor().splitlines()
+                    if report:
+                        # Die Diagnose enthält Ursache und Reparaturhinweis.
+                        for line in report:
+                            reporter.info(line)
+                    elif daemon_note:
+                        reporter.fail(daemon_note)
+                    else:
+                        hint = (
+                            "Docker Desktop starten"
+                            if os.name == "nt"
+                            else "sudo systemctl start docker"
+                        )
+                        reporter.warn(f"Docker-Daemon nicht erreichbar – {hint}")
     else:
         reporter.warn("weder docker noch podman gefunden – Backend läuft dann nur lokal")
     for name, label in ((".env", "Zugangs-Token"), (".venv-client", "Aufnahme-Client")):

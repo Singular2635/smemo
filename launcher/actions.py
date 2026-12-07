@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -71,8 +72,8 @@ class LauncherActions:
         self._sleep = sleep or time.sleep
         self._capture = capture or run_capture
         self.recorder_process: Any | None = None
-        # Einmal ermittelt: leer = direkt, sonst ("sg", "docker", "-c") / ("sudo", "-n").
-        self._docker_prefix: tuple[str, ...] | None = None
+        # Einmal ermittelt: direct / sg / sudo / denied / stopped / none.
+        self._docker_access: docker_access.Access | None = None
         self.refresh()
 
     # -- Zustand -------------------------------------------------------------
@@ -91,36 +92,73 @@ class LauncherActions:
         }
 
     # -- Docker-Zugriff (Linux: Gruppe "docker") ------------------------------
-    def docker_prefix(self) -> tuple[str, ...]:
-        """Wie Docker-Befehle laufen: direkt oder über ``sg docker``.
+    def docker_state(self) -> docker_access.Access:
+        """Wie Docker erreichbar ist – einmal ermittelt, über das Skript.
 
-        Nach ``usermod -aG docker`` gilt die Gruppe erst in der nächsten Sitzung.
-        Damit das Backend trotzdem startet, wird der Zugriff einmalig ermittelt
-        (mit ``docker info`` geprüft) und danach gemerkt.
+        Die Entscheidung trifft ``scripts/docker-access.sh`` (dieselbe Logik wie
+        in ``pre-install.sh``/``preinstall.py``). Fehlt das Skript, wird dieselbe
+        Regel in Python angewandt.
         """
-        if self._docker_prefix is None:
-            self._docker_prefix = self._detect_docker_prefix()
-        return self._docker_prefix
+        if self._docker_access is None:
+            self._docker_access = self._detect_docker_access()
+            if self._docker_access.kind == docker_access.GROUP_ACCESS:
+                self.on_output(docker_access.pending_note())
+            elif self._docker_access.kind == docker_access.SUDO:
+                self.on_output("Docker wird über „sudo -n“ angesprochen.")
+        return self._docker_access
 
     def docker(self, *args: str) -> list[str]:
         """Docker-Befehl mit dem Zugriff, der auf diesem Rechner funktioniert."""
-        return docker_access.wrap(["docker", *args], self.docker_prefix())
+        return docker_access.command(["docker", *args], self.docker_state())
 
-    def _detect_docker_prefix(self) -> tuple[str, ...]:
-        """Läuft Docker nur über die Gruppe ``docker`` (Sitzung noch veraltet)?"""
-        if WINDOWS or docker_access.group_gid() is None:
-            return ()
-        if self._capture(["docker", "info"]).ok:
-            return ()  # Socket ist zugänglich – nichts zu tun
-        if docker_access.group_active() or not docker_access.member_of_group():
-            return ()
-        if not docker_access.sg_available():
-            return ()
-        probe = docker_access.wrap(["docker", "info"], docker_access.GROUP_PREFIX)
-        if not self._capture(probe).ok:
-            return ()
-        self.on_output(docker_access.pending_note())
-        return docker_access.GROUP_PREFIX
+    def _probe(self, command) -> tuple[int, str]:
+        """Kurzer Testbefehl im Projektordner: ``(Rückgabecode, Ausgabe)``."""
+        result = self._capture(command, cwd=self.root)
+        return (0 if result.ok else 1), result.text
+
+    def _detect_docker_access(self) -> docker_access.Access:
+        if WINDOWS:
+            # Windows/Docker Desktop: keine Gruppe, kein sg – nur der Daemon zählt.
+            if not self._capture(["docker", "--version"]).ok:
+                return docker_access.Access(docker_access.MISSING)
+            if self._capture(["docker", "info"]).ok:
+                return docker_access.Access(docker_access.DIRECT)
+            return docker_access.Access(docker_access.STOPPED)
+        return docker_access.resolve(
+            self._probe, script=docker_access.script_path(self.root), root=self.root
+        )
+
+    def reset_docker_access(self) -> None:
+        """Zugriff neu prüfen (nach dem Einrichten der Gruppe)."""
+        self._docker_access = None
+
+    def fix_docker_access(self) -> bool:
+        """Gruppe einrichten und verifizieren (``docker-access.sh fix``).
+
+        Braucht root-Rechte: im Terminal wird nach dem Passwort gefragt, unter
+        Linux mit grafischer Sitzung übernimmt das ``pkexec``.
+        """
+        script = docker_access.script_path(self.root)
+        if not script.is_file():
+            self.on_output(f"Reparatur-Skript fehlt: {script}")
+            return False
+        command = ["bash", str(script), "fix"]
+        if not WINDOWS and shutil.which("pkexec"):
+            command = ["pkexec", *command]
+        self.on_output(
+            "Docker-Zugriff einrichten – ggf. wird jetzt das Administrator-Passwort "
+            "verlangt …"
+        )
+        result = self.runner.run(command)
+        self.reset_docker_access()
+        if not result.ok:
+            self.on_output(
+                "Einrichtung nicht erfolgreich (Details oben). Alternative: "
+                "sudo ./scripts/docker-access.sh fix"
+            )
+            return False
+        self.on_output(docker_access.explain(self.docker_state()))
+        return True
 
     # -- Erreichbarkeit ------------------------------------------------------
     def _default_health(self, url: str, token: str) -> tuple[bool, str]:
@@ -156,29 +194,39 @@ class LauncherActions:
 
         Wird beim Start des Launchers und vor dem Backend-Start abgefragt, damit
         die Oberfläche klar sagen kann: „Backend kann nicht gestartet werden,
-        weil Docker nicht gestartet werden kann.“
+        weil Docker nicht gestartet werden kann.“ Dabei wird bewusst zwischen
+        fehlender CLI, gestopptem Daemon, fehlender Gruppenmitgliedschaft und
+        einem Socket unterschieden, der trotz Gruppe verweigert – sonst liest man
+        „usermod“, obwohl die Gruppe längst eingetragen ist.
         """
-        if not self._capture(self.docker("--version")).ok:
+        access = self.docker_state()
+        if access.kind == docker_access.MISSING:
             return "Docker ist nicht installiert (Befehl „docker“ nicht gefunden)."
-        info = self._capture(self.docker("info"))
-        if info.ok:
+        if access.usable:
             if not self.compose_ready():
                 return "docker compose fehlt (Compose-Plugin in Docker Desktop aktivieren)."
             return None
-        if docker_access.permission_denied(info.text):
-            if WINDOWS:
-                return (
-                    "Kein Zugriff auf die Docker-Pipe – Docker Desktop mit demselben "
-                    "Benutzer starten (nicht als Administrator)."
-                )
+        if access.kind == docker_access.STOPPED:
+            if WINDOWS and docker_desktop_path() is None:
+                return "Docker Desktop wurde nicht gefunden bzw. Docker läuft nicht."
+            return "Docker läuft nicht (Docker Desktop bzw. Docker-Dienst starten)."
+        if WINDOWS:
             return (
-                "Docker läuft, aber dein Benutzer darf nicht an den Socket: einmalig "
-                "„sudo usermod -aG docker $USER“, danach ab- und wieder anmelden "
-                "(oder sofort: „newgrp docker“)."
+                "Kein Zugriff auf die Docker-Pipe – Docker Desktop mit demselben "
+                "Benutzer starten (nicht als Administrator)."
             )
-        if WINDOWS and docker_desktop_path() is None:
-            return "Docker Desktop wurde nicht gefunden bzw. Docker läuft nicht."
-        return "Docker läuft nicht (Docker Desktop bzw. Docker-Dienst starten)."
+        if not docker_access.member_of_group():
+            return (
+                "Docker läuft, aber dein Benutzer ist nicht in der Gruppe „docker“: "
+                "„Docker-Zugriff einrichten“ im Launcher wählen (oder einmalig "
+                "„sudo usermod -aG docker $USER“) – eine neue Anmeldung ist danach "
+                "nicht nötig."
+            )
+        return (
+            "Docker läuft, aber der Socket verweigert den Zugriff, obwohl die Gruppe "
+            "eingetragen ist: „Docker-Zugriff einrichten“ im Launcher wählen "
+            "(oder: sudo ./scripts/docker-access.sh fix)."
+        )
 
     def client_ready(self) -> bool:
         return venv_python().is_file()
@@ -186,14 +234,17 @@ class LauncherActions:
     def status(self) -> dict[str, Any]:
         """Kompakter Status für die Kopfzeile (Netz + Docker)."""
         backend_ok, detail = self.health()
-        docker_ok = self.docker_ready()
+        access = self.docker_state()
         return {
             "backend": backend_ok,
             "detail": detail,
             "url": self.url,
-            "docker": docker_ok,
+            "docker": access.usable,
+            "docker_access": access.kind,
+            # Nur bei fehlendem Socket-Zugriff lohnt der Einrichten-Button.
+            "docker_fix": access.kind == docker_access.DENIED and not WINDOWS,
             # Grund nur abfragen, wenn Docker nicht bereit ist (spart Aufrufe).
-            "docker_problem": None if docker_ok else self.docker_problem(),
+            "docker_problem": None if access.usable else self.docker_problem(),
             "client": self.client_ready(),
         }
 
@@ -242,15 +293,34 @@ class LauncherActions:
             )
         )
         daemon_ok = self.docker_ready()
-        denied = False if daemon_ok else self.docker_permission_denied()
+        access = self.docker_state()
         if daemon_ok:
-            daemon_hint, daemon_detail = "", "läuft"
-        elif denied:
-            daemon_hint = "sudo usermod -aG docker $USER, danach neu anmelden"
-            daemon_detail = "kein Zugriff auf den Socket"
-        else:
-            daemon_hint = "Docker Desktop starten" if WINDOWS else "sudo systemctl start docker"
+            daemon_hint = ""
+            daemon_detail = (
+                "läuft"
+                if access.kind == docker_access.DIRECT
+                else docker_access.explain(access).split(": ", 1)[-1]
+            )
+        elif access.kind == docker_access.MISSING:
+            daemon_detail = "docker fehlt"
+            daemon_hint = "Docker installieren: ./scripts/pre-install.sh"
+        elif access.kind == docker_access.STOPPED:
             daemon_detail = "nicht erreichbar"
+            daemon_hint = (
+                "Docker Desktop starten" if WINDOWS else "sudo systemctl start docker"
+            )
+        elif WINDOWS or docker_access.member_of_group():
+            daemon_detail = "Socket-Zugriff verweigert"
+            daemon_hint = (
+                "„Docker-Zugriff einrichten“ im Launcher bzw. "
+                "sudo ./scripts/docker-access.sh fix"
+            )
+        else:
+            daemon_detail = "kein Zugriff auf den Socket"
+            daemon_hint = (
+                "„Docker-Zugriff einrichten“ im Launcher bzw. "
+                "sudo usermod -aG docker $USER"
+            )
         checks.append(
             CheckResult("Docker-Dienst", daemon_ok, daemon_detail, daemon_hint)
         )
@@ -353,11 +423,12 @@ class LauncherActions:
         if self.docker_ready():
             return True
         if not WINDOWS:
-            if self.docker_permission_denied():
+            access = self.docker_state()
+            if access.kind == docker_access.DENIED:
                 self.on_output(
-                    "Docker läuft, aber dein Benutzer hat keinen Zugriff auf den Socket. "
-                    "Einmalig: sudo usermod -aG docker $USER – danach ab- und wieder "
-                    "anmelden (oder sofort: newgrp docker)."
+                    "Docker läuft, aber ohne Socket-Zugriff: „Docker-Zugriff einrichten“ "
+                    "im Launcher wählen – oder einmalig sudo usermod -aG docker $USER "
+                    "(eine neue Anmeldung ist danach nicht nötig)."
                 )
                 return False
             self.on_output("Docker läuft nicht. Starten mit: sudo systemctl start docker")
@@ -501,6 +572,12 @@ class LauncherActions:
         for message in messages:
             self.on_output("  " + message)
         self.refresh()
+
+        if not WINDOWS and self.docker_state().kind == docker_access.DENIED:
+            self.on_output(
+                "Kein Zugriff auf den Docker-Socket – richte die Gruppe „docker“ ein …"
+            )
+            self.fix_docker_access()
 
         if not self.start_docker():
             problem = self.docker_problem() or "Docker ist nicht bereit."

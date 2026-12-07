@@ -42,6 +42,7 @@ smemo.pyw             Launcher-Fenster – eine Datei, Doppelklick (Win/Linux/ma
 smemo.cmd / smemo.sh  Fallback-Wrapper (Python nicht gefunden / Terminal)
 scripts/start.cmd|ps1 Ein-Klick-Start (Docker, .env, Modelle, Browser, -Record/-Gui)
 scripts/pre-install.sh|ps1 Vorinstallation: Docker/Tkinter/ffmpeg + .env, Client, Modelle
+scripts/docker-access.sh  Docker-Zugriff: check | prefix | run | fix (Gruppe ohne Re-Login)
 scripts/record.cmd|ps1 Aufnahme mit einem Klick (startet Backend + Client selbst)
 scripts/gui.cmd|ps1   Aufnahme-Fenster: Quellen wählen, Pegel, Start/Pause/Stopp
 scripts/              weitere Helfer (fetch_models.py, show-token.ps1, smoke_test.py …)
@@ -294,6 +295,7 @@ Login auf, bis du das Fenster schließt.
 ./scripts/pre-install.sh --dry-run    # zeigen, was passieren würde
 ./scripts/pre-install.sh --runtime podman
 ./scripts/pre-install.sh --skip start --skip whisper
+./scripts/pre-install.sh --fix-access  # nur den Docker-Socket-Zugriff einrichten
 ```
 
 **Windows** – dasselbe über winget (Python 3.12 inkl. Tkinter, ffmpeg, Docker Desktop):
@@ -320,18 +322,30 @@ Beide rufen denselben Kern auf (`scripts/preinstall.py`, läuft überall mit Pyt
 
 Einzeln wiederholbar: `python3 scripts/preinstall.py --skip models` usw.
 
-#### Docker ohne Ab- und Anmelden
+#### Docker-Zugriff: eine Stelle für alles
 
 `usermod -aG docker $USER` wird von der Vorinstallation automatisch ausgeführt –
-die Gruppe gilt aber erst in der **nächsten** Sitzung. Bis dahin scheitern
-`docker`-Befehle mit „permission denied“. Smemo überbrückt das selbst:
+die Gruppe gilt aber erst in der **nächsten** Sitzung, bis dahin scheitern
+`docker`-Befehle mit „permission denied“. Deshalb gibt es genau **ein** Skript,
+das über den Zugriff entscheidet: `scripts/docker-access.sh`.
 
-* **Launcher** und `preinstall.py` prüfen den Zugriff und führen Docker-Befehle
-  bei Bedarf über `sg docker -c "…"` aus (kein Passwort nötig, weil der Benutzer
-  bereits eingetragen ist).
-* Fehlt der Eintrag ganz, zeigt der Launcher weiter den klaren Hinweis
-  (`sudo usermod -aG docker $USER`). Mit sudo-Rechten erledigt das
-  `./scripts/pre-install.sh` – danach genügt `./smemo.sh`.
+| Aufruf | Wirkung |
+|---|---|
+| `./scripts/docker-access.sh check` | Diagnose: Socket-Rechte, Gruppen, `DOCKER_HOST`, `sg`/`sudo`; Exitcode 0 = nutzbar |
+| `./scripts/docker-access.sh prefix` | wie Docker läuft: `direct`, `sg:<gruppe>`, `sudo`, `denied`, `stopped`, `none` |
+| `./scripts/docker-access.sh run …` | `docker …` mit dem Zugriff, der funktioniert |
+| `./scripts/docker-access.sh fix` | richtet die Gruppe des **richtigen** Benutzers ein (`SUDO_USER` statt `root`), verifiziert sofort und legt notfalls `/etc/sudoers.d/smemo-docker` an |
+
+Launcher (`launcher/docker_access.py`) und `scripts/preinstall.py` nutzen
+dasselbe Skript – deshalb gibt es keine widersprüchlichen Meldungen mehr:
+
+* **Gruppe eingetragen, Sitzung alt** → Aufruf über `sg <gruppe> -c "…"`,
+  ohne Passwort und ohne Abmelden.
+* **Benutzer nicht eingetragen** → `./scripts/docker-access.sh fix`
+  (bzw. `./scripts/pre-install.sh --fix-access`); der Launcher bietet dafür den
+  Button **„Docker-Zugriff einrichten“**.
+* **Socket gehört z. B. `root:root`** (Snap, Devcontainer, WSL-Integration) →
+  `fix` erkennt das und nutzt die sudo-Regel als Rückfallebene.
 
 Nach dem Lauf ist das Backend bereits gestartet (Ausgabe
 `Backend erreichbar: http://127.0.0.1:8080`); der Launcher findet es sofort.
