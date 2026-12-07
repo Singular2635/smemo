@@ -321,13 +321,29 @@ Einzeln wiederholbar: `python3 scripts/preinstall.py --skip models` usw.
 Nach der Docker-Installation einmal **neu anmelden** (Gruppe `docker`) oder
 `sudo docker …` verwenden.
 
+#### Was die Vorinstallation anfasst (Sicherheit)
+
+* **Nur generierte Ordner**: `.venv-client` / `.venv`. Eine kaputte Umgebung wird
+  **umbenannt** (`.venv-client.broken-<Zeitstempel>`), nicht gelöscht.
+* **Nie gelöscht**: `.env`, `data/`, `models/`, `config.json`, Aufnahmen.
+* **`.env`**: wird nicht überschrieben; nur ein leerer `SMEMO_API_TOKEN` wird
+  ergänzt (Rechte 0600).
+* **Kein `sudo`**, kein `apt`, kein `pip install --user` aus dem Python-Teil; nur
+  `pre-install.sh`/`pre-install.ps1` installieren Systempakete (mit sudo/winget).
+* **Start als root wird abgelehnt** (sonst gehören die Dateien root) – Ausnahme
+  `--allow-root`.
+* **get-pip.py**: ausschließlich HTTPS (auch nach Weiterleitungen), 60 s Timeout,
+  max. 8 MB, Inhaltsprüfung, Installation nur in die Ziel-Umgebung. Abschaltbar:
+  `--no-get-pip` (offline).
+* **`--dry-run`** zeigt nur, was passieren würde (kein Download, keine Änderung).
+
 #### Wenn die Vorinstallation scheitert
 
-Meldungen enthalten jetzt die **Originalausgabe** des Systems und einen passenden Hinweis:
+Meldungen enthalten die **Originalausgabe** des Systems und einen passenden Hinweis:
 
 | Meldung | Ursache / Lösung |
 |---|---|
-| `… konnte nicht angelegt werden – … ensurepip is not available` | `sudo apt install python3-venv python3.12-venv` (Version aus `python3 -V`); halb angelegte Umgebung wird automatisch aufgeräumt |
+| `… konnte nicht angelegt werden – … ensurepip is not available` | venv-Paket fehlt. Das Skript legt die Umgebung dann **ohne** pip an und zieht pip per `get-pip.py` nach; die alte Umgebung wird als `.venv-client.broken-*` **gesichert** (nicht gelöscht) |
 | `Aufnahme-Client konnte nicht installiert werden – … Failed building wheel` | Compiler/Header fehlen: `sudo apt install build-essential python3-dev` |
 | `… ensurepip is not available` / „Failing command" | venv-Paket fehlt: `sudo apt install python3-venv python3.12-venv` (bzw. `python3.14-venv` für Python 3.14). **Das Skript versucht es inzwischen selbst**: Umgebung ohne pip anlegen und pip über `get-pip.py` nachziehen (braucht Internet) |
 | `… No module named pip` | Umgebung ohne `pip` (Debian ohne `python3-venv`): `sudo apt install python3-venv python3.12-venv`, dann `rm -rf .venv-client`; das Skript zieht `pip` sonst selbst per `ensurepip` nach |

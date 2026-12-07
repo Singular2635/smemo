@@ -264,7 +264,7 @@ def test_check_reports_broken_venv(
 
 
 def test_find_venv_python_skips_too_new(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Python 3.14 ohne venv-Paket → das Skript nimmt 3.12."""
+    """Python 3.14 (kein venv möglich) → das Skript nimmt 3.12."""
     monkeypatch.setattr(
         preinstall, "candidate_pythons", lambda: ["/usr/bin/python3.14", "/usr/bin/python3.12"]
     )
@@ -275,12 +275,27 @@ def test_find_venv_python_skips_too_new(monkeypatch: pytest.MonkeyPatch) -> None
     )
     monkeypatch.setattr(
         preinstall,
-        "venv_works",
-        lambda exe: (False, "ensurepip fehlt") if "3.14" in exe else (True, ""),
+        "can_create_venv",
+        lambda exe: (False, "venv nicht möglich") if "3.14" in exe else (True, ""),
     )
+    monkeypatch.setattr(preinstall, "has_ensurepip", lambda exe: True)
     reporter = preinstall.Reporter()
     assert preinstall.find_venv_python(reporter) == Path("/usr/bin/python3.12")
     assert not reporter.failures
+
+
+def test_find_venv_python_accepts_without_pip(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Der Kernfall: venv geht nur ohne pip → Interpreter wird akzeptiert."""
+    monkeypatch.setattr(preinstall, "candidate_pythons", lambda: ["/usr/bin/python3.14"])
+    monkeypatch.setattr(preinstall, "python_version", lambda exe: (3, 14))
+    monkeypatch.setattr(preinstall, "can_create_venv", lambda exe: (True, ""))
+    monkeypatch.setattr(preinstall, "has_ensurepip", lambda exe: False)
+    reporter = preinstall.Reporter()
+    assert preinstall.find_venv_python(reporter) == Path("/usr/bin/python3.14")
+    assert not reporter.failures
+    assert "get-pip" in capsys.readouterr().out
 
 
 def test_find_venv_python_falls_back_to_newer(
@@ -289,7 +304,8 @@ def test_find_venv_python_falls_back_to_newer(
     """Wenn nur 3.14 funktioniert, wird gewarnt statt abzubrechen."""
     monkeypatch.setattr(preinstall, "candidate_pythons", lambda: ["/usr/bin/python3.14"])
     monkeypatch.setattr(preinstall, "python_version", lambda exe: (3, 14))
-    monkeypatch.setattr(preinstall, "venv_works", lambda exe: (True, ""))
+    monkeypatch.setattr(preinstall, "can_create_venv", lambda exe: (True, ""))
+    monkeypatch.setattr(preinstall, "has_ensurepip", lambda exe: True)
     reporter = preinstall.Reporter()
     assert preinstall.find_venv_python(reporter) == Path("/usr/bin/python3.14")
     assert "neuer als" in capsys.readouterr().out
@@ -300,13 +316,14 @@ def test_find_venv_python_reports_failure(
 ) -> None:
     monkeypatch.setattr(preinstall, "candidate_pythons", lambda: ["/usr/bin/python3.12"])
     monkeypatch.setattr(preinstall, "python_version", lambda exe: (3, 12))
-    monkeypatch.setattr(preinstall, "venv_works", lambda exe: (False, "ensurepip fehlt"))
+    monkeypatch.setattr(preinstall, "can_create_venv", lambda exe: (False, "venv nicht möglich"))
+    monkeypatch.setattr(preinstall, "has_ensurepip", lambda exe: False)
     monkeypatch.setattr(preinstall, "venv_hint", lambda: "sudo apt install python3.12-venv")
     reporter = preinstall.Reporter()
     assert preinstall.find_venv_python(reporter) is None
     assert any("Kein Python" in item for item in reporter.failures)
     out = capsys.readouterr().out
-    assert "ensurepip fehlt" in out and "python3.12-venv" in out
+    assert "venv nicht möglich" in out and "python3.12-venv" in out
 
 
 # -- pip-Fehler verständlich melden ------------------------------------------
@@ -423,6 +440,147 @@ def test_getpip_reports_download_failure(
     )
 
 
+def test_failure_summary_does_not_loop(
+    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Regression: „Ergebnis" darf die Fehlerliste nicht endlos ausgeben."""
+    monkeypatch.setattr(preinstall, "run", lambda command, reporter, cwd=None: 0)
+    monkeypatch.setattr(preinstall, "detect_runtime", lambda: ("", ""))
+    (project / "client" / "pyproject.toml").unlink()  # erzwingt einen Fehler
+    code = preinstall.main(
+        ["--root", str(project), "--skip", "env,dirs,models,whisper"]
+    )
+    assert code == 1
+    out = capsys.readouterr().out
+    assert out.count("Client-Quelle fehlt") <= 4  # nicht dutzendfach
+
+
+def test_retire_directory_renames_instead_of_deleting(tmp_path: Path) -> None:
+    """Kaputte Umgebung wird umbenannt, nicht gelöscht (safe)."""
+    target = tmp_path / ".venv-client"
+    (target / "lib").mkdir(parents=True)
+    reporter = preinstall.Reporter()
+    retired = preinstall.retire_directory(target, reporter)
+    assert retired is not None
+    assert retired.exists() and not target.exists()
+    assert ".broken-" in retired.name
+
+
+class _FakeResponse:
+    """Minimaler Ersatz für ``urllib``-Antworten."""
+
+    def __init__(self, data: bytes, url: str = preinstall.GET_PIP_URL) -> None:
+        self._data = data
+        self._url = url
+
+    def geturl(self) -> str:
+        return self._url
+
+    def read(self, amount: int = -1) -> bytes:
+        return self._data[:amount] if amount and amount > 0 else self._data
+
+    def __enter__(self) -> "_FakeResponse":
+        return self
+
+    def __exit__(self, *exc_info: object) -> bool:
+        return False
+
+
+def _patch_urlopen(monkeypatch: pytest.MonkeyPatch, response: _FakeResponse) -> None:
+    import urllib.request
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: response)
+
+
+def test_get_pip_can_be_disabled(
+    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(preinstall, "ALLOW_GET_PIP", False)
+    reporter = preinstall.Reporter()
+    assert (
+        preinstall.install_pip_without_ensurepip(
+            Path("python"), reporter, root=project, log_name="x.log"
+        )
+        is False
+    )
+    assert "abgeschaltet" in capsys.readouterr().out
+
+
+def test_get_pip_rejects_plain_http(
+    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(preinstall, "GET_PIP_URL", "http://example.invalid/get-pip.py")
+    reporter = preinstall.Reporter()
+    assert (
+        preinstall.install_pip_without_ensurepip(
+            Path("python"), reporter, root=project, log_name="x.log"
+        )
+        is False
+    )
+    assert "unsichere Quelle" in capsys.readouterr().out
+
+
+def test_get_pip_rejects_redirect_to_http(
+    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _patch_urlopen(monkeypatch, _FakeResponse(b"get-pip", url="http://evil.invalid/x.py"))
+    reporter = preinstall.Reporter()
+    assert (
+        preinstall.install_pip_without_ensurepip(
+            Path("python"), reporter, root=project, log_name="x.log"
+        )
+        is False
+    )
+    assert "unverschlüsselte URL" in capsys.readouterr().out
+
+
+def test_get_pip_rejects_oversized_download(
+    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    data = b"get-pip" + b"x" * (preinstall.MAX_GET_PIP_BYTES + 10)
+    _patch_urlopen(monkeypatch, _FakeResponse(data))
+    reporter = preinstall.Reporter()
+    assert (
+        preinstall.install_pip_without_ensurepip(
+            Path("python"), reporter, root=project, log_name="x.log"
+        )
+        is False
+    )
+    assert "unerwartet groß" in capsys.readouterr().out
+
+
+def test_get_pip_rejects_wrong_content(
+    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _patch_urlopen(monkeypatch, _FakeResponse(b"<html>nichts Brauchbares</html>"))
+    reporter = preinstall.Reporter()
+    assert (
+        preinstall.install_pip_without_ensurepip(
+            Path("python"), reporter, root=project, log_name="x.log"
+        )
+        is False
+    )
+    assert "unerwarteten Inhalt" in capsys.readouterr().out
+
+
+def test_root_is_refused(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Als root würde alles root gehören – Skript verweigert das."""
+    monkeypatch.setattr(preinstall, "running_as_root", lambda: True)
+    assert preinstall.main([]) == 2
+    assert "Nicht als root" in capsys.readouterr().out
+
+
+def test_allow_root_flag_continues(
+    monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(preinstall, "running_as_root", lambda: True)
+    monkeypatch.setattr(preinstall, "detect_runtime", lambda: ("", ""))
+    code = preinstall.main(["--allow-root", "--skip", "env,dirs,client,models,whisper"])
+    assert code == 0
+
+
 def test_ctrl_c_exits_cleanly(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -504,6 +662,14 @@ def test_version_flag(capsys: pytest.CaptureFixture[str]) -> None:
     out = capsys.readouterr().out
     assert preinstall.PREINSTALL_VERSION in out
     assert "preinstall.py" in out
+
+
+def test_linux_wrapper_verifies_venv_without_pip() -> None:
+    """Der Shell-Teil darf nicht an fehlendem ensurepip scheitern."""
+    text = (REPO_ROOT / "scripts" / "pre-install.sh").read_text(encoding="utf-8")
+    assert "-m venv --without-pip" in text
+    assert "has_ensurepip" in text
+    assert "get-pip.py nachgezogen" in text
 
 
 def test_linux_wrapper_builds_correct_venv_package() -> None:

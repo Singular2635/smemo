@@ -36,12 +36,13 @@ import secrets
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 MIN_PYTHON = (3, 10)
 # Für neuere Versionen fehlen oft Wheels (numpy & Co.) – nur als Notlösung nutzen.
 MAX_PYTHON = (3, 13)
-PREINSTALL_VERSION = "1.6"
+PREINSTALL_VERSION = "1.7"
 CLIENT_VENV = ".venv-client"
 BACKEND_VENV = ".venv"
 DIRECTORIES = ("data", "models", "models/sherpa", "models/whisper", "models/hf")
@@ -375,10 +376,12 @@ def ensure_dirs(root: Path, reporter: Reporter) -> None:
         if not reporter.dry_run:
             path.mkdir(parents=True, exist_ok=True)
         created.append(name)
-    if created:
-        reporter.ok("Ordner angelegt: " + ", ".join(created))
-    else:
+    if not created:
         reporter.skip("Ordner sind vorhanden (" + ", ".join(DIRECTORIES) + ")")
+    elif reporter.dry_run:
+        reporter.info("würde anlegen: " + ", ".join(created))
+    else:
+        reporter.ok("Ordner angelegt: " + ", ".join(created))
 
 
 def _last_line(text: str) -> str:
@@ -424,6 +427,26 @@ def _output_lines(text: str, limit: int = 8) -> list[str]:
 
 
 GET_PIP_URL = "https://bootstrap.pypa.io/get-pip.py"
+# Sicherheitsgrenzen für den Bootstrap (offizielles PyPA-Skript, nur HTTPS):
+MAX_GET_PIP_BYTES = 8 * 1024 * 1024
+GET_PIP_MARKER = b"get-pip"
+# Von der Kommandozeile gesetzt: --no-get-pip schaltet den Download ab.
+ALLOW_GET_PIP = True
+
+
+def retire_directory(path: Path, reporter: Reporter) -> Path | None:
+    """Kaputte Umgebung **umbenennen** statt löschen (nachvollziehbar, umkehrbar)."""
+    if not path.exists():
+        return None
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    target = path.with_name(f"{path.name}.broken-{stamp}")
+    try:
+        path.rename(target)
+    except OSError as exc:
+        reporter.warn(f"{path} ließ sich nicht umbenennen ({exc}) – bleibt liegen")
+        return None
+    reporter.info(f"alte Umgebung gesichert: {target} (kann gelöscht werden)")
+    return target
 
 
 def install_pip_without_ensurepip(
@@ -438,19 +461,42 @@ def install_pip_without_ensurepip(
     Nötig auf Debian/Ubuntu, wenn z. B. für Python 3.14 kein ``python3.14-venv``
     angeboten wird: ``python -m venv --without-pip`` anlegen, dann pip mit dem
     offiziellen Bootstrap-Skript installieren.
+
+    Sicherheitsgrenzen: ausschließlich HTTPS (auch nach Weiterleitungen),
+    Zeitlimit, Größenlimit, Plausibilitätsprüfung des Inhalts und Installation
+    **nur** mit dem Python der Zielumgebung. Mit ``--no-get-pip`` abschaltbar.
     """
     import tempfile
     import urllib.request
 
+    if not ALLOW_GET_PIP:
+        reporter.warn("get-pip.py ist abgeschaltet (--no-get-pip)")
+        return False
+    if not GET_PIP_URL.startswith("https://"):
+        reporter.warn(f"unsichere Quelle abgelehnt: {GET_PIP_URL}")
+        return False
     reporter.warn("ensurepip fehlt – hole pip über get-pip.py nach (einmalig)")
     temp = Path(tempfile.mkdtemp(prefix="smemo-getpip-"))
     script = temp / "get-pip.py"
     try:
         with urllib.request.urlopen(GET_PIP_URL, timeout=60) as response:  # noqa: S310
-            script.write_bytes(response.read())
+            final_url = str(response.geturl())
+            if not final_url.startswith("https://"):
+                reporter.warn(f"Weiterleitung auf unverschlüsselte URL: {final_url}")
+                return False
+            data = response.read(MAX_GET_PIP_BYTES + 1)
+        if len(data) > MAX_GET_PIP_BYTES:
+            reporter.warn(
+                f"get-pip.py ist unerwartet groß (>{MAX_GET_PIP_BYTES} Bytes) – abgebrochen"
+            )
+            return False
+        if GET_PIP_MARKER not in data.lower():
+            reporter.warn("get-pip.py hat unerwarteten Inhalt – abgebrochen")
+            return False
+        script.write_bytes(data)
     except Exception as exc:  # noqa: BLE001 - Netz/TLS/Proxy
         reporter.warn(f"get-pip.py nicht ladbar: {exc}")
-        shutil.rmtree(temp, ignore_errors=True)
+        reporter.info("Ohne Internet: sudo apt install python3.X-venv  (oder uv nutzen)")
         return False
     try:
         code, output = run_pip(
@@ -518,12 +564,12 @@ def create_venv(
             reporter.ok(f"{name}: pip nachgezogen")
             return python
         reporter.warn(f"{name} ohne pip bleibt unbrauchbar – wird neu angelegt")
-        shutil.rmtree(target, ignore_errors=True)
+        retire_directory(target, reporter)
     elif target.exists():
         # Abgebrochene Umgebung ohne Interpreter: neu aufbauen.
         reporter.warn(f"{name} existiert ohne Interpreter – wird neu angelegt")
         if not reporter.dry_run:
-            shutil.rmtree(target, ignore_errors=True)
+            retire_directory(target, reporter)
     reporter.info(f"lege {name} an (einmalig) …")
     if reporter.dry_run:
         reporter.info(f"würde {name} anlegen")
@@ -539,7 +585,7 @@ def create_venv(
     if result.returncode != 0 or not python.is_file():
         # Zweiter Versuch ohne pip: klappt auch ohne ensurepip (Debian/3.14).
         reporter.warn("Anlegen mit pip fehlgeschlagen – versuche es ohne pip")
-        shutil.rmtree(target, ignore_errors=True)
+        retire_directory(target, reporter)
         second = subprocess.run(
             [executable, "-m", "venv", "--without-pip", str(target)],
             capture_output=True,
@@ -588,6 +634,47 @@ def venv_works(executable: str) -> tuple[bool, str]:
         return True, ""
     finally:
         shutil.rmtree(temp, ignore_errors=True)
+
+
+def can_create_venv(executable: str) -> tuple[bool, str]:
+    """Kann dieser Interpreter eine Umgebung anlegen? (pip darf später kommen.)
+
+    ``--without-pip`` fragt ``ensurepip`` gar nicht ab – das klappt auch auf
+    Debian/Ubuntu ohne ``python3.X-venv``. pip wird danach per ``ensurepip``
+    oder ``get-pip.py`` nachgezogen.
+    """
+    import tempfile
+
+    temp = Path(tempfile.mkdtemp(prefix="smemo-venv-check-"))
+    try:
+        probe = venv_python(temp, "probe")
+        result = subprocess.run(
+            [executable, "-m", "venv", "--without-pip", str(temp / "probe")],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if result.returncode != 0 or not probe.is_file():
+            raw = (result.stderr or "") + (result.stdout or "")
+            return False, _venv_cause(raw) or "venv lässt sich nicht anlegen"
+        return True, ""
+    finally:
+        shutil.rmtree(temp, ignore_errors=True)
+
+
+def has_ensurepip(executable: str) -> bool:
+    """Ist ``ensurepip`` nutzbar (Debian braucht dafür ``python3.X-venv``)?"""
+    try:
+        result = subprocess.run(
+            [executable, "-m", "ensurepip", "--version"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
 
 
 def python_version(executable: str) -> tuple[int, int] | None:
@@ -668,11 +755,19 @@ def venv_python_for(reporter: Reporter, *, override: str = "") -> Path | None:
 
 
 def find_venv_python(reporter: Reporter, *, override: str = "") -> Path | None:
-    """Ersten Interpreter nehmen, der eine Umgebung mit pip anlegen kann."""
+    """Ersten Interpreter nehmen, der eine Umgebung anlegen kann.
+
+    Entscheidend ist **nur**, ob ``venv --without-pip`` funktioniert; ob pip
+    vorhanden ist, regelt ``create_venv`` (ensurepip bzw. get-pip.py). Genau daran
+    scheiterte es vorher: der Filter verlangte „venv mit pip" und blockierte
+    damit den eigenen Fallback.
+    """
     if override:
-        ok, detail = venv_works(override)
+        ok, detail = can_create_venv(override)
         if ok:
             reporter.ok(f"Python für die Umgebung: {override}")
+            if not has_ensurepip(override):
+                reporter.warn("ensurepip fehlt – pip wird über get-pip.py nachgezogen")
             return Path(override)
         reporter.fail(f"Python {override} kann keine Umgebung anlegen – {detail}")
         reporter.info(f"Hilfe: {venv_hint()}")
@@ -695,14 +790,16 @@ def find_venv_python(reporter: Reporter, *, override: str = "") -> Path | None:
                 "(Wheels fehlen oft)"
             )
             continue
-        ok, detail = venv_works(executable)
+        ok, detail = can_create_venv(executable)
         if ok:
             reporter.ok(f"Python für die Umgebung: {label}")
+            if not has_ensurepip(executable):
+                reporter.warn("ensurepip fehlt – pip wird über get-pip.py nachgezogen")
             return Path(executable)
         skipped.append(f"{label}: {detail}")
     # Notlösung: neuere Version, die aber grundsätzlich funktioniert.
     for executable in fallback:
-        ok, detail = venv_works(executable)
+        ok, detail = can_create_venv(executable)
         if ok:
             version = python_version(executable) or (0, 0)
             reporter.warn(
@@ -710,13 +807,18 @@ def find_venv_python(reporter: Reporter, *, override: str = "") -> Path | None:
                 f"{MAX_PYTHON[0]}.{MAX_PYTHON[1]} – Wheels können fehlen. "
                 f"Besser: python3.{MAX_PYTHON[1]} installieren."
             )
+            if not has_ensurepip(executable):
+                reporter.warn("ensurepip fehlt – pip wird über get-pip.py nachgezogen")
             return Path(executable)
         skipped.append(f"{executable}: {detail}")
-    reporter.fail("Kein Python gefunden, das eine Umgebung mit pip anlegen kann")
+    reporter.fail("Kein Python gefunden, der eine Umgebung anlegen kann")
     for line in skipped:
         reporter.info(line)
     reporter.info(f"Hilfe: {venv_hint()}")
-    reporter.info("Oder eine passende Version installieren, z. B. python3.12 + python3.12-venv")
+    reporter.info(
+        "Oder eine passende Version installieren (python3.12 + python3.12-venv) "
+        "bzw. 'uv' nutzen – das bringt seinen eigenen Python mit."
+    )
     return None
 
 
@@ -948,13 +1050,15 @@ def report_environment(root: Path, reporter: Reporter) -> bool:
     else:
         reporter.fail(f"Modul venv fehlt – {venv_hint()}")
         healthy = False
-    if info.get("ensurepip") == "ok":
-        reporter.info("Modul ensurepip vorhanden (pip in der Umgebung)")
-    else:
-        reporter.warn("Modul ensurepip fehlt – venv kann kein pip anlegen")
     chosen = venv_python_for(reporter)
     if chosen is None:
         healthy = False
+    elif has_ensurepip(str(chosen)):
+        reporter.ok("pip: ensurepip vorhanden")
+    elif ALLOW_GET_PIP:
+        reporter.warn("pip: ensurepip fehlt – wird über get-pip.py nachgezogen")
+    else:
+        reporter.warn("pip: ensurepip fehlt und get-pip.py ist abgeschaltet (--no-get-pip)")
     tkinter = info.get("tkinter", "fehlt")
     if tkinter == "ok":
         reporter.ok("Tkinter vorhanden (Aufnahme-Fenster)")
@@ -983,6 +1087,11 @@ def report_environment(root: Path, reporter: Reporter) -> bool:
     else:
         reporter.warn("Sprecher-Modelle fehlen – Schritt models ausführen")
     return healthy
+
+
+def running_as_root() -> bool:
+    """Läuft das Skript als root (nur Unix)?"""
+    return os.name != "nt" and hasattr(os, "geteuid") and os.geteuid() == 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1024,6 +1133,16 @@ def _main(argv: list[str] | None = None) -> int:
         default="",
         help="Interpreter für die Umgebungen (Standard: automatisch den besten wählen)",
     )
+    parser.add_argument(
+        "--no-get-pip",
+        action="store_true",
+        help="kein Download von get-pip.py (offline/air-gapped)",
+    )
+    parser.add_argument(
+        "--allow-root",
+        action="store_true",
+        help="Ausführung als root erlauben (standardmäßig abgelehnt)",
+    )
     args = parser.parse_args(argv)
 
     root = Path(args.root).expanduser().resolve() if args.root else repo_root()
@@ -1034,6 +1153,17 @@ def _main(argv: list[str] | None = None) -> int:
         print(f"Skript:  {Path(__file__).resolve()}")
         print(f"Python:  {sys.version.split()[0]} ({sys.executable})")
         return 0
+
+    # Nicht als root arbeiten: sonst gehören .venv*/Dateien root und spätere
+    # Läufe als normaler Benutzer scheitern.
+    if not args.allow_root and running_as_root():
+        reporter.fail("Nicht als root ausführen – die Dateien würden root gehören")
+        reporter.info("Ohne sudo starten (nur die Systempakete brauchen sudo)")
+        reporter.info("Wenn es sein muss: --allow-root")
+        return 2
+
+    global ALLOW_GET_PIP
+    ALLOW_GET_PIP = not args.no_get_pip
     skip = {name.strip() for name in args.skip.split(",") if name.strip()}
     unknown = skip - set(STEPS)
     if unknown:
@@ -1071,8 +1201,10 @@ def _main(argv: list[str] | None = None) -> int:
 
     reporter.head("Ergebnis")
     if reporter.failures:
-        for message in reporter.failures:
-            reporter.fail(message)
+        # Wichtig: hier NICHT reporter.fail() nutzen – das würde die Liste
+        # verlängern, über die gerade iteriert wird (Endlosschleife).
+        for message in list(reporter.failures):
+            reporter.info(f"[xx]   {message}")
         reporter.info("Einzelne Schritte lassen sich wiederholen: --skip …")
         return 1
     reporter.ok(

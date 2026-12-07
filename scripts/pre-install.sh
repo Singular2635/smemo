@@ -181,12 +181,13 @@ case "$PY_MINOR_VER" in
      warn "  Empfehlung: sudo apt install python3.12 python3.12-venv python3-tk" ;;
 esac
 
-# Das Modul 'venv' ist auch ohne 'ensurepip' importierbar (Debian!). Deshalb wird
-# die Erzeugung hier wirklich getestet.
+# Das Modul 'venv' ist auch ohne 'ensurepip' importierbar (Debian!). Getestet wird
+# deshalb die echte Erzeugung – aber OHNE pip: das klappt auch ohne
+# python3.X-venv. pip wird beim Projekt-Schritt über ensurepip/get-pip nachgezogen.
 verify_venv() {
   local tmp
   tmp="$(mktemp -d 2>/dev/null)" || return 1
-  if "$1" -m venv "$tmp/probe" >/dev/null 2>&1; then
+  if "$1" -m venv --without-pip "$tmp/probe" >/dev/null 2>&1; then
     rm -rf "$tmp"
     return 0
   fi
@@ -194,10 +195,16 @@ verify_venv() {
   return 1
 }
 
+has_ensurepip() {
+  "$1" -c 'import ensurepip' >/dev/null 2>&1 || return 1
+  "$1" -m ensurepip --version >/dev/null 2>&1 || return 1
+  return 0
+}
+
 if ! verify_venv "$PYTHON_BIN"; then
   PY_MINOR="$("$PYTHON_BIN" -c 'import sys; print(sys.version_info[1])' 2>/dev/null)"
   VENV_PKG="python3.${PY_MINOR}-venv"
-  warn "venv-Erzeugung schlägt fehl (Modul venv ist da, aber ensurepip fehlt)."
+  warn "venv lässt sich gar nicht anlegen (Paket python3-venv fehlt)."
   if [[ "$SKIP_SYSTEM" != "1" && -n "$PM" ]]; then
     say "Installiere venv-Paket nach (${VENV_PKG} / python3-venv) ..."
     case "$PM" in
@@ -217,6 +224,17 @@ Hilfe:
   say "venv: funktioniert jetzt"
 else
   say "venv: Erzeugung funktioniert"
+fi
+
+# ensurepip ist nur für pip nötig. Fehlt es, zieht preinstall.py pip über
+# get-pip.py nach (braucht Internet) – deshalb hier nur ein Hinweis, kein Abbruch.
+PY_MINOR="${PY_MINOR:-$("$PYTHON_BIN" -c 'import sys; print(sys.version_info[1])' 2>/dev/null)}"
+VENV_PKG="${VENV_PKG:-python3.${PY_MINOR}-venv}"
+if has_ensurepip "$PYTHON_BIN"; then
+  say "pip: ensurepip vorhanden"
+else
+  warn "ensurepip fehlt – pip wird beim Projekt-Schritt über get-pip.py nachgezogen"
+  warn "  offline? dann vorher: sudo apt install python3-venv ${VENV_PKG}"
 fi
 
 if "$PYTHON_BIN" -c 'import tkinter' >/dev/null 2>&1; then
