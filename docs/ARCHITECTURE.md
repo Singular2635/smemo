@@ -90,13 +90,26 @@ Beim Start markiert das Backend unterbrochene Jobs als `failed` (keine Zombie-Se
 
 1. **Segmentierung** mit `pyannote-segmentation-3.0` (sherpa-onnx, ONNX, öffentlich).
 2. **Clustering** über `3dspeaker`-ERes2Net-Embeddings (`FastClusteringConfig`).
-3. **Mapping auf Transkript**: Segment ↔ Turn mit maximaler zeitlicher Überlappung
-   (`pipeline/speakers.py`); kleine Lücken werden zusammengefasst.
-4. **Voice-Profile**: Für jeden Cluster wird aus den längsten Segmenten ein Embedding
-   berechnet (max. 3 × 6 s) und gegen gespeicherte Profile per Cosine-Similarity geprüft
-   (Schwelle `SMEMO_SPEAKER_MATCH_THRESHOLD`). Treffer → Name statt „Sprecher N“.
-5. **Enrollment**: Profil aus einer Audiodatei (`POST /api/profiles`) oder direkt aus einem
-   erkannten Sprecher (`POST /api/sessions/{id}/speakers/{cluster}/enroll`).
+3. **Gruppierung** (`pipeline/speaker_groups.py`): Cluster mit Cosine-Ähnlichkeit
+   ≥ `SMEMO_SPEAKER_MERGE_THRESHOLD` werden zu **einer Person** zusammengeführt –
+   auch über Spuren hinweg (z. B. gleiche Stimme in mehreren Abschnitten).
+   Die Mikrofon-Spur wird nie mit Remote-Spuren verschmolzen.
+4. **Glättung**: Cluster unter `SMEMO_MIN_SPEAKER_SEGMENT_MS` (Räuspern, einzelnes Wort)
+   werden dem zeitlich nächsten Sprecher derselben Spur zugeordnet. Gibt es in der
+   Spur keinen Vergleichssprecher, bleibt alles unverändert (kein Audio geht verloren).
+5. **Mapping auf Transkript**: Segment ↔ Turn mit maximaler zeitlicher Überlappung
+   (`pipeline/speakers.py`).
+6. **Voice-Profile**: Das gemittelte Gruppen-Embedding wird gegen gespeicherte Profile
+   geprüft (Cosine, `SMEMO_SPEAKER_MATCH_THRESHOLD`); Treffer → Name statt „Sprecher N“.
+7. **Manuelle Korrektur** (persistiert):
+   * `PATCH /api/sessions/{id}/speakers/{cluster_id}` → Name vergeben, optional
+     `remember=true` (legt/aktualisiert ein Stimmprofil an)
+   * `PATCH /api/sessions/{id}/segments/{segment_id}` → einzelnen Abschnitt einer
+     anderen Person zuordnen
+   * `POST /api/sessions/{id}/speakers/merge` → zwei Sprecher zu einer Person machen
+
+Alle Änderungen liegen in SQLite (Cluster-Zeilen je Spur, Segmente, Profile) und sind
+beim erneuten Öffnen der Session unverändert vorhanden.
 
 Ohne Modelle (`SMEMO_DIARIZATION_ENGINE=none`) oder bei nicht-sprachlichem Audio
 liefert die Pipeline weiterhin ein Transkript mit einem Sammel-Sprecher.

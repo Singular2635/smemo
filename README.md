@@ -32,6 +32,7 @@ gleichwertig möglich – die Schnittstelle ist nur `POST /api/capture/sessions/
 ## 2. Projektstruktur
 
 ```
+start.cmd / start.ps1 Ein-Klick-Start (Docker, .env, Modelle, Browser)
 backend/app/          FastAPI-App (API, UI, Pipeline, Engines, Exporte)
 backend/tests/        pytest-Suite mit Mock-Engines (ohne Modelle lauffähig)
 client/smemo_client/  nativer Aufnahme-Client (soundcard/WASAPI-Loopback)
@@ -43,6 +44,28 @@ docker-compose.yml    api + ollama
 ```
 
 ## 3. Schnellstart
+
+### Ein Klick / ohne Eingaben
+
+```powershell
+.\start.cmd          # Doppelklick im Explorer funktioniert ebenfalls
+# oder
+.\start.ps1          # ohne Browser: .\start.ps1 -NoBrowser
+```
+
+Das Skript erledigt alles selbst:
+
+1. prüft Docker (startet bei Bedarf Docker Desktop und wartet)
+2. legt `.env` an und erzeugt beim ersten Lauf einen **zufälligen API-Token**
+   (wird am Ende angezeigt und in `.env` gespeichert)
+3. baut das Image (cached) und startet `api` + `ollama`
+4. wartet auf `/api/health`
+5. lädt fehlende Modelle (sherpa-Sprechermodelle, Ollama-LLM)
+6. öffnet `http://127.0.0.1:8080`
+
+Optionen: `-NoBuild`, `-SkipModelPull`, `-SkipModelDownload`, `-NoBrowser`.
+
+### Manuell (Schritt für Schritt)
 
 ```powershell
 # 0) Konfiguration
@@ -99,6 +122,24 @@ $env:SMEMO_TOKEN = "<dein Token>"
 
 Getrennte Spuren sind qualitativ besser: Der lokale Sprecher ist eindeutig, das LLM
 bekommt saubere Turns. `mix` ist der bequeme Fallback.
+
+## 4b. Sprecher im UI prüfen und korrigieren
+
+Auf der Session-Seite gibt es pro Abschnitt:
+
+* **▶ abspielen** – spielt genau diesen Abschnitt (Start bis Ende) und markiert die Zeile
+* **Sprecher-Auswahl** – ordnet den Abschnitt einer anderen Person zu, falls die
+  Erkennung daneben lag (wird sofort in der DB gespeichert)
+* **Sprecher-Panel** – Name vergeben und mit **„Stimme merken“** als Stimmprofil
+  speichern: künftige Aufnahmen werden automatisch so benannt
+* **Zusammenführen** – zwei fälschlich getrennte Sprecher zu einer Person machen
+  (Segmente werden umgehängt, Embeddings gemittelt)
+
+Damit die Erkennung möglichst oft von allein passt, werden Cluster mit ähnlicher
+Stimme automatisch zusammengeführt (`SMEMO_SPEAKER_MERGE_THRESHOLD`, Default 0.72)
+und sehr kurze Cluster dem zeitlich nächsten Sprecher zugeschlagen
+(`SMEMO_MIN_SPEAKER_SEGMENT_MS`, Default 800 ms). Die Mikrofon-Spur wird dabei nie
+mit Remote-Spuren verschmolzen.
 
 ## 5. Verifikation (konkrete Tests)
 
@@ -170,6 +211,8 @@ Details: `docs/SECURITY.md`. Architektur: `docs/ARCHITECTURE.md`.
 | Diarization | `sherpa_onnx` | `SMEMO_DIARIZATION_ENGINE=none/sherpa_onnx/mock` |
 | Embedding-Modelle | `models/sherpa/{segmentation,embedding}` | `SMEMO_DIARIZATION_MODEL_DIR` |
 | LLM | `llama3.1:8b` | `SMEMO_OLLAMA_MODEL`, `SMEMO_OLLAMA_URL` |
+| Sprecher-Zusammenführung | automatisch (0.72) | `SMEMO_SPEAKER_MERGE_THRESHOLD` |
+| Kurze Cluster | 800 ms | `SMEMO_MIN_SPEAKER_SEGMENT_MS` |
 
 Ohne Diarization-Modelle läuft alles weiter: die Pipeline fällt auf einen Sprecher
 zurück (Status wird im UI angezeigt). `SMEMO_MOCK_PIPELINE=true` erzeugt Demo-Ergebnisse

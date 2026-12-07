@@ -12,7 +12,7 @@ from pathlib import Path
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-__version__ = "0.1.1"
+__version__ = "0.2.0"
 
 DEFAULT_AUDIO_EXTENSIONS: tuple[str, ...] = (
     "wav",
@@ -79,6 +79,12 @@ class Settings(BaseSettings):
     diarization_num_speakers: int = -1
     diarization_threshold: float = 0.5
     speaker_match_threshold: float = 0.62
+    # Cluster mit ähnlichen Embeddings werden zu einer Person zusammengeführt
+    # (gleiche Stimme in mehreren Abschnitten/Spuren -> ein Sprecher).
+    speaker_merge_threshold: float = 0.72
+    # Sehr kurze Cluster (Räuspern, einzelnes Wort) werden dem zeitlich nächsten
+    # Sprecher derselben Spur zugeschlagen.
+    min_speaker_segment_ms: int = 800
     owner_label: str = "Ich"
 
     # --- LLM ----------------------------------------------------------------

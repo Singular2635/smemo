@@ -8,13 +8,49 @@
   const player = document.getElementById("audio-player");
   let pollTimer = null;
   let promptsLoaded = false;
+  let playingUntil = null;
+  let playingRow = null;
 
   function seek(ms) {
     if (!player.src) return;
+    playingUntil = null;
     player.currentTime = Math.max(0, ms / 1000);
     player.play().catch(function () { /* Autoplay kann blockiert sein */ });
-    player.scrollIntoView({ behavior: "smooth", block: "center" });
   }
+
+  function playRange(startMs, endMs, row) {
+    if (!player.src) { S.toast("Keine Audiodatei vorhanden.", "error"); return; }
+    playingUntil = Math.max(startMs / 1000 + 0.2, endMs / 1000);
+    if (playingRow) playingRow.classList.remove("playing");
+    playingRow = row || null;
+    highlightPlaying();
+    player.currentTime = Math.max(0, startMs / 1000);
+    player.play().catch(function () { S.toast("Wiedergabe blockiert – bitte Player nutzen.", "error"); });
+  }
+
+  function highlightPlaying() {
+    document.querySelectorAll("#transcript .transcript-row").forEach(function (row) {
+      row.classList.toggle("playing", Boolean(playingUntil) && row === playingRow);
+    });
+    if (!playingUntil && playingRow) {
+      playingRow.classList.remove("playing");
+      playingRow = null;
+    }
+  }
+
+  player.addEventListener("timeupdate", function () {
+    if (playingUntil !== null && player.currentTime >= playingUntil) {
+      playingUntil = null;
+      player.pause();
+      highlightPlaying();
+    }
+  });
+  player.addEventListener("pause", function () {
+    if (playingUntil !== null) {
+      playingUntil = null;
+      highlightPlaying();
+    }
+  });
 
   function renderMeta(data) {
     const session = data.session;
@@ -47,41 +83,89 @@
     document.getElementById("segment-count").textContent = (data.segments || []).length + " Segmente";
   }
 
+  function speakerIndex(data) {
+    // Cluster werden je Person (cluster_key) gruppiert: eine Zeile pro Spur.
+    const byKey = new Map();
+    (data.clusters || []).forEach(function (cluster) {
+      const entry = byKey.get(cluster.cluster_key) || {
+        key: cluster.cluster_key,
+        label: cluster.label,
+        clusterId: cluster.id,
+        profileId: cluster.profile_id,
+        duration: 0,
+        segments: 0,
+        hasEmbedding: false,
+        tracks: 0,
+      };
+      entry.duration += cluster.duration_ms || 0;
+      entry.segments += cluster.segment_count || 0;
+      entry.tracks += 1;
+      entry.hasEmbedding = entry.hasEmbedding || Boolean(cluster.embedding_path);
+      byKey.set(cluster.cluster_key, entry);
+    });
+    return Array.from(byKey.values());
+  }
+
   function renderSpeakers(data) {
     const container = document.getElementById("speaker-list");
     container.replaceChildren();
-    const clusters = data.clusters || [];
-    if (!clusters.length) {
+    const speakers = speakerIndex(data);
+    if (!speakers.length) {
       container.appendChild(S.el("p", { class: "muted", text: "Keine Sprecher erkannt (Diarization inaktiv oder keine Profile)." }));
       return;
     }
-    clusters.forEach(function (cluster) {
-      const input = S.el("input", { type: "text", value: cluster.label || "", maxlength: "80" });
+    speakers.forEach(function (speaker) {
+      const input = S.el("input", { type: "text", value: speaker.label || "", maxlength: "80" });
+      const remember = S.el("input", { type: "checkbox" });
+      remember.checked = Boolean(speaker.hasEmbedding) || Boolean(speaker.profileId);
+
       const save = S.el("button", {
-        class: "button ghost", type: "button", text: "Umbenennen",
+        class: "button primary", type: "button", text: "Name speichern",
         onclick: async function () {
+          const name = input.value.trim();
+          if (!name) { S.toast("Bitte einen Namen eingeben.", "error"); return; }
           try {
-            await S.jsonPost("/api/sessions/" + sessionId + "/speakers/" + cluster.id,
-              { label: input.value.trim() || cluster.label }, "PATCH");
-            S.toast("Sprecher umbenannt.", "ok");
+            await S.jsonPost("/api/sessions/" + sessionId + "/speakers/" + speaker.clusterId,
+              { label: name, remember: remember.checked }, "PATCH");
+            S.toast(remember.checked
+              ? "Name gespeichert – Stimme wird künftig erkannt."
+              : "Name gespeichert.", "ok");
             load();
           } catch (error) { S.toast(error.message, "error"); }
         },
       });
-      const enroll = S.el("button", {
-        class: "button ghost", type: "button", text: "Als Profil speichern",
+
+      const others = speakers.filter(function (item) { return item.key !== speaker.key; });
+      const mergeSelect = S.el("select", { class: "speaker-select" });
+      others.forEach(function (other) {
+        mergeSelect.appendChild(S.el("option", { value: other.clusterId, text: "… " + other.label }));
+      });
+      const mergeButton = S.el("button", {
+        class: "button ghost", type: "button", text: "Zusammenführen",
+        disabled: others.length ? null : "disabled",
         onclick: async function () {
-          const name = window.prompt("Name für das Stimmprofil:", input.value || cluster.label || "Sprecher");
-          if (!name) return;
+          if (!mergeSelect.value) return;
           try {
-            await S.jsonPost("/api/sessions/" + sessionId + "/speakers/" + cluster.id + "/enroll", { name: name });
-            S.toast("Stimmprofil gespeichert.", "ok");
+            await S.jsonPost("/api/sessions/" + sessionId + "/speakers/merge",
+              { source_cluster_id: speaker.clusterId, target_cluster_id: mergeSelect.value });
+            S.toast("Sprecher zusammengeführt.", "ok");
+            load();
           } catch (error) { S.toast(error.message, "error"); }
         },
       });
+
       container.appendChild(S.el("div", { class: "speaker-card" },
-        input, save, enroll,
-        S.el("span", { class: "muted", text: S.formatDuration(cluster.duration_ms) + " · " + (cluster.segment_count || 0) + " Segmente" })
+        input,
+        S.el("label", { class: "inline-check" }, remember, S.el("span", { text: "Stimme merken" })),
+        save,
+        mergeSelect,
+        mergeButton,
+        S.el("span", {
+          class: "muted",
+          text: S.formatDuration(speaker.duration) + " · " + speaker.segments + " Segmente"
+            + (speaker.tracks > 1 ? " · " + speaker.tracks + " Spuren" : "")
+            + (speaker.profileId ? " · Profil verknüpft" : ""),
+        })
       ));
     });
   }
@@ -90,6 +174,7 @@
     const container = document.getElementById("transcript");
     container.replaceChildren();
     const segments = data.segments || [];
+    const speakers = speakerIndex(data);
     if (!segments.length) {
       container.appendChild(S.el("p", { class: "muted", text: "Noch kein Transkript vorhanden." }));
       return;
@@ -97,19 +182,50 @@
     segments.forEach(function (segment) {
       const row = S.el("div", {
         class: "transcript-row" + (segment.is_partial ? " partial" : ""),
-        role: "button",
-        tabindex: "0",
-      },
-        S.el("span", { class: "transcript-time", text: S.formatTimestamp(segment.start_ms) }),
-        S.el("span", { class: "transcript-speaker", text: segment.speaker_label || "…" }),
-        S.el("span", { class: "transcript-text", text: segment.text })
-      );
-      row.addEventListener("click", function () { seek(segment.start_ms); });
-      row.addEventListener("keydown", function (event) {
-        if (event.key === "Enter") seek(segment.start_ms);
+        dataset: { segmentId: String(segment.id) },
       });
+
+      // Abschnitt direkt abhören: springt zum Start und stoppt am Segmentende.
+      const playButton = S.el("button", {
+        class: "play-button", type: "button", title: "Abschnitt abspielen",
+        text: "▶",
+        onclick: function () { playRange(segment.start_ms, segment.end_ms, row); },
+      });
+
+      const time = S.el("button", {
+        class: "transcript-time", type: "button", title: "Ab hier abspielen",
+        text: S.formatTimestamp(segment.start_ms),
+        onclick: function () { seek(segment.start_ms); },
+      });
+
+      // Sprecher pro Abschnitt korrigieren (falls jemand anderes gesprochen hat).
+      const select = S.el("select", { class: "speaker-select", title: "Sprecher dieses Abschnitts" });
+      speakers.forEach(function (speaker) {
+        const option = S.el("option", { value: speaker.clusterId, text: speaker.label });
+        if (speaker.key === segment.speaker_key) option.selected = true;
+        select.appendChild(option);
+      });
+      if (!select.value) {
+        select.insertBefore(
+          S.el("option", { value: "", text: segment.speaker_label || "…" }),
+          select.firstChild
+        );
+        select.value = "";
+      }
+      select.addEventListener("change", async function () {
+        if (!select.value) return;
+        try {
+          await S.jsonPost("/api/sessions/" + sessionId + "/segments/" + segment.id,
+            { cluster_id: select.value }, "PATCH");
+          S.toast("Abschnitt neu zugeordnet.", "ok");
+          load();
+        } catch (error) { S.toast(error.message, "error"); }
+      });
+
+      row.append(playButton, time, select, S.el("span", { class: "transcript-text", text: segment.text }));
       container.appendChild(row);
     });
+    highlightPlaying();
   }
 
   function renderAnalyses(data) {
