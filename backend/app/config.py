@@ -101,6 +101,57 @@ def _empty_to_none(value: object) -> object:
     return value
 
 
+def _current_ids() -> tuple[str, str]:
+    """UID/GID des laufenden Prozesses (unter Windows nicht verfügbar)."""
+    getuid = getattr(os, "getuid", None)
+    getgid = getattr(os, "getgid", None)
+    uid = str(getuid()) if callable(getuid) else "?"
+    gid = str(getgid()) if callable(getgid) else "?"
+    return uid, gid
+
+
+def describe_directory_problem(directory: Path, exc: OSError) -> str:
+    """Aus einem Rechtefehler eine verständliche Anleitung machen.
+
+    Typischer Fall: ``./data`` ist ein Bind-Mount vom Host und gehört dem
+    Benutzer am Desktop, der Container läuft aber als UID 10001 – dann scheitert
+    ``mkdir`` mit „Permission denied“ und das Backend startet nicht.
+    """
+    uid, gid = _current_ids()
+    lines = [
+        "Smemo kann die Datenordner nicht anlegen – das Backend startet deshalb nicht.",
+        f"Ordner:  {directory}",
+        f"Fehler:  {exc.strerror or exc} (errno {exc.errno})",
+        f"Prozess: UID {uid}, GID {gid}",
+    ]
+    # Nächstes vorhandenes Verzeichnis zeigt, wem der Mount gehört.
+    probe = directory
+    for _ in range(6):
+        try:
+            info = probe.stat()
+        except OSError:
+            if probe.parent == probe:
+                break
+            probe = probe.parent
+            continue
+        lines.append(
+            f"Vorhanden: {probe} (UID {info.st_uid}, GID {info.st_gid}, "
+            f"Modus {oct(info.st_mode & 0o777)})"
+        )
+        break
+    lines.extend(
+        [
+            "",
+            "Lösung (empfohlen): Container mit dem Host-Benutzer starten –",
+            "  SMEMO_RUN_UID/SMEMO_RUN_GID in .env setzen (macht ./scripts/pre-install.sh",
+            "  automatisch) und danach:  docker compose up -d --force-recreate",
+            "Alternative: Ordner übereignen:",
+            "  sudo chown -R $(id -u):$(id -g) data models",
+        ]
+    )
+    return "\n".join(lines)
+
+
 class Settings(BaseSettings):
     """Laufzeitkonfiguration (einmal pro Prozess ausgewertet)."""
 
@@ -408,6 +459,12 @@ class Settings(BaseSettings):
         return resolve_config_file()
 
     def ensure_directories(self) -> None:
+        """Daten-/Modellordner anlegen – mit verständlicher Meldung bei Fehlern.
+
+        Die Ordner sind Bind-Mounts vom Host; der Container läuft als eigener
+        Benutzer. Ohne diesen Hinweis endet der Start nur mit einem Traceback
+        und „Permission denied“.
+        """
         for directory in (
             self.data_root,
             self.raw_dir,
@@ -417,7 +474,10 @@ class Settings(BaseSettings):
             self.tmp_dir,
             self.models_root,
         ):
-            directory.mkdir(parents=True, exist_ok=True)
+            try:
+                directory.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                raise RuntimeError(describe_directory_problem(directory, exc)) from exc
 
 
 @lru_cache(maxsize=1)

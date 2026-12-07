@@ -69,6 +69,45 @@ def test_env_is_not_overwritten_on_second_run(project: Path) -> None:
     assert (project / ".env").read_text(encoding="utf-8") == first
 
 
+def test_env_adds_container_user_ids(project: Path, monkeypatch) -> None:
+    """Container soll wie der Host-Benutzer schreiben (Bind-Mounts)."""
+    monkeypatch.setattr(preinstall, "runtime_ids", lambda: ("1000", "1001"))
+    preinstall.ensure_env(project, preinstall.Reporter())
+    text = (project / ".env").read_text(encoding="utf-8")
+    assert "SMEMO_RUN_UID=1000" in text
+    assert "SMEMO_RUN_GID=1001" in text
+
+
+def test_env_completes_ids_in_existing_file(project: Path, monkeypatch) -> None:
+    """Bestehende .env (alt) bekommt die Zeilen ergänzt, Token bleibt."""
+    (project / ".env").write_text("SMEMO_API_TOKEN=abc\nSMEMO_PORT=9000\n", encoding="utf-8")
+    monkeypatch.setattr(preinstall, "runtime_ids", lambda: ("7", "8"))
+    reporter = preinstall.Reporter()
+    preinstall.ensure_env(project, reporter)
+    text = (project / ".env").read_text(encoding="utf-8")
+    assert "SMEMO_API_TOKEN=abc" in text
+    assert "SMEMO_RUN_UID=7" in text and "SMEMO_RUN_GID=8" in text
+    assert not reporter.failures
+
+
+def test_env_keeps_existing_ids(project: Path, monkeypatch) -> None:
+    (project / ".env").write_text(
+        "SMEMO_API_TOKEN=abc\nSMEMO_RUN_UID=5\nSMEMO_RUN_GID=6\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(preinstall, "runtime_ids", lambda: ("1000", "1001"))
+    preinstall.ensure_env(project, preinstall.Reporter())
+    text = (project / ".env").read_text(encoding="utf-8")
+    assert "SMEMO_RUN_UID=5" in text and "SMEMO_RUN_GID=6" in text
+
+
+def test_linux_wrapper_fixes_data_ownership() -> None:
+    """Dateien aus alten Läufen (UID 10001) gehören danach dem Host-Benutzer."""
+    text = (REPO_ROOT / "scripts" / "pre-install.sh").read_text(encoding="utf-8")
+    assert "chown -R" in text
+    assert 'OWNER_UID="$(id -u "$SUDO_USER"' in text
+    assert "! -user" in text
+
+
 def test_env_fills_missing_token_in_existing_file(project: Path) -> None:
     (project / ".env").write_text("SMEMO_API_TOKEN=\nSMEMO_PORT=9000\n", encoding="utf-8")
     reporter = preinstall.Reporter()

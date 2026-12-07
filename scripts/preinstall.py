@@ -552,35 +552,66 @@ def docker_daemon_state() -> tuple[bool, str]:
 
 
 # -- Schritte ---------------------------------------------------------------
+def runtime_ids() -> tuple[str, str]:
+    """UID/GID des aufrufenden Benutzers (unter Windows leer)."""
+    getuid = getattr(os, "getuid", None)
+    getgid = getattr(os, "getgid", None)
+    if not callable(getuid) or not callable(getgid):
+        return "", ""
+    return str(getuid()), str(getgid())
+
+
 def ensure_env(root: Path, reporter: Reporter) -> None:
-    """``.env`` anlegen bzw. einen fehlenden Zugangs-Token ergänzen."""
+    """``.env`` anlegen bzw. fehlende Pflichtwerte ergänzen.
+
+    Ergänzt werden ein fehlender ``SMEMO_API_TOKEN`` (zufällig) und – unter
+    Linux/macOS – ``SMEMO_RUN_UID``/``SMEMO_RUN_GID``. Letztere sorgen dafür,
+    dass der Container als derselbe Benutzer läuft wie der Host und die
+    Bind-Mounts ``./data``/``./models`` beschreiben darf.
+    """
     example = root / ".env.example"
     target = root / ".env"
     if not example.is_file():
         reporter.fail(f".env.example fehlt in {root}")
         return
     token = secrets.token_urlsafe(32)
+    uid, gid = runtime_ids()
 
-    def fill(text: str) -> tuple[str, bool]:
+    def wanted() -> dict[str, str]:
+        values = {"SMEMO_API_TOKEN": token}
+        if uid:
+            values["SMEMO_RUN_UID"] = uid
+            values["SMEMO_RUN_GID"] = gid
+        return values
+
+    def fill(text: str) -> tuple[str, list[str]]:
         lines = text.splitlines()
-        changed = False
+        changed: list[str] = []
+        values = wanted()
+        present = {line.split("=", 1)[0].strip() for line in lines if "=" in line}
         for index, line in enumerate(lines):
-            if line.startswith("SMEMO_API_TOKEN=") and not line.split("=", 1)[1].strip():
-                lines[index] = f"SMEMO_API_TOKEN={token}"
-                changed = True
-                break
+            if "=" not in line:
+                continue
+            key = line.split("=", 1)[0].strip()
+            if key in values and not line.split("=", 1)[1].strip():
+                lines[index] = f"{key}={values[key]}"
+                changed.append(key)
+        for key, value in values.items():
+            if key not in present:
+                lines.append(f"{key}={value}")
+                changed.append(key)
         return "\n".join(lines) + "\n", changed
 
     if target.is_file():
         text, changed = fill(target.read_text(encoding="utf-8-sig"))
         if not changed:
-            reporter.skip(".env ist vorhanden (Zugangs-Token gesetzt)")
+            reporter.skip(".env ist vorhanden (Token und Container-Benutzer gesetzt)")
             return
         if reporter.dry_run:
-            reporter.info("würde SMEMO_API_TOKEN in .env eintragen")
+            reporter.info("würde in .env ergänzen: " + ", ".join(changed))
             return
         target.write_text(text, encoding="utf-8")
-        reporter.ok("SMEMO_API_TOKEN in vorhandener .env ergänzt")
+        reporter.ok(".env ergänzt: " + ", ".join(changed))
         return
 
     text, _ = fill(example.read_text(encoding="utf-8-sig"))

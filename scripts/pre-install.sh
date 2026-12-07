@@ -96,6 +96,15 @@ detect_pm() {
 SUDO=""
 if [[ "$(id -u)" != "0" ]] && command -v sudo >/dev/null 2>&1; then SUDO="sudo"; fi
 
+# Ziel-Benutzer für Dateirechte: bei "sudo ./scripts/pre-install.sh" ist das der
+# aufrufende Benutzer (SUDO_USER), nicht root.
+OWNER_UID="$(id -u)"
+OWNER_GID="$(id -g)"
+if [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != "root" ]]; then
+  OWNER_UID="$(id -u "$SUDO_USER" 2>/dev/null || echo "$OWNER_UID")"
+  OWNER_GID="$(id -g "$SUDO_USER" 2>/dev/null || echo "$OWNER_GID")"
+fi
+
 install_packages() {
   local build_pkgs=""
   if [[ "$NO_BUILD_TOOLS" != "1" ]]; then
@@ -173,6 +182,23 @@ else
   # check = Ist-Zustand, fix = Gruppe/Socket-Rechte einrichten und verifizieren
   bash "$ACCESS_SCRIPT" check || true
   run bash "$ACCESS_SCRIPT" fix || warn "Docker-Zugriff konnte nicht automatisch eingerichtet werden"
+fi
+
+# Bind-Mounts ./data und ./models: Der Container läuft mit deiner UID/GID
+# (SMEMO_RUN_UID/SMEMO_RUN_GID in .env). Dateien aus früheren Läufen können dem
+# Image-Benutzer 10001 gehören – dann scheitert der Start mit „Permission denied“.
+if [[ "$(uname -s)" == "Linux" && "$DRY_RUN" != "1" ]]; then
+  for folder in data models; do
+    [[ -d "$folder" ]] || continue
+    if [[ -n "$(find "$folder" ! -user "$OWNER_UID" -print -quit 2>/dev/null)" ]]; then
+      warn "$folder enthält Dateien eines anderen Benutzers – übernehme sie auf $OWNER_UID:$OWNER_GID"
+      if run $SUDO chown -R "$OWNER_UID:$OWNER_GID" "$folder"; then
+        say "  Rechte angepasst: $folder"
+      else
+        warn "  chown fehlgeschlagen – bitte manuell: sudo chown -R $OWNER_UID:$OWNER_GID $folder"
+      fi
+    fi
+  done
 fi
 
 # PyPI erreichbar? Sonst scheitert gleich die Client-Installation.

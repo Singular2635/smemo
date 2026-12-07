@@ -38,6 +38,10 @@ services:
       context: ./backend
       dockerfile: Dockerfile
     container_name: smemo-api
+    # Container läuft mit dem Host-Benutzer, damit ./data und ./models (Bind-Mounts)
+    # beschreibbar sind. SMEMO_RUN_UID/SMEMO_RUN_GID setzt ./scripts/pre-install.sh
+    # in die .env; ohne Werte bleibt der Image-Benutzer 10001 aktiv.
+    user: "${SMEMO_RUN_UID:-10001}:${SMEMO_RUN_GID:-10001}"
     # Startet der Container nicht (z. B. fehlendes Pre-Secret), bleibt er sichtbar
     # gestoppt statt in einer Neustart-Schleife zu hängen.
     restart: on-failure:3

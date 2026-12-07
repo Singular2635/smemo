@@ -15,6 +15,10 @@ name: smemo-server
 
 services:
   api:
+    # Appliance: benannte Volumes gehören dem Image-Benutzer (10001). Hier bewusst
+    # fest, damit ein SMEMO_RUN_UID aus der .env (lokale Installation) nicht
+    # greift – sonst dürfte der Container seine eigenen Volumes nicht beschreiben.
+    user: "10001:10001"
     volumes:
       - data:/data
       - models:/models
