@@ -102,9 +102,12 @@ def test_client_install_uses_venv_and_extras(project: Path, monkeypatch: pytest.
         "create_venv",
         lambda root, name, reporter: created.append(name) or fake_python,
     )
-    monkeypatch.setattr(
-        preinstall, "run", lambda command, reporter, cwd=None: commands.append(list(command)) or 0
-    )
+
+    def fake_run_pip(command, reporter, *, root, log_name):
+        commands.append(list(command))
+        return 0, ""
+
+    monkeypatch.setattr(preinstall, "run_pip", fake_run_pip)
     reporter = preinstall.Reporter()
     preinstall.ensure_client(project, reporter)
     assert not reporter.failures
@@ -251,3 +254,57 @@ def test_check_reports_broken_venv(
     reporter = preinstall.Reporter()
     assert preinstall.report_environment(project, reporter) is False
     assert "venv-Erzeugung schlägt fehl" in capsys.readouterr().out
+
+
+# -- pip-Fehler verständlich melden ------------------------------------------
+def test_pip_hint_matches_common_causes() -> None:
+    assert "build-essential" in preinstall.pip_hint("error: command 'gcc' failed")
+    assert "Proxy" in preinstall.pip_hint("HTTPSConnectionPool: Connection refused")
+    assert "DNS" in preinstall.pip_hint("Temporary failure in name resolution")
+    assert "Python 3.12" in preinstall.pip_hint("ERROR: No matching distribution found for numpy")
+    assert "Protokoll" in preinstall.pip_hint("irgendein anderer Fehler")
+
+
+def test_run_pip_writes_log_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        preinstall.subprocess,
+        "run",
+        lambda *a, **k: SimpleNamespace(returncode=1, stdout="", stderr="ERROR: kaputt"),
+    )
+    reporter = preinstall.Reporter()
+    code, output = preinstall.run_pip(
+        ["pip"], reporter, root=tmp_path, log_name="pip-client.log"
+    )
+    assert code == 1 and "kaputt" in output
+    assert (tmp_path / "pip-client.log").read_text(encoding="utf-8") == "ERROR: kaputt"
+
+
+def test_client_install_failure_shows_hint(
+    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake_python = project / ".venv-client" / "bin" / "python"
+    monkeypatch.setattr(preinstall, "create_venv", lambda root, name, reporter: fake_python)
+    calls = {"count": 0}
+
+    def fake_run_pip(command, reporter, *, root, log_name):
+        calls["count"] += 1
+        if calls["count"] == 1:  # pip-Upgrade
+            return 0, ""
+        return 1, "error: command 'gcc' failed: No such file or directory"
+
+    monkeypatch.setattr(preinstall, "run_pip", fake_run_pip)
+    reporter = preinstall.Reporter()
+    preinstall.ensure_client(project, reporter)
+    assert any("konnte nicht installiert werden" in item for item in reporter.failures)
+    assert "build-essential" in capsys.readouterr().out
+
+
+def test_pip_index_args() -> None:
+    assert preinstall.pip_index_args("") == []
+    assert preinstall.pip_index_args("  ") == []
+    assert preinstall.pip_index_args(" https://pypi.local/simple ") == [
+        "--index-url",
+        "https://pypi.local/simple",
+    ]

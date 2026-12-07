@@ -321,6 +321,21 @@ Einzeln wiederholbar: `python3 scripts/preinstall.py --skip models` usw.
 Nach der Docker-Installation einmal **neu anmelden** (Gruppe `docker`) oder
 `sudo docker …` verwenden.
 
+#### Wenn die Vorinstallation scheitert
+
+Meldungen enthalten jetzt die **Originalausgabe** des Systems und einen passenden Hinweis:
+
+| Meldung | Ursache / Lösung |
+|---|---|
+| `… konnte nicht angelegt werden – … ensurepip is not available` | `sudo apt install python3-venv python3.12-venv` (Version aus `python3 -V`); halb angelegte Umgebung wird automatisch aufgeräumt |
+| `Aufnahme-Client konnte nicht installiert werden – … Failed building wheel` | Compiler/Header fehlen: `sudo apt install build-essential python3-dev` |
+| `… No matching distribution found` | Paket existiert nicht für diese Python-Version → Python 3.12 verwenden |
+| `… Connection refused` / `name resolution` | Internet/Proxy: `HTTPS_PROXY` setzen oder `--pip-index https://…/simple` |
+| etwas anderes | vollständiges pip-Protokoll liegt als `pip-client.log` im Projektordner |
+
+Nur den Projekt-Teil wiederholen: `./scripts/pre-install.sh --skip-system`
+(bzw. `python3 scripts/preinstall.py --skip models,whisper`).
+
 ### Manuell (Schritt für Schritt)
 
 ```powershell

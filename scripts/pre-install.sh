@@ -16,6 +16,7 @@ ROOT="$PWD"
 ASSUME_YES=0
 SKIP_SYSTEM=0
 DRY_RUN=0
+NO_BUILD_TOOLS=0
 RUNTIME="auto"       # auto | docker | podman | none
 EXTRA=""             # Weitergabe an preinstall.py
 
@@ -28,6 +29,7 @@ while [[ $# -gt 0 ]]; do
     -y|--yes) ASSUME_YES=1; shift ;;
     --skip-system) SKIP_SYSTEM=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
+    --no-build-tools) NO_BUILD_TOOLS=1; shift ;;
     --runtime) RUNTIME="${2:?--runtime braucht einen Wert}"; shift 2 ;;
     --check) SKIP_SYSTEM=1; EXTRA="$EXTRA --check"; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -77,15 +79,25 @@ SUDO=""
 if [[ "$(id -u)" != "0" ]] && command -v sudo >/dev/null 2>&1; then SUDO="sudo"; fi
 
 install_packages() {
+  local build_pkgs=""
+  if [[ "$NO_BUILD_TOOLS" != "1" ]]; then
+    case "$PM" in
+      apt) build_pkgs="python3-dev build-essential" ;;
+      dnf|yum|zypper) build_pkgs="gcc python3-devel" ;;
+      pacman) build_pkgs="base-devel" ;;
+    esac
+  fi
   case "$PM" in
     apt)
       run $SUDO apt-get update -y
-      run $SUDO apt-get install -y --no-install-recommends python3 python3-venv python3-pip python3-tk ffmpeg ca-certificates curl
+      # build-essential/python3-dev nur, falls ein Paket ohne Wheel gebaut werden muss.
+      # shellcheck disable=SC2086
+      run $SUDO apt-get install -y --no-install-recommends python3 python3-venv python3-pip python3-tk ffmpeg ca-certificates curl $build_pkgs
       ;;
-    dnf)  run $SUDO dnf install -y python3 python3-pip python3-tkinter ffmpeg ca-certificates curl ;;
-    yum)  run $SUDO yum install -y python3 python3-pip python3-tkinter ffmpeg ca-certificates curl ;;
-    pacman) run $SUDO pacman -S --needed --noconfirm python tk ffmpeg ca-certificates curl ;;
-    zypper) run $SUDO zypper --non-interactive install python3 python3-tk ffmpeg ca-certificates curl ;;
+    dnf)  run $SUDO dnf install -y python3 python3-pip python3-tkinter ffmpeg ca-certificates curl $build_pkgs ;;
+    yum)  run $SUDO yum install -y python3 python3-pip python3-tkinter ffmpeg ca-certificates curl $build_pkgs ;;
+    pacman) run $SUDO pacman -S --needed --noconfirm python tk ffmpeg ca-certificates curl $build_pkgs ;;
+    zypper) run $SUDO zypper --non-interactive install python3 python3-tk ffmpeg ca-certificates curl $build_pkgs ;;
     brew) run brew install python@3.12 ffmpeg ;;
     *) die "Kein bekannter Paketmanager gefunden. Bitte python3, python3-venv, python3-tk, ffmpeg und Docker manuell installieren." ;;
   esac
@@ -131,6 +143,31 @@ if [[ "$(uname -s)" == "Linux" && "$SKIP_SYSTEM" != "1" ]]; then
   if [[ -n "$SUDO" ]] && command -v usermod >/dev/null 2>&1; then
     run $SUDO usermod -aG docker "$USER" 2>/dev/null || warn "usermod -aG docker fehlgeschlagen"
   fi
+fi
+
+if command -v docker >/dev/null 2>&1; then
+  say "Docker: $(docker --version 2>/dev/null || echo 'vorhanden')"
+  if ! docker info >/dev/null 2>&1; then
+    warn "Docker-Daemon nicht erreichbar – evtl. neu anmelden (Gruppe 'docker') oder Dienst starten"
+  fi
+elif command -v podman >/dev/null 2>&1; then
+  say "Podman: $(podman --version 2>/dev/null)"
+else
+  warn "Weder docker noch podman gefunden – Backend kann nur lokal laufen"
+fi
+
+# PyPI erreichbar? Sonst scheitert gleich die Client-Installation.
+if command -v curl >/dev/null 2>&1; then
+  if curl -fsS --max-time 8 -o /dev/null https://pypi.org/simple/ 2>/dev/null; then
+    say "PyPI: erreichbar"
+  else
+    warn "PyPI nicht erreichbar – Proxy/Internet prüfen (HTTPS_PROXY) oder anderen Index nutzen:"
+    warn "  ./scripts/pre-install.sh --pip-index https://pypi.local/simple"
+  fi
+fi
+if [[ -n "${PIP_INDEX_URL:-}" ]]; then
+  say "pip-Index aus PIP_INDEX_URL: $PIP_INDEX_URL"
+  EXTRA="$EXTRA --pip-index $PIP_INDEX_URL"
 fi
 
 head "Python und Tkinter prüfen"

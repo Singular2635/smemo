@@ -88,6 +88,79 @@ def venv_hint() -> str:
     return "Paket mit dem venv-Modul installieren (z. B. python3-venv)"
 
 
+# Reihenfolge zählt: erster Treffer gewinnt.
+PIP_HINTS: tuple[tuple[str, str], ...] = (
+    (
+        "no matching distribution",
+        "Kein passendes Paket für dieses Python/System – hilft oft: Python 3.12 nutzen "
+        "oder --only-binary :all: prüfen",
+    ),
+    (
+        "failed building wheel",
+        "Compiler/Header fehlen: sudo apt install build-essential python3-dev "
+        "(Fedora: gcc python3-devel)",
+    ),
+    ("error: command 'gcc'", "Compiler fehlt: sudo apt install build-essential python3-dev"),
+    (
+        "externally-managed-environment",
+        "System-Python ist geschützt – die Installation muss in .venv-client erfolgen "
+        "(genau das macht dieses Skript)",
+    ),
+    (
+        "temporary failure in name resolution",
+        "Kein DNS/Internet – Netzwerk oder Proxy prüfen (HTTPS_PROXY/NO_PROXY)",
+    ),
+    ("connection", "PyPI nicht erreichbar – Internet/Proxy prüfen (HTTPS_PROXY)"),
+    ("read timed out", "Zeitüberschreitung bei PyPI – erneut ausführen"),
+    ("certificate", "TLS-Problem (Proxy-Zertifikat) – PIP_CERT/REQUESTS_CA_BUNDLE setzen"),
+    ("permission denied", "Schreibrechte im Projektordner prüfen (kein sudo für venv nutzen)"),
+    ("no space left", "Kein Speicherplatz mehr auf dem Datenträger"),
+)
+
+
+def pip_hint(output: str) -> str:
+    """Passenden Hinweis zu einer pip-Fehlerausgabe wählen."""
+    lowered = (output or "").lower()
+    for needle, hint in PIP_HINTS:
+        if needle in lowered:
+            return hint
+    return "pip-Ausgabe oben prüfen; vollständiges Protokoll steht im Projektordner"
+
+
+def run_pip(
+    command: list[str],
+    reporter: Reporter,
+    *,
+    root: Path,
+    log_name: str,
+) -> tuple[int, str]:
+    """pip ausführen, Ausgabe zeigen und bei Fehlern mitschreiben."""
+    shown = " ".join(str(part) for part in command)
+    reporter.info(f"$ {shown}")
+    if reporter.dry_run:
+        return 0, ""
+    result = subprocess.run(
+        [str(part) for part in command], capture_output=True, text=True, check=False
+    )
+    output = (result.stdout or "") + (result.stderr or "")
+    for line in output.strip().splitlines()[-15:]:
+        if line.strip():
+            reporter.info(line.rstrip())
+    if result.returncode != 0:
+        try:
+            (root / log_name).write_text(output, encoding="utf-8")
+            reporter.info(f"vollständiges Protokoll: {root / log_name}")
+        except OSError:
+            pass
+    return result.returncode, output
+
+
+def pip_index_args(index_url: str) -> list[str]:
+    """Eigener Paketindex (Firmennetz/Proxy) für pip."""
+    url = (index_url or "").strip()
+    return ["--index-url", url] if url else []
+
+
 class Reporter:
     """Ausgabe mit Präfixen; sammelt Fehler für den Rückgabecode."""
 
@@ -306,7 +379,13 @@ def venv_creation_works() -> tuple[bool, str]:
         shutil.rmtree(temp, ignore_errors=True)
 
 
-def ensure_client(root: Path, reporter: Reporter, *, extras: str = CLIENT_EXTRAS) -> None:
+def ensure_client(
+    root: Path,
+    reporter: Reporter,
+    *,
+    extras: str = CLIENT_EXTRAS,
+    index_url: str = "",
+) -> None:
     """Aufnahme-Client in ``.venv-client`` installieren."""
     source = root / "client"
     if not (source / "pyproject.toml").is_file():
@@ -315,10 +394,17 @@ def ensure_client(root: Path, reporter: Reporter, *, extras: str = CLIENT_EXTRAS
     python = create_venv(root, CLIENT_VENV, reporter)
     if python is None:
         return
-    if run([str(python), "-m", "pip", "install", "--upgrade", "--quiet", "pip"], reporter):
+    index = pip_index_args(index_url)
+    code, _ = run_pip(
+        [str(python), "-m", "pip", "install", "--upgrade", "--quiet", "pip", *index],
+        reporter,
+        root=root,
+        log_name="pip-client.log",
+    )
+    if code:
         reporter.warn("pip konnte nicht aktualisiert werden – fahre fort")
     spec = f"{source}[{extras}]" if extras else str(source)
-    code = run(
+    code, output = run_pip(
         [
             str(python),
             "-m",
@@ -326,18 +412,22 @@ def ensure_client(root: Path, reporter: Reporter, *, extras: str = CLIENT_EXTRAS
             "install",
             "--upgrade",
             "--disable-pip-version-check",
+            *index,
             "-e",
             spec,
         ],
         reporter,
+        root=root,
+        log_name="pip-client.log",
     )
     if code != 0:
         reporter.fail("Aufnahme-Client konnte nicht installiert werden")
+        reporter.info(f"Hilfe: {pip_hint(output)}")
         return
     reporter.ok(f"Aufnahme-Client bereit: {python}")
 
 
-def ensure_backend(root: Path, reporter: Reporter) -> None:
+def ensure_backend(root: Path, reporter: Reporter, *, index_url: str = "") -> None:
     """Backend-Abhängigkeiten in ``.venv`` (nur für lokale Entwicklung)."""
     requirements = root / "backend" / "requirements.txt"
     if not requirements.is_file():
@@ -346,10 +436,35 @@ def ensure_backend(root: Path, reporter: Reporter) -> None:
     python = create_venv(root, BACKEND_VENV, reporter)
     if python is None:
         return
-    if run([str(python), "-m", "pip", "install", "--upgrade", "--quiet", "pip"], reporter):
+    index = pip_index_args(index_url)
+    code, _ = run_pip(
+        [
+            str(python),
+            "-m",
+            "pip",
+            "install",
+            "--upgrade",
+            "--quiet",
+            "pip",
+            "setuptools",
+            "wheel",
+            *index,
+        ],
+        reporter,
+        root=root,
+        log_name="pip-backend.log",
+    )
+    if code:
         reporter.warn("pip konnte nicht aktualisiert werden – fahre fort")
-    if run([str(python), "-m", "pip", "install", "-r", str(requirements)], reporter):
+    code, output = run_pip(
+        [str(python), "-m", "pip", "install", "--disable-pip-version-check", *index, "-r", str(requirements)],
+        reporter,
+        root=root,
+        log_name="pip-backend.log",
+    )
+    if code != 0:
         reporter.fail("Backend-Abhängigkeiten konnten nicht installiert werden")
+        reporter.info(f"Hilfe: {pip_hint(output)}")
         return
     reporter.ok(f"Backend-Umgebung bereit: {python}")
 
@@ -498,6 +613,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--with-docker", action="store_true", help="Container-Image bauen")
     parser.add_argument("--with-llm", action="store_true", help=f"{LLM_MODEL} nach Ollama laden")
     parser.add_argument("--client-extras", default=CLIENT_EXTRAS, help="Extras des Clients")
+    parser.add_argument(
+        "--pip-index",
+        default="",
+        help="eigener Paketindex/Proxy für pip (z. B. https://pypi.local/simple)",
+    )
     args = parser.parse_args(argv)
 
     root = Path(args.root).expanduser().resolve() if args.root else repo_root()
@@ -518,13 +638,13 @@ def main(argv: list[str] | None = None) -> int:
     if "dirs" not in skip:
         ensure_dirs(root, reporter)
     if "client" not in skip:
-        ensure_client(root, reporter, extras=args.client_extras)
+        ensure_client(root, reporter, extras=args.client_extras, index_url=args.pip_index)
     if "models" not in skip:
         fetch_speaker_models(root, reporter)
     if "whisper" not in skip:
         fetch_whisper(root, reporter)
     if args.with_backend and "backend" not in skip:
-        ensure_backend(root, reporter)
+        ensure_backend(root, reporter, index_url=args.pip_index)
     if args.with_docker and "docker" not in skip:
         build_images(root, reporter, runtime)
     if args.with_llm and "llm" not in skip:
