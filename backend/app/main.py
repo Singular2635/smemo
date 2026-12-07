@@ -1,0 +1,202 @@
+"""FastAPI-Anwendung: Wiring, Security-Header, Maintenance, UI.
+
+Start (lokal):   ``uvicorn app.main:create_app --factory --app-dir backend --host 127.0.0.1 --port 8080``
+Start (Docker):  siehe ``Dockerfile`` / ``docker-compose.yml``
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
+from pathlib import Path
+
+from fastapi import Depends, FastAPI, Request
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+
+from .api import routes_analysis, routes_capture, routes_profiles, routes_sessions
+from .api import routes_system, routes_ui
+from .api.deps import AppContext
+from .config import Settings, __version__ as app_version, get_settings
+from .db import Database
+from .engines import build_engines
+from .llm import build_llm
+from .pipeline import AnalysisService, LiveTranscriber, PipelineRunner
+from .security import require_token
+from .storage import Storage
+from .utils import utcnow
+
+logger = logging.getLogger("smemo")
+
+BASE_DIR = Path(__file__).parent
+TEMPLATES_DIR = BASE_DIR / "templates"
+STATIC_DIR = BASE_DIR / "static"
+
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Cross-Origin-Opener-Policy": "same-origin",
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+    "Content-Security-Policy": (
+        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+        "media-src 'self'; connect-src 'self'; font-src 'self'; base-uri 'none'; "
+        "form-action 'self'; frame-ancestors 'none'"
+    ),
+}
+
+
+def _configure_logging(level: str) -> None:
+    logging.basicConfig(
+        level=getattr(logging, level.upper(), logging.INFO),
+        format="%(asctime)s %(levelname)-8s %(name)s: %(message)s",
+    )
+
+
+def _recover_interrupted_sessions(db: Database) -> None:
+    """Nach einem Neustart hängen gebliebene Jobs sichtbar als Fehler markieren."""
+    rows = db.query(
+        "SELECT id FROM sessions WHERE status IN "
+        "('queued','preparing','transcribing','diarizing','analyzing')"
+    )
+    for row in rows:
+        db.execute(
+            "UPDATE sessions SET status = 'failed', stage_message = '', error = ?, updated_at = ? "
+            "WHERE id = ?",
+            (
+                "Verarbeitung durch Serverneustart unterbrochen – "
+                "bitte 'Neu verarbeiten' auslösen.",
+                utcnow().isoformat(timespec="seconds"),
+                row["id"],
+            ),
+        )
+
+
+def _cleanup_once(context: AppContext) -> None:
+    """Abgelaufene Capture-Sessions und temporäre Dateien aufräumen."""
+    from . import repository as repo
+
+    settings = context.settings
+    now = utcnow()
+    cutoff = now - timedelta(minutes=settings.capture_session_ttl_minutes)
+    for row in context.db.query("SELECT id, created_at FROM sessions WHERE status = 'capturing'"):
+        try:
+            created_at = datetime.fromisoformat(str(row["created_at"]).replace("Z", "+00:00"))
+        except (ValueError, AttributeError):
+            created_at = now
+        if created_at < cutoff:
+            repo.update_session(
+                context.db,
+                row["id"],
+                status="failed",
+                stage_message="",
+                error=(
+                    "Aufnahme abgebrochen: keine Chunks mehr empfangen "
+                    f"(TTL {settings.capture_session_ttl_minutes} min)."
+                ),
+            )
+            repo.add_event(
+                context.db, row["id"], "Capture-Session wegen Timeout beendet.", "warning"
+            )
+
+    tmp_cutoff = (now - timedelta(minutes=settings.temp_ttl_minutes)).timestamp()
+    for path in context.storage.tmp_dir.glob("*"):
+        try:
+            if path.is_file() and path.stat().st_mtime < tmp_cutoff:
+                path.unlink(missing_ok=True)
+        except OSError:
+            continue
+
+
+async def _maintenance_loop(context: AppContext, interval_seconds: float = 300.0) -> None:
+    while True:
+        try:
+            await asyncio.sleep(interval_seconds)
+            await asyncio.to_thread(_cleanup_once, context)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - Wartung darf nie den Server beenden
+            logger.exception("Wartungsdurchlauf fehlgeschlagen")
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    settings = settings or get_settings()
+    _configure_logging(settings.log_level)
+    settings.ensure_directories()
+
+    database = Database(settings.db_path)
+    database.init_schema()
+    storage = Storage(settings)
+    engines = build_engines(settings)
+    llm = build_llm(settings)
+    analysis = AnalysisService(settings, database, llm)
+    runner = PipelineRunner(settings, storage, database, engines, analysis)
+    live = LiveTranscriber(settings, storage, database, engines)
+    context = AppContext(
+        settings=settings,
+        storage=storage,
+        db=database,
+        engines=engines,
+        llm=llm,
+        analysis=analysis,
+        runner=runner,
+        live=live,
+    )
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        maintenance = asyncio.create_task(_maintenance_loop(context))
+        logger.info(
+            "Smemo %s bereit (data=%s, stt=%s, diarization=%s, llm=%s)",
+            app_version,
+            settings.data_root,
+            engines.stt.name,
+            engines.diarization.name,
+            llm.name,
+        )
+        try:
+            yield
+        finally:
+            maintenance.cancel()
+            try:
+                await maintenance
+            except asyncio.CancelledError:
+                pass
+            await llm.aclose()
+
+    app = FastAPI(
+        title="Smemo",
+        version=app_version,
+        description="Lokale Audio-Transkription, Sprechererkennung und LLM-Auswertung.",
+        lifespan=lifespan,
+        docs_url="/api/docs" if settings.enable_docs else None,
+        redoc_url=None,
+        openapi_url="/api/openapi.json" if settings.enable_docs else None,
+    )
+    app.state.settings = settings
+    app.state.context = context
+    app.state.templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
+
+    @app.middleware("http")
+    async def add_security_headers(request: Request, call_next):
+        response = await call_next(request)
+        for header, value in SECURITY_HEADERS.items():
+            response.headers.setdefault(header, value)
+        return response
+
+    protected = [Depends(require_token)]
+    app.include_router(routes_system.public_router)
+    app.include_router(routes_sessions.router, dependencies=protected)
+    app.include_router(routes_capture.router, dependencies=protected)
+    app.include_router(routes_analysis.router, dependencies=protected)
+    app.include_router(routes_profiles.router, dependencies=protected)
+    app.include_router(routes_system.router, dependencies=protected)
+    app.include_router(routes_ui.router)
+
+    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    _recover_interrupted_sessions(database)
+    return app
+

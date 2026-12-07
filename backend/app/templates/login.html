@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block title %}Anmelden – Smemo{% endblock %}
+{% block scripts %}<script src="/static/page-login.js" defer></script>{% endblock %}
+
+{% block content %}
+<section class="panel narrow">
+  <h1>Anmelden</h1>
+  <p class="muted">
+    Diese Instanz verlangt einen API-Token (<code>SMEMO_API_TOKEN</code>). Der Token wird
+    als HttpOnly-Cookie gespeichert und bleibt 12 Stunden gültig.
+  </p>
+  <form id="login-form" class="form">
+    <label>Token
+      <input type="password" id="token-input" autocomplete="current-password" required />
+    </label>
+    <button type="submit" class="button primary">Anmelden</button>
+  </form>
+  <p class="error-line hidden" id="login-error"></p>
+</section>
+{% endblock %}

@@ -1,0 +1,199 @@
+# Smemo – lokale Meeting-Notizen (Architektur, Setup, Betrieb)
+
+Smemo ist eine **vollständig lokal laufende** Anwendung für Audioaufnahme, Upload,
+Transkription, Sprechererkennung und KI-Auswertung über ein lokales Ollama-Modell.
+Es gibt keine Cloud-Calls, keine Telemetrie und keine externen APIs zur Laufzeit.
+
+```
+Browser/Client ──HTTP(localhost)──> smemo-api (FastAPI, Docker) ──HTTP──> smemo-ollama (Docker)
+                                        │
+                                        ├── faster-whisper  (STT)
+                                        ├── sherpa-onnx     (Diarization + Speaker-Embeddings)
+                                        └── data/  (SQLite, Roh-Audio, WAV 16k, Exporte, Profile)
+```
+
+## 1. Warum ein nativer Python-Client für Systemaudio?
+
+Systemaudio (Meeting-Ton aus Browser/Teams/Zoom) lässt sich auf Windows nur über
+**WASAPI-Loopback** abgreifen. Docker Desktop läuft in einer WSL2-VM **ohne Audio-Geräte** –
+ein Container kann Mikrofon oder Systemaudio grundsätzlich nicht sauber aufnehmen.
+Deshalb:
+
+* **Backend + Ollama** laufen in Docker (reproduzierbar, isoliert, persistente Volumes).
+* **Aufnahme-Client** läuft nativ auf dem Host (`client/`), nimmt Mikro + Loopback auf und
+  streamt PCM-Chunks an die lokale API.
+
+Client in **Python** (statt .NET), weil: gleiche Sprache wie Backend (gemeinsames
+Audio-/PCM-Handling), `soundcard` liefert WASAPI-Loopback inkl. Geräte-Enumeration
+plattformübergreifend (unter Linux: PulseAudio-Monitorquellen), und es ist ohne
+zweite Toolchain installierbar (`pip install -e client`). Eine .NET/NAudio-Variante wäre
+gleichwertig möglich – die Schnittstelle ist nur `POST /api/capture/sessions/{id}/chunks`.
+
+## 2. Projektstruktur
+
+```
+backend/app/          FastAPI-App (API, UI, Pipeline, Engines, Exporte)
+backend/tests/        pytest-Suite mit Mock-Engines (ohne Modelle lauffähig)
+client/smemo_client/  nativer Aufnahme-Client (soundcard/WASAPI-Loopback)
+scripts/              Modell-Download, lokaler Start, Verifikation
+docs/                 ARCHITECTURE.md, SECURITY.md
+data/                 Laufzeitdaten (nicht im Git): raw/, work/, exports/, smemo.sqlite3
+models/               lokale Modelle (sherpa-onnx, whisper, HF-Cache) – nicht im Git
+docker-compose.yml    api + ollama
+```
+
+## 3. Schnellstart
+
+```powershell
+# 0) Konfiguration
+Copy-Item .env.example .env        # SMEMO_API_TOKEN setzen (empfohlen)
+
+# 1) Backend + Ollama starten (beide nur auf 127.0.0.1 gebunden)
+docker compose up -d --build
+
+# 2) LLM-Modell lokal ziehen (einmalig, benötigt Internet)
+docker compose exec ollama ollama pull llama3.1:8b
+
+# 3) Sprecher-Modelle lokal ziehen (einmalig, ~35 MB, kein Hugging-Face-Login nötig)
+python scripts\fetch_models.py
+
+# 4) UI öffnen:  http://127.0.0.1:8080
+```
+
+Ohne Token startet Smemo im „Local-Only“-Modus (nur 127.0.0.1, keine Authentifizierung).
+Sobald `SMEMO_API_TOKEN` gesetzt ist, verlangt jede `/api/*`-Route den Token.
+
+### Aufnahme-Client (Mikrofon + Systemaudio)
+
+```powershell
+python -m venv .venv-client
+.\.venv-client\Scripts\python.exe -m pip install -e client
+$env:SMEMO_TOKEN = "<dein Token>"
+
+# Geräte auflisten (inkl. Loopback)
+.\.venv-client\Scripts\python.exe -m smemo_client devices
+
+# Meeting aufnehmen: Mikro + Systemaudio getrennt (empfohlen für Sprecherzuordnung)
+.\.venv-client\Scripts\python.exe -m smemo_client record --source split --title "Weekly" --live
+
+# Alternative: nur Systemaudio, nur Mikro, oder beides gemischt
+.\.venv-client\Scripts\python.exe -m smemo_client record --source system
+.\.venv-client\Scripts\python.exe -m smemo_client record --source mix
+
+# Datei-Upload per CLI (zusätzlich zum Drag & Drop in der UI)
+.\.venv-client\Scripts\python.exe -m smemo_client upload C:\pfad\meeting.m4a --title "Kunde XY"
+```
+
+`Ctrl+C` beendet die Aufnahme, lädt den Rest hoch und startet die Pipeline.
+
+
+## 4. Audioquellen im Detail
+
+| Quelle | Weg | Sprecherlogik |
+|---|---|---|
+| Datei-Upload (WAV/MP3/M4A/FLAC/OGG/WebM) | UI oder CLI | Diarization auf der ganzen Datei |
+| Mikrofon | Client `--source mic` | eine Spur → „Ich“ |
+| Systemaudio | Client `--source system` | Loopback-Spur → Diarization |
+| Beides getrennt (`split`, Standard) | Client, 2 Spuren | Mikro = „Ich“, System = Diarization |
+| Beides gemischt (`mix`) | Client, 1 Spur | Diarization auf dem Mix |
+
+Getrennte Spuren sind qualitativ besser: Der lokale Sprecher ist eindeutig, das LLM
+bekommt saubere Turns. `mix` ist der bequeme Fallback.
+
+## 5. Verifikation (konkrete Tests)
+
+```powershell
+# Alle Tests (Backend + Client, ohne Modelle/ffmpeg/Docker)
+.\.venv\Scripts\python.exe -m pytest
+
+# End-to-End-Smoke-Test: startet die API selbst und prüft Upload, Pipeline,
+# Export, Audio-Endpunkt und das Capture-Chunk-Protokoll
+.\.venv\Scripts\python.exe scripts\smoke_test.py --start-server
+
+# Aufnahme-Test: nativer Client (simulierte Quelle) -> Backend -> Sprecher-Labels
+.\.venv\Scripts\python.exe scripts\verify_client_flow.py
+
+# Echte Engines prüfen (Whisper + sherpa-Diarization, keine Mocks):
+python scripts\fetch_test_audio.py     # echte Sprachprobe (~500 kB, Public Asset)
+# danach in .env: SMEMO_MOCK_PIPELINE=false und SMEMO_WHISPER_MODEL=tiny
+docker compose up -d
+# Datei models\testdata\speech-en.wav im UI hochladen -> Transkript + 2 Sprecher
+
+# Alles auf einmal (Tests + Smoke + Health)
+.\scripts\verify.ps1
+
+# Lokaler Start ohne Docker (Mock-Modus)
+.\scripts\run-local.ps1
+```
+
+Gegen eine laufende Instanz:
+
+```powershell
+curl http://127.0.0.1:8080/api/health
+curl http://127.0.0.1:8080/api/system/info
+curl -F "file=@C:\pfad\test.wav" -F "title=Upload-Test" http://127.0.0.1:8080/api/sessions
+```
+
+Erwartetes Ergebnis des Smoke-Tests (Mock-Engines):
+
+```
+[ok] Health: status=ok
+[ok] Upload: session=<id>
+[ok] Pipeline: 4 Segmente, 14000 ms, 2 Sprecher
+[ok] Export: Markdown, ... Zeichen
+[ok] Audio: ... Bytes WAV
+[ok] Chunk: 128000 Bytes, 4000 ms
+[ok] Capture: 1 Segmente
+```
+
+Mit echten Engines (`SMEMO_MOCK_PIPELINE=false`) dauert die Transkription je nach
+Modell und CPU länger; der Smoke-Test pollt bis zu 90 s.
+
+## 6. Sicherheit & Datenschutz
+
+* Bindings: `127.0.0.1` (Host-Port-Mapping) – kein LAN-Zugriff ohne explizite Änderung.
+* Kein Secret im Code: Token/URLs/Modelle ausschließlich über `.env`/Umgebungsvariablen.
+* Upload-Validierung: Endungs-Allowlist **und** Magic-Byte-Sniffing, Größenlimit,
+  Dateinamen werden nie als Pfad verwendet (UUID-Dateien, Pfadauflösung gegen `data/` geprüft).
+* Trennung: `data/raw` (Roh-PCM), `data/work` (WAV 16k), `data/exports`, `data/smemo.sqlite3`.
+* Aufräumen: Capture-Sessions mit TTL, Chunk-/Temp-Dateien werden beim Beenden/Fehler entfernt.
+* Ollama-URL wird gegen eine Localhost/Private-IP-Allowlist geprüft (`SMEMO_ALLOW_REMOTE_LLM`).
+* Container: non-root, `no-new-privileges`, read-only Filesystem + tmpfs.
+
+Details: `docs/SECURITY.md`. Architektur: `docs/ARCHITECTURE.md`.
+
+## 7. Modell-Konfiguration
+
+| Zweck | Default | Env |
+|---|---|---|
+| Whisper-Modell | `small` (CPU int8) | `SMEMO_WHISPER_MODEL`, `SMEMO_WHISPER_DEVICE`, `SMEMO_WHISPER_COMPUTE_TYPE` |
+| Diarization | `sherpa_onnx` | `SMEMO_DIARIZATION_ENGINE=none/sherpa_onnx/mock` |
+| Embedding-Modelle | `models/sherpa/{segmentation,embedding}` | `SMEMO_DIARIZATION_MODEL_DIR` |
+| LLM | `llama3.1:8b` | `SMEMO_OLLAMA_MODEL`, `SMEMO_OLLAMA_URL` |
+
+Ohne Diarization-Modelle läuft alles weiter: die Pipeline fällt auf einen Sprecher
+zurück (Status wird im UI angezeigt). `SMEMO_MOCK_PIPELINE=true` erzeugt Demo-Ergebnisse
+ohne Modelle (zum Durchklicken der UI).
+
+## 8. Grenzen des Prototyps
+
+* Live-Transkription arbeitet chunkweise (5 s) und ist eine Vorschau; die finale
+  Transkription läuft nach Aufnahmeende über die ganze Datei.
+* Sprecherprofile nutzen Cosine-Similarity über sherpa-onnx-Embeddings; Schwellwert
+  `SMEMO_SPEAKER_MATCH_THRESHOLD` muss je Mikrofon/Setup kalibriert werden.
+* Mix zweier Live-Streams läuft ohne Uhrzeit-Synchronisation (Sample-Drift bei sehr
+  langen Sessions möglich) – deshalb ist `split` der Default.
+* Ein einzelner Prozess/Worker (SQLite + In-Process-Jobs); horizontale Skalierung ist
+  bewusst nicht Teil des Prototyps.
+
+## 9. Troubleshooting
+
+| Symptom | Ursache / Lösung |
+|---|---|
+| `Unerwarteter Fehler: open() got an unexpected keyword argument 'metadata_errors'` beim Upload | PyAV ≥ 19 hat `metadata_errors` entfernt, faster-whisper 1.2.x übergab es beim Dekodieren von **Dateipfaden**. Ab 0.1.1 übergibt Smemo numpy-Arrays (PyAV-frei) und pinnt `av>=11,<14`. Lösung: `docker compose build api && docker compose up -d` (bzw. lokal `pip install "av>=11,<14" "faster-whisper>=1.0,<1.3"`). |
+| `Spracherkennung fehlgeschlagen: …` | Modell fehlt/Download fehlgeschlagen. `models/whisper` prüfen (Bind-Mount), Internet für den ersten Download, `SMEMO_WHISPER_MODEL` kontrollieren. |
+| `Ollama … nicht erreichbar` | Ollama-Container läuft nicht oder Modell fehlt: `docker compose ps`, `docker compose exec ollama ollama pull llama3.1:8b`. Status: `/api/system/info`. |
+| `Sprechertrennung inaktiv` / ein Sprecher | `scripts/fetch_models.py` noch nicht gelaufen oder `SMEMO_DIARIZATION_ENGINE=none`. Status auf der Einstellungsseite prüfen. |
+| Client findet kein Loopback | `python -m smemo_client devices` – auf Windows muss ein Wiedergabegerät aktiv sein (WASAPI-Loopback); sonst `--source mic`. |
+| 401 nach dem Setzen von `SMEMO_API_TOKEN` | Neu anmelden (`/login`) oder Client mit `--token`/`SMEMO_TOKEN` starten; Container neu starten, damit die Env greift. |
+

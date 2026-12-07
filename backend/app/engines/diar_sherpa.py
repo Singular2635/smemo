@@ -1,0 +1,217 @@
+"""Diarization + Speaker-Embeddings über sherpa-onnx (keine gated HF-Modelle)."""
+
+from __future__ import annotations
+
+import threading
+from pathlib import Path
+
+import numpy as np
+
+from ..audio.wav import resample_linear
+from ..config import Settings
+from .base import DiarizationTurn, EngineError, EngineStatus
+
+
+def find_model_file(model_dir: Path, subdir: str) -> Path | None:
+    """Findet die erste ONNX-Datei in ``model_dir/subdir`` (Namensschema bleibt frei)."""
+    directory = Path(model_dir) / subdir
+    if not directory.is_dir():
+        return None
+    candidates = sorted(directory.glob("*.onnx"))
+    return candidates[0] if candidates else None
+
+
+class SherpaDiarization:
+    name = "sherpa_onnx"
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self._pipeline = None
+        self._lock = threading.Lock()
+        self._call_lock = threading.Lock()
+
+    @property
+    def model_dir(self) -> Path:
+        return self.settings.diarization_dir
+
+    def model_paths(self) -> tuple[Path | None, Path | None]:
+        return (
+            find_model_file(self.model_dir, "segmentation"),
+            find_model_file(self.model_dir, "embedding"),
+        )
+
+    def status(self) -> EngineStatus:
+        try:
+            import sherpa_onnx  # noqa: F401
+        except Exception as exc:  # noqa: BLE001
+            return EngineStatus(
+                self.name,
+                False,
+                f"sherpa-onnx nicht installiert ({exc.__class__.__name__}).",
+                "diarization",
+            )
+        segmentation, embedding = self.model_paths()
+        if segmentation is None or embedding is None:
+            return EngineStatus(
+                self.name,
+                False,
+                (
+                    f"ONNX-Modelle fehlen in {self.model_dir} "
+                    "(erwartet: segmentation/*.onnx und embedding/*.onnx – "
+                    "scripts/fetch_models.py ausführen)."
+                ),
+                "diarization",
+            )
+        return EngineStatus(
+            self.name,
+            True,
+            f"pyannote-Segmentierung + Embedding '{embedding.name}'",
+            "diarization",
+        )
+
+    def _build_pipeline(self):
+        with self._lock:
+            if self._pipeline is not None:
+                return self._pipeline
+            import sherpa_onnx as so
+
+            segmentation, embedding = self.model_paths()
+            if segmentation is None or embedding is None:
+                raise EngineError(
+                    "Diarization-Modelle fehlen – scripts/fetch_models.py ausführen "
+                    "oder SMEMO_DIARIZATION_ENGINE=none setzen."
+                )
+            configured = int(self.settings.diarization_num_speakers)
+            num_clusters = configured if configured > 0 else -1
+            config = so.OfflineSpeakerDiarizationConfig(
+                segmentation=so.OfflineSpeakerSegmentationModelConfig(
+                    pyannote=so.OfflineSpeakerSegmentationPyannoteModelConfig(
+                        model=str(segmentation)
+                    ),
+                ),
+                embedding=so.SpeakerEmbeddingExtractorConfig(model=str(embedding)),
+                clustering=so.FastClusteringConfig(
+                    num_clusters=num_clusters,
+                    threshold=float(self.settings.diarization_threshold),
+                ),
+                min_duration_on=0.25,
+                min_duration_off=0.5,
+            )
+            if not config.validate():
+                raise EngineError("Diarization-Konfiguration ist ungültig (Modelle prüfen).")
+            try:
+                self._pipeline = so.OfflineSpeakerDiarization(config)
+            except Exception as exc:  # noqa: BLE001
+                raise EngineError(
+                    f"Diarization-Pipeline konnte nicht erstellt werden: {exc}"
+                ) from exc
+            return self._pipeline
+
+    def diarize(
+        self,
+        samples: np.ndarray,
+        sample_rate: int,
+        *,
+        num_speakers: int | None = None,
+    ) -> list[DiarizationTurn]:
+        pipeline = self._build_pipeline()
+        audio = np.ascontiguousarray(np.asarray(samples, dtype=np.float32))
+        expected_rate = int(getattr(pipeline, "sample_rate", 16000) or 16000)
+        if int(sample_rate) != expected_rate:
+            audio = resample_linear(audio, int(sample_rate), expected_rate)
+        if audio.size == 0:
+            return []
+        with self._call_lock:
+            result = pipeline.process(audio)
+            ordered = result.sort_by_start_time()
+            return [
+                DiarizationTurn(
+                    start=float(turn.start),
+                    end=float(turn.end),
+                    speaker=f"S{int(turn.speaker) + 1}",
+                )
+                for turn in ordered
+            ]
+
+
+class SherpaEmbedding:
+    """Berechnet Sprecher-Embeddings für Voice-Profile/Zuordnung."""
+
+    name = "sherpa_onnx"
+    window_seconds = 6.0
+    max_windows = 3
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self._extractor = None
+        self._lock = threading.Lock()
+
+    def status(self) -> EngineStatus:
+        try:
+            import sherpa_onnx  # noqa: F401
+        except Exception as exc:  # noqa: BLE001
+            return EngineStatus(
+                self.name,
+                False,
+                f"sherpa-onnx nicht installiert ({exc.__class__.__name__}).",
+                "embedding",
+            )
+        embedding = find_model_file(self.settings.diarization_dir, "embedding")
+        if embedding is None:
+            return EngineStatus(
+                self.name,
+                False,
+                f"Embedding-Modell fehlt in {self.settings.diarization_dir / 'embedding'}.",
+                "embedding",
+            )
+        return EngineStatus(self.name, True, f"Speaker-Embedding '{embedding.name}'", "embedding")
+
+    def _get_extractor(self):
+        with self._lock:
+            if self._extractor is not None:
+                return self._extractor
+            import sherpa_onnx as so
+
+            embedding = find_model_file(self.settings.diarization_dir, "embedding")
+            if embedding is None:
+                raise EngineError("Embedding-Modell fehlt (scripts/fetch_models.py ausführen).")
+            try:
+                self._extractor = so.SpeakerEmbeddingExtractor(
+                    so.SpeakerEmbeddingExtractorConfig(model=str(embedding))
+                )
+            except Exception as exc:  # noqa: BLE001
+                raise EngineError(f"Embedding-Modell konnte nicht geladen werden: {exc}") from exc
+            return self._extractor
+
+    def embed(self, samples: np.ndarray, sample_rate: int) -> np.ndarray | None:
+        extractor = self._get_extractor()
+        audio = np.asarray(samples, dtype=np.float32)
+        if audio.size == 0:
+            return None
+        rate = int(sample_rate) or 16000
+        window = max(1, int(self.window_seconds * rate))
+        vectors: list[np.ndarray] = []
+        for index in range(self.max_windows):
+            chunk = audio[index * window : (index + 1) * window]
+            if chunk.size < int(0.5 * rate):
+                break
+            vector = self._embed_once(extractor, chunk, rate)
+            if vector is not None:
+                vectors.append(vector)
+        if not vectors:
+            return None
+        mean = np.mean(np.stack(vectors), axis=0)
+        norm = float(np.linalg.norm(mean))
+        return (mean / norm).astype(np.float32) if norm > 0 else None
+
+    @staticmethod
+    def _embed_once(extractor, audio: np.ndarray, sample_rate: int) -> np.ndarray | None:
+        stream = extractor.create_stream()
+        stream.accept_waveform(int(sample_rate), np.ascontiguousarray(audio, dtype=np.float32))
+        stream.input_finished()
+        if not extractor.is_ready(stream):
+            return None
+        vector = np.asarray(extractor.compute(stream), dtype=np.float32)
+        norm = float(np.linalg.norm(vector))
+        return vector / norm if norm > 0 else None
+

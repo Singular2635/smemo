@@ -1,0 +1,283 @@
+/* Smemo UI-Helfer (shared). CSP-konform: keine Inline-Skripte, kein eval. */
+(function () {
+  "use strict";
+
+  const STATUS_LABELS = {
+    uploaded: "hochgeladen",
+    capturing: "Aufnahme läuft",
+    queued: "Warteschlange",
+    preparing: "Audio vorbereiten",
+    transcribing: "Transkription",
+    diarizing: "Sprechererkennung",
+    analyzing: "KI-Auswertung",
+    completed: "fertig",
+    failed: "Fehler",
+  };
+
+  const ACTIVE = new Set(["queued", "preparing", "transcribing", "diarizing", "analyzing", "capturing"]);
+
+  function el(tag, attrs, ...children) {
+    const node = document.createElement(tag);
+    for (const [key, value] of Object.entries(attrs || {})) {
+      if (value === null || value === undefined || value === false) continue;
+      if (key === "class") node.className = value;
+      else if (key === "text") node.textContent = value;
+      else if (key === "html") node.innerHTML = value;
+      else if (key === "dataset") Object.assign(node.dataset, value);
+      else if (key.startsWith("on") && typeof value === "function") {
+        node.addEventListener(key.slice(2).toLowerCase(), value);
+      } else node.setAttribute(key, value);
+    }
+    for (const child of children.flat()) {
+      if (child === null || child === undefined || child === false) continue;
+      node.append(child instanceof Node ? child : document.createTextNode(String(child)));
+    }
+    return node;
+  }
+
+  async function api(path, options) {
+    const init = Object.assign({ credentials: "same-origin" }, options || {});
+    const response = await fetch(path, init);
+    if (response.status === 401) {
+      const next = encodeURIComponent(window.location.pathname + window.location.search);
+      window.location.href = "/login?next=" + next;
+      throw new Error("Anmeldung erforderlich");
+    }
+    if (response.status === 204) return null;
+    const contentType = response.headers.get("content-type") || "";
+    const isJson = contentType.indexOf("application/json") !== -1;
+    const body = isJson ? await response.json() : await response.text();
+    if (!response.ok) {
+      const detail = body && body.detail ? body.detail : typeof body === "string" && body ? body : "Unbekannter Fehler";
+      throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+    }
+    return body;
+  }
+
+  function jsonPost(path, payload, method) {
+    return api(path, {
+      method: method || "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload || {}),
+    });
+  }
+
+  let toastTimer = null;
+  function toast(message, kind) {
+    const node = document.getElementById("toast");
+    if (!node) return;
+    node.textContent = message;
+    node.className = "toast" + (kind ? " " + kind : "");
+    if (toastTimer) window.clearTimeout(toastTimer);
+    toastTimer = window.setTimeout(function () {
+      node.className = "toast hidden";
+    }, 6000);
+  }
+
+  function pad(value) {
+    return String(value).padStart(2, "0");
+  }
+
+  function formatTimestamp(ms) {
+    const total = Math.max(0, Math.round((ms || 0) / 1000));
+    const hours = Math.floor(total / 3600);
+    const minutes = Math.floor((total % 3600) / 60);
+    const seconds = total % 60;
+    return hours ? pad(hours) + ":" + pad(minutes) + ":" + pad(seconds) : pad(minutes) + ":" + pad(seconds);
+  }
+
+  function formatDuration(ms) {
+    const total = Math.max(0, Math.round((ms || 0) / 1000));
+    const hours = Math.floor(total / 3600);
+    const minutes = Math.floor((total % 3600) / 60);
+    const seconds = total % 60;
+    if (hours) return hours + " h " + pad(minutes) + " min";
+    if (minutes) return minutes + " min " + pad(seconds) + " s";
+    return seconds + " s";
+  }
+
+  function statusLabel(status) {
+    return STATUS_LABELS[status] || status || "unbekannt";
+  }
+
+  function badgeClass(status) {
+    if (status === "completed") return "badge badge-ok";
+    if (status === "failed") return "badge badge-error";
+    if (ACTIVE.has(status)) return "badge badge-warn";
+    return "badge";
+  }
+
+  function isActive(status) {
+    return ACTIVE.has(status);
+  }
+
+  function escapeHtml(text) {
+    return String(text === null || text === undefined ? "" : text)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function renderInline(text) {
+    return escapeHtml(text)
+      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+      .replace(/`([^`]+)`/g, "<code>$1</code>");
+  }
+
+  function renderMarkdown(source) {
+    const container = document.createElement("div");
+    container.className = "analysis-body";
+    const lines = String(source || "").split(/\r?\n/);
+    let listEl = null;
+    let listKind = "";
+    let paragraph = [];
+
+    function resetList() {
+      listEl = null;
+      listKind = "";
+    }
+
+    function flushParagraph() {
+      if (!paragraph.length) return;
+      const p = document.createElement("p");
+      p.innerHTML = renderInline(paragraph.join(" "));
+      container.appendChild(p);
+      paragraph = [];
+    }
+
+    for (let index = 0; index < lines.length; index += 1) {
+      const line = lines[index].replace(/\s+$/, "");
+      const trimmed = line.trim();
+
+      if (!trimmed) {
+        flushParagraph();
+        resetList();
+        continue;
+      }
+
+      let match = trimmed.match(/^(#{1,4})\s+(.*)$/);
+      if (match) {
+        flushParagraph();
+        resetList();
+        const level = Math.min(6, match[1].length + 2);
+        const heading = document.createElement("h" + level);
+        heading.innerHTML = renderInline(match[2]);
+        container.appendChild(heading);
+        continue;
+      }
+
+      if (/^(-{3,}|\*{3,})$/.test(trimmed)) {
+        flushParagraph();
+        resetList();
+        container.appendChild(document.createElement("hr"));
+        continue;
+      }
+
+      if (trimmed.charAt(0) === "|") {
+        flushParagraph();
+        resetList();
+        const rows = [];
+        while (index < lines.length && lines[index].trim().charAt(0) === "|") {
+          const cells = lines[index].trim().replace(/^\|/, "").replace(/\|$/, "").split("|");
+          if (!cells.every(function (cell) { return /^:?-{2,}:?$/.test(cell.trim()); })) rows.push(cells);
+          index += 1;
+        }
+        index -= 1;
+        if (rows.length) {
+          const table = document.createElement("table");
+          rows.forEach(function (cells, rowIndex) {
+            const tr = document.createElement("tr");
+            cells.forEach(function (cell) {
+              const td = document.createElement(rowIndex === 0 ? "th" : "td");
+              td.innerHTML = renderInline(cell.trim());
+              tr.appendChild(td);
+            });
+            table.appendChild(tr);
+          });
+          container.appendChild(table);
+        }
+        continue;
+      }
+
+      match = trimmed.match(/^[-*]\s+\[( |x|X)\]\s+(.*)$/);
+      if (match) {
+        flushParagraph();
+        if (!listEl || listKind !== "check") {
+          listEl = document.createElement("ul");
+          listEl.className = "md-checklist";
+          listKind = "check";
+          container.appendChild(listEl);
+        }
+        const item = document.createElement("li");
+        item.innerHTML = (match[1] === " " ? "&#9744; " : "&#9745; ") + renderInline(match[2]);
+        listEl.appendChild(item);
+        continue;
+      }
+
+      match = trimmed.match(/^[-*]\s+(.*)$/);
+      if (match) {
+        flushParagraph();
+        if (!listEl || listKind !== "bullet") {
+          listEl = document.createElement("ul");
+          listKind = "bullet";
+          container.appendChild(listEl);
+        }
+        const item = document.createElement("li");
+        item.innerHTML = renderInline(match[1]);
+        listEl.appendChild(item);
+        continue;
+      }
+
+      match = trimmed.match(/^\d+[.)]\s+(.*)$/);
+      if (match) {
+        flushParagraph();
+        if (!listEl || listKind !== "ordered") {
+          listEl = document.createElement("ol");
+          listKind = "ordered";
+          container.appendChild(listEl);
+        }
+        const item = document.createElement("li");
+        item.innerHTML = renderInline(match[1]);
+        listEl.appendChild(item);
+        continue;
+      }
+
+      paragraph.push(trimmed);
+    }
+
+    flushParagraph();
+    return container;
+  }
+
+  async function initAuthUi() {
+    try {
+      const status = await api("/api/auth/status");
+      const link = document.getElementById("login-link");
+      if (link && status.token_required) link.classList.remove("hidden");
+    } catch (error) {
+      /* Statusanzeige ist optional */
+    }
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", initAuthUi);
+  } else {
+    initAuthUi();
+  }
+
+  window.Smemo = {
+    el: el,
+    api: api,
+    jsonPost: jsonPost,
+    toast: toast,
+    formatTimestamp: formatTimestamp,
+    formatDuration: formatDuration,
+    statusLabel: statusLabel,
+    badgeClass: badgeClass,
+    isActive: isActive,
+    escapeHtml: escapeHtml,
+    renderMarkdown: renderMarkdown,
+  };
+})();
