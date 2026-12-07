@@ -329,7 +329,7 @@ Meldungen enthalten jetzt die **Originalausgabe** des Systems und einen passende
 |---|---|
 | `… konnte nicht angelegt werden – … ensurepip is not available` | `sudo apt install python3-venv python3.12-venv` (Version aus `python3 -V`); halb angelegte Umgebung wird automatisch aufgeräumt |
 | `Aufnahme-Client konnte nicht installiert werden – … Failed building wheel` | Compiler/Header fehlen: `sudo apt install build-essential python3-dev` |
-| `… ensurepip is not available` / „Failing command" | venv-Paket fehlt: `sudo apt install python3-venv python3.12-venv` (bzw. `python3.14-venv` für Python 3.14) |
+| `… ensurepip is not available` / „Failing command" | venv-Paket fehlt: `sudo apt install python3-venv python3.12-venv` (bzw. `python3.14-venv` für Python 3.14). **Das Skript versucht es inzwischen selbst**: Umgebung ohne pip anlegen und pip über `get-pip.py` nachziehen (braucht Internet) |
 | `… No module named pip` | Umgebung ohne `pip` (Debian ohne `python3-venv`): `sudo apt install python3-venv python3.12-venv`, dann `rm -rf .venv-client`; das Skript zieht `pip` sonst selbst per `ensurepip` nach |
 | `… No matching distribution found` | Paket existiert nicht für diese Python-Version → Python 3.12 verwenden |
 | `… Connection refused` / `name resolution` | Internet/Proxy: `HTTPS_PROXY` setzen oder `--pip-index https://…/simple` |
@@ -341,7 +341,9 @@ Nur den Projekt-Teil wiederholen: `./scripts/pre-install.sh --skip-system`
 Welche Fassung des Skripts läuft? `python3 scripts/preinstall.py --version`
 (zeigt Version, Pfad und Python). Das Skript versucht bei der Client-Installation
 automatisch zuerst `-e` (editierbar) und danach eine normale Installation; fehlt
-`pip` in der Umgebung, wird es über `ensurepip` nachgezogen. Für die Umgebungen
+`pip` in der Umgebung, wird es über `ensurepip` nachgezogen. Fehlt `ensurepip` ganz
+(Debian ohne `python3-venv`, z. B. bei Python 3.14), legt das Skript die Umgebung
+ohne pip an und installiert pip über das offizielle `get-pip.py`. Für die Umgebungen
 wählt es **automatisch den besten Python** (3.10–3.13); ist nur ein neueres Python
 vorhanden (z. B. 3.14), warnt es und nutzt es als Notlösung – oder man gibt einen
 Interpreter fest vor: `--python /usr/bin/python3.12`.

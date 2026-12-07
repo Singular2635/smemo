@@ -346,7 +346,7 @@ def test_create_venv_repairs_missing_pip(
 def test_create_venv_fails_without_ensurepip(
     project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Ohne ensurepip bleibt keine Umgebung – klare Meldung statt pip-Fehler."""
+    """Ohne ensurepip und ohne get-pip bleibt keine Umgebung – klare Meldung."""
     python = project / ".venv-client" / "bin" / "python"
     python.parent.mkdir(parents=True)
     python.write_text("", encoding="utf-8")
@@ -356,6 +356,11 @@ def test_create_venv_fails_without_ensurepip(
         preinstall,
         "run_pip",
         lambda command, reporter, *, root, log_name: (1, "No module named ensurepip"),
+    )
+    monkeypatch.setattr(
+        preinstall,
+        "install_pip_without_ensurepip",
+        lambda python, reporter, *, root, log_name: False,
     )
     monkeypatch.setattr(preinstall, "venv_hint", lambda: "sudo apt install python3-venv")
 
@@ -368,6 +373,67 @@ def test_create_venv_fails_without_ensurepip(
     reporter = preinstall.Reporter()
     assert preinstall.create_venv(project, ".venv-client", reporter) is None
     assert any("ohne pip" in item for item in reporter.failures)
+
+
+def test_create_venv_uses_without_pip_and_getpip(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ohne ensurepip: Umgebung ohne pip anlegen, pip per get-pip nachziehen."""
+    python = project / ".venv-client" / "bin" / "python"
+    seen: list[list[str]] = []
+
+    def fake_run(command, **kwargs):
+        seen.append(list(command))
+        if "--without-pip" in command:
+            python.parent.mkdir(parents=True, exist_ok=True)
+            python.write_text("", encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(preinstall.subprocess, "run", fake_run)
+    monkeypatch.setattr(preinstall, "venv_python", lambda root, name: python)
+    monkeypatch.setattr(preinstall, "pip_available", lambda path: path.is_file())
+    monkeypatch.setattr(
+        preinstall,
+        "install_pip_without_ensurepip",
+        lambda python, reporter, *, root, log_name: True,
+    )
+    reporter = preinstall.Reporter()
+    result = preinstall.create_venv(project, ".venv-client", reporter)
+    assert result == python
+    assert not reporter.failures
+    assert any("--without-pip" in command for command in seen)
+
+
+def test_getpip_reports_download_failure(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ohne Netz scheitert get-pip sauber (Warnung, kein Absturz)."""
+    import urllib.request
+
+    def broken(*args, **kwargs):
+        raise OSError("kein Netz")
+
+    monkeypatch.setattr(urllib.request, "urlopen", broken)
+    reporter = preinstall.Reporter()
+    assert (
+        preinstall.install_pip_without_ensurepip(
+            Path("python"), reporter, root=project, log_name="x.log"
+        )
+        is False
+    )
+
+
+def test_ctrl_c_exits_cleanly(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Strg+C beendet ohne Traceback (Rückgabecode 130)."""
+
+    def interrupted():
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(preinstall, "detect_runtime", interrupted)
+    assert preinstall.main([]) == 130
+    assert "Abgebrochen" in capsys.readouterr().out
 
 
 def test_run_pip_writes_log_on_failure(

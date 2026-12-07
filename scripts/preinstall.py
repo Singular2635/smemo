@@ -41,7 +41,7 @@ from pathlib import Path
 MIN_PYTHON = (3, 10)
 # Für neuere Versionen fehlen oft Wheels (numpy & Co.) – nur als Notlösung nutzen.
 MAX_PYTHON = (3, 13)
-PREINSTALL_VERSION = "1.5"
+PREINSTALL_VERSION = "1.6"
 CLIENT_VENV = ".venv-client"
 BACKEND_VENV = ".venv"
 DIRECTORIES = ("data", "models", "models/sherpa", "models/whisper", "models/hf")
@@ -423,6 +423,54 @@ def _output_lines(text: str, limit: int = 8) -> list[str]:
     return lines[:limit]
 
 
+GET_PIP_URL = "https://bootstrap.pypa.io/get-pip.py"
+
+
+def install_pip_without_ensurepip(
+    python: Path,
+    reporter: Reporter,
+    *,
+    root: Path,
+    log_name: str,
+) -> bool:
+    """``pip`` über ``get-pip.py`` nachziehen – funktioniert **ohne** ensurepip.
+
+    Nötig auf Debian/Ubuntu, wenn z. B. für Python 3.14 kein ``python3.14-venv``
+    angeboten wird: ``python -m venv --without-pip`` anlegen, dann pip mit dem
+    offiziellen Bootstrap-Skript installieren.
+    """
+    import tempfile
+    import urllib.request
+
+    reporter.warn("ensurepip fehlt – hole pip über get-pip.py nach (einmalig)")
+    temp = Path(tempfile.mkdtemp(prefix="smemo-getpip-"))
+    script = temp / "get-pip.py"
+    try:
+        with urllib.request.urlopen(GET_PIP_URL, timeout=60) as response:  # noqa: S310
+            script.write_bytes(response.read())
+    except Exception as exc:  # noqa: BLE001 - Netz/TLS/Proxy
+        reporter.warn(f"get-pip.py nicht ladbar: {exc}")
+        shutil.rmtree(temp, ignore_errors=True)
+        return False
+    try:
+        code, output = run_pip(
+            [str(python), str(script), "--no-warn-script-location"],
+            reporter,
+            root=root,
+            log_name=log_name,
+        )
+        if code != 0 or not pip_available(python):
+            reporter.warn("get-pip.py ist fehlgeschlagen")
+            if output:
+                for line in _output_lines(output, limit=5):
+                    reporter.info(line)
+            return False
+        reporter.ok("pip über get-pip.py installiert")
+        return True
+    finally:
+        shutil.rmtree(temp, ignore_errors=True)
+
+
 def _repair_pip(
     python: Path,
     reporter: Reporter,
@@ -430,14 +478,16 @@ def _repair_pip(
     root: Path,
     log_name: str,
 ) -> bool:
-    """``pip`` in eine vorhandene Umgebung nachziehen (ensurepip)."""
+    """``pip`` in eine vorhandene Umgebung nachziehen (ensurepip, sonst get-pip)."""
     code, _ = run_pip(
         [str(python), "-m", "ensurepip", "--upgrade"],
         reporter,
         root=root,
         log_name=log_name,
     )
-    return code == 0 and pip_available(python)
+    if code == 0 and pip_available(python):
+        return True
+    return install_pip_without_ensurepip(python, reporter, root=root, log_name=log_name)
 
 
 def create_venv(
@@ -485,18 +535,32 @@ def create_venv(
         text=True,
         check=False,
     )
+    raw = (result.stderr or "") + (result.stdout or "")
     if result.returncode != 0 or not python.is_file():
-        raw = (result.stderr or "") + (result.stdout or "")
-        reporter.fail(f"{name} konnte nicht angelegt werden – {_venv_cause(raw)}")
-        for line in _output_lines(raw):
-            reporter.info(line)
-        reporter.info(f"Hilfe: {venv_hint()}")
-        return None
+        # Zweiter Versuch ohne pip: klappt auch ohne ensurepip (Debian/3.14).
+        reporter.warn("Anlegen mit pip fehlgeschlagen – versuche es ohne pip")
+        shutil.rmtree(target, ignore_errors=True)
+        second = subprocess.run(
+            [executable, "-m", "venv", "--without-pip", str(target)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        raw += (second.stderr or "") + (second.stdout or "")
+        if second.returncode != 0 or not python.is_file():
+            reporter.fail(f"{name} konnte nicht angelegt werden – {_venv_cause(raw)}")
+            for line in _output_lines(raw):
+                reporter.info(line)
+            reporter.info(f"Hilfe: {venv_hint()}")
+            return None
     if not pip_available(python):
-        reporter.fail(f"{name} wurde ohne pip angelegt – {_venv_cause('ensurepip')}")
-        reporter.info(f"Hilfe: {venv_hint()}")
-        reporter.info(f"Danach: rm -rf {target} und erneut ausführen")
-        return None
+        if not install_pip_without_ensurepip(
+            python, reporter, root=root, log_name=log_name
+        ):
+            reporter.fail(f"{name} wurde ohne pip angelegt – {_venv_cause(raw)}")
+            reporter.info(f"Hilfe: {venv_hint()}")
+            reporter.info(f"Danach: rm -rf {target} und erneut ausführen")
+            return None
     reporter.ok(f"{name} angelegt (mit pip)")
     return python
 
@@ -549,10 +613,20 @@ def python_version(executable: str) -> tuple[int, int] | None:
 def candidate_pythons() -> list[str]:
     """Interpreter, die für die Umgebung in Frage kommen (bester zuerst)."""
     candidates: list[str] = []
+    seen: set[str] = set()
 
-    def add(path: str | None) -> None:
-        if path and path not in candidates:
-            candidates.append(path)
+    def add(path: str | Path | None) -> None:
+        if not path:
+            return
+        text = str(path)
+        try:
+            resolved = str(Path(text).resolve())
+        except OSError:
+            resolved = text
+        if resolved in seen:
+            return
+        seen.add(resolved)
+        candidates.append(text)
 
     add(sys.executable)
     for name in (
@@ -564,6 +638,19 @@ def candidate_pythons() -> list[str]:
         "python",
     ):
         add(shutil.which(name))
+    # Auch Interpreter finden, die nicht im PATH liegen (z. B. /usr/bin/python3.12).
+    for folder in ("/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"):
+        try:
+            entries = sorted(Path(folder).glob("python3*"), reverse=True)
+        except OSError:
+            continue
+        for path in entries:
+            name = path.name
+            numbered = name.startswith("python3.") and name[8:].isdigit()
+            if name != "python3" and not numbered:
+                continue
+            if path.is_file() and os.access(path, os.X_OK):
+                add(path)
     return candidates
 
 
@@ -899,6 +986,14 @@ def report_environment(root: Path, reporter: Reporter) -> bool:
 
 
 def main(argv: list[str] | None = None) -> int:
+    try:
+        return _main(argv)
+    except KeyboardInterrupt:
+        print("\n[--]   Abgebrochen (Strg+C) – nichts weiter geändert.")
+        return 130
+
+
+def _main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Smemo-Vorbereitung: .env, Ordner, Client-Umgebung und Modelle anlegen.",
     )
