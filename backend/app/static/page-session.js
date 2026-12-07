@@ -138,6 +138,25 @@
     setSource(trackSelect.value);
   });
 
+  function describeLanguage(session, report) {
+    const info = report || {};
+    const detected = session.detected_language || info.resolved || "";
+    if (!detected) {
+      const requested = session.language || "";
+      return requested ? requested.toUpperCase() : "automatisch";
+    }
+    let text = info.label || detected.toUpperCase();
+    if (info.dialect && info.dialect.swiss) text += " (Mundart erkannt)";
+    const top = (info.languages || [])
+      .slice(0, 3)
+      .map(function (item) {
+        const share = Math.round((item.probability || 0) * 100);
+        return item.label + (share ? " " + share + "%" : "");
+      });
+    if (top.length) text += " – " + top.join(", ");
+    return text;
+  }
+
   function renderMeta(data) {
     const session = data.session;
     document.getElementById("session-title").textContent = session.title || "(ohne Titel)";
@@ -146,6 +165,7 @@
     badge.textContent = S.statusLabel(session.status);
     document.getElementById("session-meta").textContent = [
       "Dauer: " + S.formatDuration(session.duration_ms),
+      "Sprache: " + describeLanguage(session, data.language_report),
       "Quelle: " + (session.source === "capture" ? "Aufnahme (" + session.capture_source + ")" : "Upload"),
       "Sprechertrennung: " + (session.diarization_used ? "aktiv" : "inaktiv"),
       "Sprecher-Vorgabe: " + (session.speaker_count ? session.speaker_count : "automatisch"),

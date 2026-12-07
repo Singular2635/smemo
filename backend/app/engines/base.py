@@ -57,6 +57,9 @@ class STTEngine(Protocol):
     ) -> list[TranscriptSegment]:
         """Transkribiert eine 16-kHz-mono-WAV-Datei."""
 
+    def detect_languages(self, wav_path: Path) -> dict[str, float]:
+        """Sprachwahrscheinlichkeiten (Code -> 0..1); leer, wenn nicht verfügbar."""
+
 
 @runtime_checkable
 class DiarizationEngine(Protocol):

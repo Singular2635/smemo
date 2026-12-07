@@ -52,6 +52,10 @@ class MockSTT:
             start = end
         return segments
 
+    def detect_languages(self, wav_path: Path) -> dict[str, float]:
+        """Mock-Spracherkennung: Deutsch, damit die Pipeline vollständig testbar ist."""
+        return {"de": 0.9, "en": 0.05}
+
 
 class MockDiarization:
     name = "mock"

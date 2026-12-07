@@ -33,8 +33,10 @@ gleichwertig möglich – die Schnittstelle ist nur `POST /api/capture/sessions/
 
 ```
 start.cmd / start.ps1 Ein-Klick-Start (Docker, .env, Modelle, Browser, optional -Record/-Gui)
+smemo.cmd / smemo.sh  Launcher-Fenster: Backend, Frontend, Aufnahme, Einrichtung
 record.cmd / record.ps1 Aufnahme mit einem Klick (startet Backend + Client selbst)
 gui.cmd / gui.ps1     Aufnahme-Fenster: Quellen wählen, Pegel, Start/Pause/Stopp
+launcher/             Launcher-Logik (Pfade, .env, Befehle, Aktionen, UI, Theme)
 backend/app/          FastAPI-App (API, UI, Pipeline, Engines, Exporte)
 backend/tests/        pytest-Suite mit Mock-Engines (ohne Modelle lauffähig)
 client/smemo_client/  nativer Aufnahme-Client (soundcard/WASAPI-Loopback)
@@ -46,6 +48,25 @@ docker-compose.yml    api + ollama
 ```
 
 ## 3. Schnellstart
+
+### Launcher-Fenster (alles per Klick)
+
+```powershell
+.\smemo.cmd            # Windows (Doppelklick)
+./smemo.sh             # Linux/macOS
+```
+
+Der Launcher erkennt die Plattform und bündelt alle Startwege in einem Fenster:
+
+* **Backend starten / stoppen**, **Frontend öffnen** (Web-UI im Browser)
+* **Aufnahme-Fenster öffnen** (Mikrofon, Ausgänge, Programme + Pegel)
+* **Alles starten**: Backend, Browser und Aufnahme-Fenster nacheinander
+* **Voraussetzungen prüfen** und **Fehlendes installieren**: `.env` + Token,
+  Docker/Compose, Container (optional neu bauen), Sprecher-Modelle, LLM-Modell und
+  die Client-Umgebung (`.venv-client`, inkl. `proc-tap` auf Windows)
+
+Das Protokoll im Fenster zeigt jeden Befehl mit Ausgabe. Für Skripte/Diagnose ohne
+GUI: `python smemo.py --check`.
 
 ### Ein Klick / ohne Eingaben
 
@@ -89,6 +110,7 @@ zeigt dann:
 * **Start / Pause / Stopp**: Pause verwirft das Gehörte (kein Audio, keine
   Zeitgutschrift), Stopp lädt die Chunks hoch und startet die Verarbeitung.
 * Titel, Sprache, erwartete Sprecherzahl und Live-Vorschau wie in `record.ps1`.
+  Sprache: **automatisch erkennen**, Deutsch, **Schweizerdeutsch (Mundart)**, Englisch, …
 * Modernes Fenster-Design (Sun Valley); dunkel mit `SMEMO_GUI_THEME=dark`
   (`$env:SMEMO_GUI_THEME="dark"` vor dem Start setzen).
 
@@ -96,6 +118,27 @@ zeigt dann:
 `proc-tap`. `gui.ps1` installiert es beim ersten Start automatisch (einmalig, inkl.
 `scipy`). Ist es nicht vorhanden oder zu alt, bleibt nur die Programm-Auswahl
 deaktiviert – Mikrofon und Ausgänge funktionieren unverändert.
+
+### Sprachen & Schweizerdeutsch
+
+Jede Aufnahme – live **und** als Upload – bekommt einen Sprachbericht:
+
+* **Automatische Erkennung**: bis zu drei 30-s-Fenster je Spur (Anfang/Mitte/Ende)
+  werden geprüft. Die Session-Seite zeigt z. B.
+  „Sprache: Englisch – Englisch 93 %, Deutsch 4 %“.
+* **Schweizerdeutsch**: Whisper kennt keinen eigenen Code dafür. Smemo nutzt `de` +
+  Mundart-Prompt für die Transkription und erkennt den Dialekt an typischen
+  Wortmarkern (`nöd`, `isch`, `gsi`, `öppis`, `chunnt`, `hüt`, …). Anzeige dann:
+  „Schweizerdeutsch (Mundart erkannt)“, inklusive der erkannten Sprachanteile.
+* **Manuell wählbar** in GUI/Upload: `de`, `gsw` (auch `de-CH` bzw.
+  „Schweizerdeutsch“), `en`, `fr`, … Nachträglich über **Neu verarbeiten**
+  (`{"language": "gsw"}`) änderbar.
+* **Standard**: `SMEMO_WHISPER_LANGUAGE` leer = automatische Erkennung
+  (`.env`/`docker-compose.yml` sind so voreingestellt).
+
+Hinweis: Die Erkennung ist eine Wahrscheinlichkeit, keine Garantie. Für ein
+verlässliches „Schweizerdeutsch“-Ergebnis hilft es, die Sprache im Aufnahme-Fenster
+direkt auf **Schweizerdeutsch (Mundart)** zu stellen.
 
 ### Aufnahme mit einem Klick
 

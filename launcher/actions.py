@@ -1,0 +1,464 @@
+"""Fachlogik des Launchers: Status prüfen, installieren, starten, stoppen."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+import webbrowser
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .commands import CommandRunner, OutputSink, run_capture
+from .config import (
+    base_url,
+    ensure_env,
+    ollama_model,
+    read_env,
+)
+from .paths import (
+    WINDOWS,
+    docker_desktop_path,
+    platform_label,
+    project_root,
+    venv_python,
+    venv_pythonw,
+)
+
+
+@dataclass(slots=True)
+class CheckResult:
+    """Ergebnis einer Voraussetzungs-Prüfung."""
+
+    name: str
+    ok: bool
+    detail: str = ""
+    hint: str = ""
+    optional: bool = False
+
+    @property
+    def symbol(self) -> str:
+        if self.ok:
+            return "✓"
+        return "–" if self.optional else "✗"
+
+
+class LauncherActions:
+    """Alle Aktionen des Launchers (ohne Tkinter – dadurch testbar)."""
+
+    def __init__(
+        self,
+        *,
+        on_output: OutputSink | None = None,
+        runner: CommandRunner | None = None,
+        health: Callable[[str, str], tuple[bool, str]] | None = None,
+        popen: Callable[..., Any] | None = None,
+        browser: Callable[[str], Any] | None = None,
+        sleep: Callable[[float], None] | None = None,
+        capture: Callable[..., Any] | None = None,
+        root: Path | None = None,
+    ) -> None:
+        self.root = Path(root) if root is not None else project_root()
+        self.on_output = on_output or (lambda _line: None)
+        self.runner = runner or CommandRunner(self.on_output)
+        self._health = health or self._default_health
+        self._popen = popen or subprocess.Popen
+        self._browser = browser or webbrowser.open
+        self._sleep = sleep or time.sleep
+        self._capture = capture or run_capture
+        self.recorder_process: Any | None = None
+        self.refresh()
+
+    # -- Zustand -------------------------------------------------------------
+    def refresh(self) -> None:
+        self.settings = read_env(self.root / ".env")
+        self.token = (self.settings.get("SMEMO_API_TOKEN") or "").strip()
+        self.url = base_url(self.settings)
+
+    def environment(self) -> dict[str, str]:
+        return {
+            "platform": platform_label(),
+            "python": f"{sys.version_info.major}.{sys.version_info.minor}",
+            "root": str(self.root),
+            "url": self.url,
+            "install": "Startskripte + .env + Docker + Modelle",
+        }
+
+    # -- Erreichbarkeit ------------------------------------------------------
+    def _default_health(self, url: str, token: str) -> tuple[bool, str]:
+        headers = {"X-API-Token": token} if token else {}
+        request = urllib.request.Request(f"{url}/api/health", headers=headers)
+        try:
+            with urllib.request.urlopen(request, timeout=4) as response:  # noqa: S310 - lokal
+                payload = json.load(response)
+                status = str(payload.get("status") or "?")
+                return status == "ok", status
+        except (urllib.error.URLError, TimeoutError, ValueError, OSError) as exc:
+            return False, str(exc)
+
+    def health(self) -> tuple[bool, str]:
+        return self._health(self.url, self.token)
+
+    def docker_ready(self) -> bool:
+        return self._capture(["docker", "info"]).ok
+
+    def compose_ready(self) -> bool:
+        return self._capture(["docker", "compose", "version"]).ok
+
+    def client_ready(self) -> bool:
+        return venv_python().is_file()
+
+    def status(self) -> dict[str, Any]:
+        """Kompakter Status für die Kopfzeile (Netz + Docker)."""
+        backend_ok, detail = self.health()
+        return {
+            "backend": backend_ok,
+            "detail": detail,
+            "url": self.url,
+            "docker": self.docker_ready(),
+            "client": self.client_ready(),
+        }
+
+    # -- Voraussetzungen -----------------------------------------------------
+    def requirements(self) -> list[CheckResult]:
+        """Prüft alle Voraussetzungen (Docker, .env, Client, Modelle)."""
+        self.refresh()
+        checks: list[CheckResult] = []
+
+        docker_cli = self._capture(["docker", "--version"])
+        checks.append(
+            CheckResult(
+                "Docker (CLI)",
+                docker_cli.ok,
+                (docker_cli.text.strip().splitlines() or [""])[-1],
+                "Docker Desktop (Windows) bzw. docker.io (Linux) installieren.",
+            )
+        )
+        daemon_ok = self.docker_ready()
+        checks.append(
+            CheckResult(
+                "Docker-Dienst",
+                daemon_ok,
+                "läuft" if daemon_ok else "nicht erreichbar",
+                "Docker Desktop starten" if WINDOWS else "sudo systemctl start docker",
+            )
+        )
+        checks.append(
+            CheckResult(
+                "docker compose",
+                self.compose_ready(),
+                "",
+                "Compose-Plugin installieren (in Docker Desktop enthalten).",
+            )
+        )
+
+        env_file = self.root / ".env"
+        has_env = env_file.is_file()
+        checks.append(
+            CheckResult(
+                ".env + API-Token",
+                has_env and bool(self.token),
+                (
+                    "vorhanden"
+                    if has_env and self.token
+                    else (".env ohne Token" if has_env else ".env fehlt")
+                ),
+                "Wird beim Installieren automatisch erzeugt.",
+            )
+        )
+
+        python = venv_python()
+        checks.append(
+            CheckResult(
+                "Client-Umgebung",
+                python.is_file(),
+                str(python),
+                "„Fehlendes installieren“ legt .venv-client an.",
+            )
+        )
+        if python.is_file():
+            client = self._capture(
+                [str(python), "-c", "import smemo_client; print(smemo_client.__version__)"]
+            )
+            checks.append(
+                CheckResult(
+                    "Aufnahme-Client",
+                    client.ok,
+                    (client.text.strip().splitlines() or [""])[-1] if client.ok else "",
+                    "pip install -e client im .venv-client.",
+                )
+            )
+            ui = self._capture([str(python), "-c", "import sv_ttk"])
+            checks.append(
+                CheckResult(
+                    "Modernes Fenster-Design",
+                    ui.ok,
+                    "sv-ttk" if ui.ok else "fehlt",
+                    "Optional: pip install sv-ttk.",
+                    optional=True,
+                )
+            )
+            if WINDOWS:
+                apps = self._capture([str(python), "-c", "import proctap"])
+                checks.append(
+                    CheckResult(
+                        "Programm-Audio (proc-tap)",
+                        apps.ok,
+                        "verfügbar" if apps.ok else "fehlt",
+                        "Optional: pip install proc-tap.",
+                        optional=True,
+                    )
+                )
+
+        model_root = self.root / "models"
+        segmentation = list((model_root / "sherpa" / "segmentation").glob("*.onnx"))
+        embedding = list((model_root / "sherpa" / "embedding").glob("*.onnx"))
+        checks.append(
+            CheckResult(
+                "Sprecher-Modelle",
+                bool(segmentation and embedding),
+                f"{len(segmentation)} Segmentierung, {len(embedding)} Embedding",
+                "scripts/fetch_models.py lädt sie (ca. 35 MB).",
+            )
+        )
+
+        whisper = (self.settings.get("SMEMO_WHISPER_MODEL") or "").strip() or "small"
+        whisper_root = model_root / "whisper"
+        has_whisper = whisper_root.is_dir() and any(whisper_root.glob(f"*{whisper}*"))
+        checks.append(
+            CheckResult(
+                f"Whisper-Modell ({whisper})",
+                has_whisper,
+                "vorhanden" if has_whisper else "wird beim ersten Transkript geladen",
+                "Das Backend lädt es beim ersten Lauf automatisch.",
+                optional=True,
+            )
+        )
+        return checks
+
+    # -- Docker & Warten -----------------------------------------------------
+    def start_docker(self) -> bool:
+        """Docker starten (Windows: Docker Desktop; Linux: Hinweis)."""
+        if self.docker_ready():
+            return True
+        if not WINDOWS:
+            self.on_output("Docker läuft nicht. Starten mit: sudo systemctl start docker")
+            return False
+        desktop = docker_desktop_path()
+        if desktop is None:
+            self.on_output("Docker Desktop wurde nicht gefunden (Standardpfad).")
+            return False
+        self.on_output("Starte Docker Desktop …")
+        try:
+            os.startfile(str(desktop))  # type: ignore[attr-defined]
+        except OSError:
+            self._popen([str(desktop)])
+        for _ in range(60):
+            self._sleep(5)
+            if self.docker_ready():
+                self.on_output("Docker ist bereit.")
+                return True
+        self.on_output("Docker wurde nicht rechtzeitig bereit.")
+        return False
+
+    def wait_for_health(self, timeout: float = 300.0, interval: float = 2.0) -> bool:
+        self.on_output(f"Warte auf Backend ({self.url}) …")
+        deadline = time.monotonic() + max(1.0, timeout)
+        detail = ""
+        while time.monotonic() < deadline:
+            ok, detail = self.health()
+            if ok:
+                self.on_output(f"Backend bereit: {self.url}")
+                return True
+            self._sleep(interval)
+        self.on_output(f"Backend antwortet nicht ({detail}).")
+        return False
+
+    # -- Client-Umgebung -----------------------------------------------------
+    def ensure_client(self, *, with_apps: bool = True) -> bool:
+        python = venv_python()
+        if not python.is_file():
+            venv_dir = python.parent.parent
+            self.on_output(f"Lege {venv_dir.name} an (einmalig) …")
+            result = self.runner.run([sys.executable, "-m", "venv", str(venv_dir)])
+            if not result.ok or not python.is_file():
+                self.on_output("Virtuelle Umgebung konnte nicht angelegt werden.")
+                return False
+        self.runner.run(
+            [
+                str(python),
+                "-m",
+                "pip",
+                "install",
+                "--disable-pip-version-check",
+                "--quiet",
+                "--upgrade",
+                "pip",
+            ]
+        )
+        result = self.runner.run(
+            [
+                str(python),
+                "-m",
+                "pip",
+                "install",
+                "--disable-pip-version-check",
+                "--quiet",
+                "-e",
+                str(self.root / "client"),
+            ]
+        )
+        if not result.ok:
+            self.on_output("Client-Installation fehlgeschlagen.")
+            return False
+        if with_apps and WINDOWS:
+            apps = self.runner.run(
+                [
+                    str(python),
+                    "-m",
+                    "pip",
+                    "install",
+                    "--disable-pip-version-check",
+                    "--quiet",
+                    "proc-tap",
+                ]
+            )
+            if not apps.ok:
+                self.on_output(
+                    "Hinweis: Programm-Audio (proc-tap) fehlt – die App-Auswahl bleibt aus."
+                )
+        return True
+
+    # -- Installation --------------------------------------------------------
+    def install(self, *, rebuild: bool = True, with_client: bool = True) -> bool:
+        """Richtet alles ein: .env/Token, Container, Modelle, Client-Umgebung."""
+        self.on_output("== Einrichtung ==")
+        _, messages = ensure_env(self.root / ".env")
+        for message in messages:
+            self.on_output("  " + message)
+        self.refresh()
+
+        if not self.start_docker():
+            self.on_output("Docker ist nicht verfügbar – Einrichtung abgebrochen.")
+            return False
+        if not self.compose_ready():
+            self.on_output("docker compose fehlt – bitte Docker aktualisieren.")
+            return False
+
+        command = ["docker", "compose", "up", "-d"] + (["--build"] if rebuild else [])
+        if not self.runner.run(command).ok:
+            self.on_output("Container konnten nicht gestartet werden.")
+            return False
+        if not self.wait_for_health():
+            return False
+
+        model_root = self.root / "models"
+        segmentation = list((model_root / "sherpa" / "segmentation").glob("*.onnx"))
+        embedding = list((model_root / "sherpa" / "embedding").glob("*.onnx"))
+        if segmentation and embedding:
+            self.on_output("Sprecher-Modelle vorhanden.")
+        else:
+            self.on_output("Lade Sprecher-Modelle (einmalig, ca. 35 MB) …")
+            fetch = self.runner.run([sys.executable, str(self.root / "scripts" / "fetch_models.py")])
+            if not fetch.ok:
+                self.on_output("Hinweis: Sprecher-Modelle fehlen – Trennung bleibt inaktiv.")
+
+        model = ollama_model(self.settings)
+        self.on_output(f"Prüfe LLM-Modell ({model}) …")
+        listing = self._capture(
+            ["docker", "compose", "exec", "-T", "ollama", "ollama", "list"], timeout=30
+        )
+        if listing.ok and model.split(":")[0] in listing.text:
+            self.on_output("LLM-Modell vorhanden.")
+        else:
+            pull = self.runner.run(
+                ["docker", "compose", "exec", "-T", "ollama", "ollama", "pull", model]
+            )
+            if not pull.ok:
+                self.on_output(
+                    "Hinweis: LLM-Modell nicht geladen – KI-Auswertung später nachholbar."
+                )
+
+        if with_client and not self.ensure_client():
+            return False
+        self.on_output("Einrichtung abgeschlossen.")
+        return True
+
+    # -- Starten / Stoppen ---------------------------------------------------
+    def start_backend(self, *, rebuild: bool = False, wait: bool = True) -> bool:
+        self.refresh()
+        env_file = self.root / ".env"
+        if not env_file.is_file() or not self.token:
+            _, messages = ensure_env(env_file)
+            for message in messages:
+                self.on_output("  " + message)
+            self.refresh()
+        if not self.docker_ready() and not self.start_docker():
+            self.on_output("Docker ist nicht bereit.")
+            return False
+        if not self.compose_ready():
+            self.on_output("docker compose fehlt – bitte Docker aktualisieren.")
+            return False
+        command = ["docker", "compose", "up", "-d"] + (["--build"] if rebuild else [])
+        if not self.runner.run(command).ok:
+            self.on_output("Backend konnte nicht gestartet werden.")
+            return False
+        return self.wait_for_health() if wait else True
+
+    def stop_backend(self) -> bool:
+        self.on_output("Stoppe Container …")
+        ok = self.runner.run(["docker", "compose", "down"]).ok
+        self.on_output("Container gestoppt." if ok else "Stoppen fehlgeschlagen.")
+        return ok
+
+    def open_frontend(self) -> str:
+        self.refresh()
+        self.on_output(f"Öffne {self.url} im Browser …")
+        self._browser(self.url)
+        return self.url
+
+    def start_recorder(self) -> Any:
+        """Aufnahme-Fenster (Client-GUI) in eigenem Prozess starten."""
+        python = venv_python()
+        if not python.is_file():
+            raise RuntimeError(
+                "Client-Umgebung fehlt – bitte zuerst „Fehlendes installieren“ ausführen."
+            )
+        self.refresh()
+        env = {**os.environ, "SMEMO_ROOT": str(self.root), "SMEMO_API": self.url}
+        if self.token:
+            env["SMEMO_TOKEN"] = self.token
+        executable = venv_pythonw() or python
+        command = [str(executable), "-m", "smemo_client", "gui"]
+        kwargs: dict[str, Any] = {"cwd": str(self.root), "env": env}
+        if not WINDOWS:
+            kwargs["start_new_session"] = True
+        process = self._popen(command, **kwargs)
+        self.recorder_process = process
+        self.on_output(f"Aufnahme-Fenster gestartet (PID {getattr(process, 'pid', '?')}).")
+        return process
+
+    def start_everything(
+        self,
+        *,
+        open_browser: bool = True,
+        open_recorder: bool = True,
+        rebuild: bool = False,
+    ) -> bool:
+        self.on_output("== Alles starten ==")
+        if not self.start_backend(rebuild=rebuild):
+            return False
+        if open_browser:
+            self.open_frontend()
+        if open_recorder:
+            try:
+                self.start_recorder()
+            except RuntimeError as exc:
+                self.on_output(str(exc))
+        return True

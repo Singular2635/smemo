@@ -24,6 +24,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     progress         INTEGER NOT NULL DEFAULT 0,
     error            TEXT NOT NULL DEFAULT '',
     language         TEXT NOT NULL DEFAULT '',
+    detected_language TEXT NOT NULL DEFAULT '',
+    language_report  TEXT NOT NULL DEFAULT '{}',
     source           TEXT NOT NULL DEFAULT 'upload',
     capture_source   TEXT NOT NULL DEFAULT '',
     live             INTEGER NOT NULL DEFAULT 0,
@@ -186,6 +188,15 @@ class Database:
         if "speaker_count" not in session_columns:
             self.execute(
                 "ALTER TABLE sessions ADD COLUMN speaker_count INTEGER NOT NULL DEFAULT 0"
+            )
+        # Erkannte Sprache + Sprachbericht (Sprachen/Dialekt je Aufnahme).
+        if "detected_language" not in session_columns:
+            self.execute(
+                "ALTER TABLE sessions ADD COLUMN detected_language TEXT NOT NULL DEFAULT ''"
+            )
+        if "language_report" not in session_columns:
+            self.execute(
+                "ALTER TABLE sessions ADD COLUMN language_report TEXT NOT NULL DEFAULT '{}'"
             )
         # Bestehende, abgeschlossene Sessions gelten als vollständig.
         self.execute("UPDATE sessions SET progress = 100 WHERE status = 'completed' AND progress = 0")
