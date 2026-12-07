@@ -846,6 +846,55 @@ In der Übersichtsliste gibt es zusätzlich einen Mini-Balken je Aufnahme.
   Benutzer sehen weiterhin **nur eigene** Aufnahmen; der `user`-Filter wird bei
   Nicht-Admins ignoriert.
 
+## 4g. Zugriff von außen (LAN/Internet) & TLS-Zertifikate
+
+**Standardmäßig kein Außenzugriff.** API (8080) und Ollama (11434) sind nur an
+`127.0.0.1` gebunden (Compose mappt auf Loopback). Andere Geräte erreichen den
+Server also nicht – nur der Rechner selbst.
+
+**LAN-Zugriff läuft ausschließlich über TLS (Caddy).** In der `.env` setzen:
+
+* `SMEMO_LAN_BIND=0.0.0.0`
+* `SMEMO_PUBLIC_HOST=smemo.lan` (der Name, unter dem Smemo erreichbar ist)
+* `SMEMO_PUBLIC_ORIGIN=https://smemo.lan:8443`
+* `SMEMO_ALLOWED_HOSTS=smemo.lan,192.168.1.20` (Name + IPs, unter denen zugegriffen wird)
+* `SMEMO_COOKIE_SECURE=always`, `SMEMO_HSTS_SECONDS=31536000`
+
+Caddy veröffentlicht dann `https://<host>:8443` nach außen und leitet an die – intern
+weiterhin nur auf Loopback laufende – API weiter. TLS-Proxy starten:
+`docker compose --profile lan up -d --wait`.
+
+**Zertifikate erzeugen (lokale CA + Server-Zertifikat):** Launcher → **Setup-Assistent
+→ „LAN mit TLS“**, oder im Backend-Environment
+`python -m app.certificates --host smemo.lan --ip 192.168.1.20 --out certs`.
+Erzeugt in `certs/` (per `.gitignore` ausgeschlossen): `smemo-ca.crt` (PEM),
+`smemo-ca.cer` (DER), `server.crt` + `server.key` (für Caddy), `smemo-server.pfx`
+(PKCS#12, Passwort aus dem Setup) sowie `certs/INSTALL.txt`.
+
+**CA auf den Geräten installieren** (sonst Zertifikatswarnung im Browser/App):
+
+| System | Vorgehen |
+|---|---|
+| Windows | `smemo-ca.crt` doppelklicken → „Vertrauenswürdige Stammzertifizierungsstellen“, oder `certutil -addstore -f Root smemo-ca.crt` |
+| Linux | `sudo cp smemo-ca.crt /usr/local/share/ca-certificates/ && sudo update-ca-certificates` (Firefox/Chromium nutzen teils eigene Speicher) |
+| macOS | Schlüsselbund → „Immer vertrauen“, oder `sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain smemo-ca.crt` |
+| Android | `smemo-ca.cer` als „CA-Zertifikat“ installieren (Einstellungen → Sicherheit) |
+| iOS | `smemo-ca.cer` als Profil installieren → Einstellungen → Allgemein → Info → Zertifikatsvertrauen aktivieren |
+
+Die exakten Schritte je System stehen automatisch in `certs/INSTALL.txt`
+(auch ausgeben mit `python -m app.certificates --print-install-help`).
+
+**Eigenes Zertifikat statt der lokalen CA:** passendes Zertifikat + Schlüssel (PEM,
+inkl. Zwischenzertifikaten) als `certs/server.crt` und `certs/server.key` ablegen – Caddy
+nutzt genau diese Dateien (`tls /certs/server.crt /certs/server.key`). Der Name muss zu
+`SMEMO_PUBLIC_HOST` passen. Ein **öffentlich vertrauenswürdiges** Zertifikat
+(z. B. Let's Encrypt) erspart die CA-Installation auf den Geräten, setzt aber eine
+öffentliche Domain voraus (für `smemo.lan`/private IPs gibt es kein öffentliches Zertifikat).
+
+**Zugriff aus dem Internet:** erfordert Portfreigabe/Reverse-Proxy/DynDNS – HTTPS ist
+Pflicht. Sicherer als eine Portfreigabe ist ein **VPN** (z. B. WireGuard/Tailscale);
+Smemo ist Local-First gebaut.
+
 ## 5. Verifikation (konkrete Tests)
 
 ```powershell
