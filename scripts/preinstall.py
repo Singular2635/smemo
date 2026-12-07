@@ -39,7 +39,7 @@ import sys
 from pathlib import Path
 
 MIN_PYTHON = (3, 10)
-PREINSTALL_VERSION = "1.3"
+PREINSTALL_VERSION = "1.4"
 CLIENT_VENV = ".venv-client"
 BACKEND_VENV = ".venv"
 DIRECTORIES = ("data", "models", "models/sherpa", "models/whisper", "models/hf")
@@ -68,16 +68,24 @@ else:
 """
 
 
+def venv_package() -> str:
+    """Name des Distro-Pakets für ``venv``/``ensurepip`` (z. B. ``python3.12-venv``)."""
+    minor = sys.version_info.minor
+    if sys.version_info.major == 3:
+        return f"python3.{minor}-venv"
+    return f"python{sys.version_info.major}.{minor}-venv"
+
+
 def venv_hint() -> str:
     """Konkreter Installationsbefehl für das ``venv``-Modul (je nach System)."""
-    version = f"{sys.version_info.major}.{sys.version_info.minor}"
+    package = venv_package()
     if os.name == "nt":
         return (
             "Python reparieren/neu installieren (Modul 'venv' muss vorhanden sein): "
             "py -3 -m ensurepip --upgrade"
         )
     if shutil.which("apt-get"):
-        return f"sudo apt install python3-venv python3.{version}-venv python3-tk"
+        return f"sudo apt install python3-venv {package} python3-tk"
     if shutil.which("dnf") or shutil.which("yum"):
         return "sudo dnf install python3 python3-pip python3-tkinter"
     if shutil.which("pacman"):
@@ -86,7 +94,7 @@ def venv_hint() -> str:
         return "sudo zypper install python3 python3-tk"
     if sys.platform == "darwin":
         return "brew install python"
-    return "Paket mit dem venv-Modul installieren (z. B. python3-venv)"
+    return f"Paket mit dem venv-Modul installieren (Debian/Ubuntu: {package})"
 
 
 # Reihenfolge zählt: erster Treffer gewinnt.
@@ -377,6 +385,42 @@ def _last_line(text: str) -> str:
     return lines[-1] if lines else ""
 
 
+def _venv_cause(output: str) -> str:
+    """Aus der venv-Ausgabe die **Ursache** benennen (nicht die letzte Zeile).
+
+    Debian/Ubuntu endet mit ``Failing command: …/bin/python3`` – die eigentliche
+    Ursache (``ensurepip is not available``) steht darüber.
+    """
+    text = output or ""
+    lowered = text.lower()
+    if "ensurepip" in lowered:
+        package = venv_package()
+        return (
+            f"ensurepip fehlt – Paket {package} installieren "
+            f"(Debian/Ubuntu: sudo apt install {package} python3-venv)"
+        )
+    if "no space left" in lowered:
+        return "kein Speicherplatz mehr auf dem Datenträger"
+    if "permission denied" in lowered:
+        return "keine Schreibrechte im Projektordner (venv nicht mit sudo anlegen)"
+    lines = [
+        line.strip()
+        for line in text.splitlines()
+        if line.strip() and not line.strip().lower().startswith("failing command")
+    ]
+    return lines[-1] if lines else "unbekannter Fehler"
+
+
+def _output_lines(text: str, limit: int = 8) -> list[str]:
+    """Aussagekräftige Zeilen einer Ausgabe (ohne ``Failing command``)."""
+    lines = [
+        line.rstrip()
+        for line in (text or "").strip().splitlines()
+        if line.strip() and not line.strip().lower().startswith("failing command")
+    ]
+    return lines[:limit]
+
+
 def _repair_pip(
     python: Path,
     reporter: Reporter,
@@ -438,15 +482,14 @@ def create_venv(
         check=False,
     )
     if result.returncode != 0 or not python.is_file():
-        detail = _last_line(result.stderr) or _last_line(result.stdout)
-        message = f"{name} konnte nicht angelegt werden"
-        if detail:
-            message += f" – {detail}"
-        reporter.fail(message)
+        raw = (result.stderr or "") + (result.stdout or "")
+        reporter.fail(f"{name} konnte nicht angelegt werden – {_venv_cause(raw)}")
+        for line in _output_lines(raw):
+            reporter.info(line)
         reporter.info(f"Hilfe: {venv_hint()}")
         return None
     if not pip_available(python):
-        reporter.fail(f"{name} wurde ohne pip angelegt (ensurepip fehlt)")
+        reporter.fail(f"{name} wurde ohne pip angelegt – {_venv_cause('ensurepip')}")
         reporter.info(f"Hilfe: {venv_hint()}")
         reporter.info(f"Danach: rm -rf {target} und erneut ausführen")
         return None

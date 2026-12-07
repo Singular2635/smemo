@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -383,6 +384,65 @@ def test_version_flag(capsys: pytest.CaptureFixture[str]) -> None:
     out = capsys.readouterr().out
     assert preinstall.PREINSTALL_VERSION in out
     assert "preinstall.py" in out
+
+
+def test_linux_wrapper_builds_correct_venv_package() -> None:
+    """``python3.${PY_MINOR}-venv`` – nicht ``python3.3.12-venv``."""
+    text = (REPO_ROOT / "scripts" / "pre-install.sh").read_text(encoding="utf-8")
+    assert 'VENV_PKG="python3.${PY_MINOR}-venv"' in text
+    assert "python3.${PY_VERSION}-venv" not in text
+
+
+def test_venv_package_name_matches_distro_scheme() -> None:
+    """Kein ``python3.3.13-venv``: Paket heißt ``python3.<minor>-venv``."""
+    name = preinstall.venv_package()
+    assert name == f"python3.{sys.version_info.minor}-venv"
+    assert "3.3." not in name
+
+
+def test_venv_cause_names_ensurepip_not_last_line() -> None:
+    """Debian endet mit 'Failing command' – die Ursache steht darüber."""
+    debian = (
+        "The virtual environment was not created successfully because ensurepip is not "
+        "available.  On Debian/Ubuntu systems, you need to install the python3-venv "
+        "package using the following command.\n\n"
+        "    apt install python3.12-venv\n\n"
+        "You may need to use sudo with that command.\n"
+        "Failing command: /home/smemo/smemo/.venv-client/bin/python3"
+    )
+    cause = preinstall._venv_cause(debian)
+    assert "ensurepip" in cause
+    assert preinstall.venv_package() in cause
+    assert "apt install" in cause
+    assert "Failing command" not in cause
+
+
+def test_venv_cause_other_errors() -> None:
+    assert "Speicherplatz" in preinstall._venv_cause("OSError: [Errno 28] No space left on device")
+    assert "Schreibrechte" in preinstall._venv_cause("Permission denied: '/x/y'")
+    assert preinstall._venv_cause("") == "unbekannter Fehler"
+
+
+def test_create_venv_failure_shows_cause_and_apt_command(
+    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    debian = (
+        "The virtual environment was not created successfully because ensurepip is not "
+        "available.\n    apt install python3.12-venv\n"
+        "Failing command: /home/smemo/smemo/.venv-client/bin/python3"
+    )
+    monkeypatch.setattr(
+        preinstall.subprocess,
+        "run",
+        lambda *a, **k: SimpleNamespace(returncode=1, stdout="", stderr=debian),
+    )
+    monkeypatch.setattr(preinstall, "venv_hint", lambda: "sudo apt install python3-venv")
+    reporter = preinstall.Reporter()
+    assert preinstall.create_venv(project, ".venv-client", reporter) is None
+    assert "ensurepip" in reporter.failures[0]
+    assert "Failing command" not in reporter.failures[0]
+    out = capsys.readouterr().out
+    assert "apt install python3.12-venv" in out  # Originalausgabe wird gezeigt
 
 
 def test_pip_index_args() -> None:

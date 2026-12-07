@@ -189,12 +189,13 @@ verify_venv() {
 }
 
 if ! verify_venv "$PYTHON_BIN"; then
-  PY_VERSION="$("$PYTHON_BIN" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null)"
+  PY_MINOR="$("$PYTHON_BIN" -c 'import sys; print(sys.version_info[1])' 2>/dev/null)"
+  VENV_PKG="python3.${PY_MINOR}-venv"
   warn "venv-Erzeugung schlägt fehl (Modul venv ist da, aber ensurepip fehlt)."
   if [[ "$SKIP_SYSTEM" != "1" && -n "$PM" ]]; then
-    say "Installiere venv-Paket nach (python3-venv / python3.${PY_VERSION}-venv) ..."
+    say "Installiere venv-Paket nach (${VENV_PKG} / python3-venv) ..."
     case "$PM" in
-      apt) run $SUDO apt-get install -y --no-install-recommends "python3.${PY_VERSION}-venv" python3-venv || true ;;
+      apt) run $SUDO apt-get install -y --no-install-recommends "$VENV_PKG" python3-venv || true ;;
       dnf|yum) run $SUDO dnf install -y python3-pip || true ;;
       pacman) run $SUDO pacman -S --needed --noconfirm python || true ;;
       zypper) run $SUDO zypper --non-interactive install python3-pip || true ;;
@@ -203,7 +204,7 @@ if ! verify_venv "$PYTHON_BIN"; then
   fi
   verify_venv "$PYTHON_BIN" || die "venv lässt sich nicht anlegen.
 Hilfe:
-  * Debian/Ubuntu: sudo apt install python3-venv python3.${PY_VERSION}-venv
+  * Debian/Ubuntu: sudo apt install python3-venv ${VENV_PKG}
   * Fedora:        sudo dnf install python3 python3-pip
   * Arch:          sudo pacman -S python
   * Prüfen:        \"$PYTHON_BIN\" -m venv /tmp/probe && rm -rf /tmp/probe"
