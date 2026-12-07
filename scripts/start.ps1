@@ -1,10 +1,11 @@
-# Smemo Startskript - startet alles ohne Rueckfragen (Doppelklick auf start.cmd).
-#   .\start.ps1                 baut (cached) + startet + oeffnet Browser
-#   .\start.ps1 -NoBuild        ohne Neubau starten
-#   .\start.ps1 -SkipModelPull  Ollama-Modell nicht automatisch laden
-#   .\start.ps1 -NoBrowser      Browser nicht oeffnen
-#   .\start.ps1 -Gui            nach dem Start das Aufnahme-Fenster oeffnen
-#   .\start.ps1 -Record         nach dem Start direkt aufnehmen (Konsole)
+# Smemo Startskript - startet alles ohne Rueckfragen.
+#   .\scripts\start.cmd            Doppelklick (Windows)
+#   .\scripts\start.ps1            baut (cached) + startet + oeffnet Browser
+#   .\scripts\start.ps1 -NoBuild   ohne Neubau starten
+#   .\scripts\start.ps1 -SkipModelPull  Ollama-Modell nicht automatisch laden
+#   .\scripts\start.ps1 -NoBrowser Browser nicht oeffnen
+#   .\scripts\start.ps1 -Gui       nach dem Start das Aufnahme-Fenster oeffnen
+#   .\scripts\start.ps1 -Record    nach dem Start direkt aufnehmen (Konsole)
 param(
     [switch]$NoBuild,
     [switch]$SkipModelPull,
@@ -17,7 +18,9 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-Set-Location -LiteralPath $PSScriptRoot
+# Skripte liegen in scripts/ - gearbeitet wird im Projektordner.
+$Root = Split-Path -Parent $PSScriptRoot
+Set-Location -LiteralPath $Root
 
 function Say($text) { Write-Host "   $text" }
 function Head($text) { Write-Host ""; Write-Host "== $text" -ForegroundColor Cyan }
@@ -50,8 +53,8 @@ Say "Docker bereit"
 
 # --- 2) Konfiguration --------------------------------------------------------
 Head "Konfiguration pruefen"
-$envPath = Join-Path $PSScriptRoot ".env"
-$examplePath = Join-Path $PSScriptRoot ".env.example"
+$envPath = Join-Path $Root ".env"
+$examplePath = Join-Path $Root ".env.example"
 
 if (-not (Test-Path -LiteralPath $envPath)) {
     if (-not (Test-Path -LiteralPath $examplePath)) { Fail ".env.example fehlt." }
@@ -92,10 +95,17 @@ foreach ($line in (Get-Content -LiteralPath $envPath)) {
 }
 $port = "8080"
 if ($settings.ContainsKey("SMEMO_PORT") -and $settings["SMEMO_PORT"].Length -gt 0) { $port = $settings["SMEMO_PORT"] }
-$model = "llama3.1:8b"
-if ($settings.ContainsKey("SMEMO_OLLAMA_MODEL") -and $settings["SMEMO_OLLAMA_MODEL"].Length -gt 0) { $model = $settings["SMEMO_OLLAMA_MODEL"] }
 $token = ""
 if ($settings.ContainsKey("SMEMO_API_TOKEN")) { $token = $settings["SMEMO_API_TOKEN"] }
+
+# Einstellungen stehen in config.json (Launcher -> Einstellungen)
+$config = $null
+$configPath = Join-Path $Root "config.json"
+if (Test-Path -LiteralPath $configPath) {
+    try { $config = Get-Content -LiteralPath $configPath -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $config = $null }
+}
+$model = "llama3.1:8b"
+if ($null -ne $config -and $config.ollama_model) { $model = [string]$config.ollama_model }
 $baseUrl = "http://127.0.0.1:" + $port
 
 # --- 3) Container ------------------------------------------------------------
@@ -127,8 +137,8 @@ Say "API antwortet"
 
 # --- 5) Modelle --------------------------------------------------------------
 Head "Sprecher-Modelle pruefen"
-$segmentation = Join-Path $PSScriptRoot "models\sherpa\segmentation\*.onnx"
-$embedding = Join-Path $PSScriptRoot "models\sherpa\embedding\*.onnx"
+$segmentation = Join-Path $Root "models\sherpa\segmentation\*.onnx"
+$embedding = Join-Path $Root "models\sherpa\embedding\*.onnx"
 $hasModels = (Test-Path -Path $segmentation) -and (Test-Path -Path $embedding)
 
 if ($hasModels) {
@@ -139,7 +149,7 @@ if ($hasModels) {
     Say "Python nicht gefunden - bitte scripts\fetch_models.py manuell ausfuehren"
 } else {
     Say "lade Modelle (einmalig, ca. 35 MB) ..."
-    python (Join-Path $PSScriptRoot "scripts\fetch_models.py")
+    python (Join-Path $Root "scripts\fetch_models.py")
 }
 
 Head ("LLM-Modell pruefen (" + $model + ")")

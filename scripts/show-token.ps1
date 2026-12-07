@@ -3,7 +3,7 @@
 #   .\scripts\show-token.ps1
 $envPath = Join-Path (Split-Path -Parent $PSScriptRoot) ".env"
 if (-not (Test-Path -LiteralPath $envPath)) {
-    Write-Host ".env nicht gefunden - bitte zuerst .\start.ps1 ausfuehren." -ForegroundColor Yellow
+    Write-Host ".env nicht gefunden - bitte zuerst .\scripts\start.ps1 ausfuehren." -ForegroundColor Yellow
     exit 1
 }
 

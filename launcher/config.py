@@ -100,8 +100,3 @@ def base_url(settings: dict[str, str] | None = None) -> str:
 def api_token(settings: dict[str, str] | None = None) -> str:
     values = settings if settings is not None else read_env()
     return (values.get("SMEMO_API_TOKEN") or "").strip()
-
-
-def ollama_model(settings: dict[str, str] | None = None) -> str:
-    values = settings if settings is not None else read_env()
-    return (values.get("SMEMO_OLLAMA_MODEL") or "").strip() or "llama3.1:8b"

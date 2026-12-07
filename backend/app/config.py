@@ -6,13 +6,77 @@ Alle Werte kommen aus Umgebungsvariablen mit Prefix ``SMEMO_`` oder aus einer
 
 from __future__ import annotations
 
+import json
+import logging
+import os
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
 from pydantic import field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import (
+    BaseSettings,
+    PydanticBaseSettingsSource,
+    SettingsConfigDict,
+)
 
-__version__ = "0.3.0"
+logger = logging.getLogger(__name__)
+
+__version__ = "0.4.0"
+
+# Einstellungen liegen in config.json (kein Secret). Pfad überschreibbar über
+# SMEMO_CONFIG_FILE; ein leerer Wert deaktiviert die Datei (z. B. in Tests).
+CONFIG_FILE_ENV = "SMEMO_CONFIG_FILE"
+DEFAULT_CONFIG_FILE = "config.json"
+
+
+def resolve_config_file() -> Path | None:
+    """Pfad zur ``config.json`` (oder ``None``, wenn nicht vorhanden/gewünscht)."""
+    raw = os.environ.get(CONFIG_FILE_ENV)
+    if raw is not None and not raw.strip():
+        return None
+    candidate = Path(raw.strip()) if raw and raw.strip() else Path(DEFAULT_CONFIG_FILE)
+    if not candidate.is_absolute():
+        candidate = Path.cwd() / candidate
+    return candidate if candidate.is_file() else None
+
+
+class JsonConfigSource(PydanticBaseSettingsSource):
+    """Liest Einstellungen aus ``config.json`` (flache Schlüssel = Feldnamen).
+
+    Präzedenz: Init-Argumente > Umgebungsvariablen > ``.env`` > ``config.json``
+    > Defaults. So bleiben Port/Token/Secrets in der Umgebung und Einstellungen
+    in der JSON-Datei.
+    """
+
+    def __init__(self, settings_cls: type[BaseSettings], path: Path) -> None:
+        super().__init__(settings_cls)
+        self.path = path
+
+    def get_field_value(self, field: Any, field_name: str) -> tuple[Any, str, bool]:
+        # Die Datei wird komplett in __call__ gelesen.
+        return None, field_name, False
+
+    def __call__(self) -> dict[str, Any]:
+        try:
+            payload = json.loads(self.path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError) as exc:
+            logger.warning("config.json nicht lesbar (%s): %s", self.path, exc)
+            return {}
+        if not isinstance(payload, dict):
+            logger.warning("config.json muss ein JSON-Objekt sein: %s", self.path)
+            return {}
+        allowed = set(self.settings_cls.model_fields)
+        values: dict[str, Any] = {}
+        for key, value in payload.items():
+            name = str(key).strip()
+            if name.upper().startswith("SMEMO_"):
+                name = name[6:]
+            name = name.lower()
+            if name in allowed:
+                values[name] = value
+        return values
+
 
 DEFAULT_AUDIO_EXTENSIONS: tuple[str, ...] = (
     "wav",
@@ -111,6 +175,26 @@ class Settings(BaseSettings):
     mock_pipeline: bool = False
 
     # --- Validierung --------------------------------------------------------
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        sources: list[PydanticBaseSettingsSource] = [
+            init_settings,
+            env_settings,
+            dotenv_settings,
+        ]
+        config_file = resolve_config_file()
+        if config_file is not None:
+            sources.append(JsonConfigSource(settings_cls, config_file))
+        sources.append(file_secret_settings)
+        return tuple(sources)
+
     @field_validator("whisper_download_root", "diarization_model_dir", mode="before")
     @classmethod
     def _blank_to_none(cls, value: object) -> object:
@@ -197,6 +281,11 @@ class Settings(BaseSettings):
     @property
     def token_required(self) -> bool:
         return bool(self.api_token.strip())
+
+    @property
+    def config_file(self) -> Path | None:
+        """Aktive Einstellungsdatei (für Diagnose/UI)."""
+        return resolve_config_file()
 
     def ensure_directories(self) -> None:
         for directory in (

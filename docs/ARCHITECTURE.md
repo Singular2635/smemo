@@ -101,7 +101,7 @@ Local-Only-Guard: Remote-URLs nur mit `SMEMO_ALLOW_REMOTE_LLM=true`.
    getrennten Spuren (Mikrofon + System) zählt die Mikrofon-Spur als „Ich“ und wird
    abgezogen. Pro Clusterzahl wird eine Pipeline-Instanz gecacht.
 3. **Gruppierung** (`pipeline/speaker_groups.py`): Cluster mit Cosine-Ähnlichkeit
-   ≥ `SMEMO_SPEAKER_MERGE_THRESHOLD` werden zu **einer Person** zusammengeführt –
+   ≥ `speaker_merge_threshold` (config.json) werden zu **einer Person** zusammengeführt –
    auch über Spuren hinweg (z. B. gleiche Stimme in mehreren Abschnitten).
    Die Mikrofon-Spur wird nie mit Remote-Spuren verschmolzen.
 4. **Glättung**: Cluster unter `SMEMO_MIN_SPEAKER_SEGMENT_MS` (Räuspern, einzelnes Wort)
@@ -127,7 +127,7 @@ und mit `track=<track_id>` eine einzelne Spur. Aufgenommene Spuren starten
 gleichzeitig, daher ist die Addition sampleweise zulässig; bei Übersteuerung wird auf
 99 % Pegel skaliert.
 
-Ohne Modelle (`SMEMO_DIARIZATION_ENGINE=none`) oder bei nicht-sprachlichem Audio
+Ohne Modelle (`diarization_engine` = `none` in `config.json`) oder bei nicht-sprachlichem Audio
 liefert die Pipeline weiterhin ein Transkript mit einem Sammel-Sprecher.
 
 ## 5. Erweiterungspunkte

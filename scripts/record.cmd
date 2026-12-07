@@ -1,7 +1,8 @@
 @echo off
 rem Doppelklick-Aufnahme: startet Backend bei Bedarf und nimmt sofort auf.
+rem Liegt in scripts/ - gearbeitet wird im Projektordner.
 setlocal
-cd /d "%~dp0"
+cd /d "%~dp0.."
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0record.ps1" %*
 set "EXITCODE=%ERRORLEVEL%"
 echo.

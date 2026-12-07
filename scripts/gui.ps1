@@ -1,10 +1,10 @@
 # Smemo Aufnahme-GUI - startet bei Bedarf das Backend und oeffnet das Fenster.
 #
-#   .\gui.cmd                 Doppelklick: Backend (falls noetig) + Aufnahme-Fenster
-#   .\gui.ps1                 dito aus PowerShell
-#   .\gui.ps1 -NoBackend      Fenster ohne vorherigen Backend-Check oeffnen
+#   .\scripts\gui.cmd             Doppelklick: Backend (falls noetig) + Aufnahme-Fenster
+#   .\scripts\gui.ps1             dito aus PowerShell
+#   .\scripts\gui.ps1 -NoBackend  Fenster ohne vorherigen Backend-Check oeffnen
 #
-# Im Fenster: Quellen hinzufuegen (Mikrofon, Programm/Ausgabe), Pegel pruefen,
+# Im Fenster: Quellen hinzufuegen (Mikrofon, Ausgang, Programm), Pegel pruefen,
 # Aufnahme starten, pausieren und stoppen.
 param(
     [switch]$NoBackend,
@@ -12,14 +12,16 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-Set-Location -LiteralPath $PSScriptRoot
+# Skripte liegen in scripts/ - gearbeitet wird im Projektordner.
+$Root = Split-Path -Parent $PSScriptRoot
+Set-Location -LiteralPath $Root
 
 function Say($text) { Write-Host "   $text" }
 function Head($text) { Write-Host ""; Write-Host "== $text" -ForegroundColor Cyan }
 function Fail($text) { Write-Host ""; Write-Host "FEHLER: $text" -ForegroundColor Red; exit 1 }
 
 # --- Konfiguration lesen ------------------------------------------------------
-$envPath = Join-Path $PSScriptRoot ".env"
+$envPath = Join-Path $Root ".env"
 $settings = @{}
 if (Test-Path -LiteralPath $envPath) {
     foreach ($line in (Get-Content -LiteralPath $envPath)) {
@@ -57,14 +59,14 @@ if (-not $NoBackend) {
 
 # --- 2) Aufnahme-Client -------------------------------------------------------
 Head "Aufnahme-Client pruefen"
-$clientPython = Join-Path $PSScriptRoot ".venv-client\Scripts\python.exe"
+$clientPython = Join-Path $Root ".venv-client\Scripts\python.exe"
 if (-not (Test-Path -LiteralPath $clientPython)) {
     $python = Get-Command python -ErrorAction SilentlyContinue
     if ($null -eq $python) { Fail "Python nicht gefunden - bitte Python 3.10+ installieren." }
     Say "Lege .venv-client an und installiere den Client (einmalig) ..."
-    & python -m venv (Join-Path $PSScriptRoot ".venv-client")
+    & python -m venv (Join-Path $Root ".venv-client")
     & $clientPython -m pip install --disable-pip-version-check --quiet --upgrade pip
-    & $clientPython -m pip install --disable-pip-version-check --quiet -e (Join-Path $PSScriptRoot "client")
+    & $clientPython -m pip install --disable-pip-version-check --quiet -e (Join-Path $Root "client")
     if ($LASTEXITCODE -ne 0) { Fail "Client-Installation fehlgeschlagen." }
 }
 Say "Client bereit"
@@ -90,7 +92,7 @@ if ([Environment]::OSVersion.Version.Build -ge 19041) {
 }
 
 # --- 3) Fenster starten -------------------------------------------------------
-$env:SMEMO_ROOT = $PSScriptRoot
+$env:SMEMO_ROOT = $Root
 $env:SMEMO_API = $Api
 if ($token.Length -gt 0) { $env:SMEMO_TOKEN = $token }
 Head "Aufnahme-Fenster oeffnen"

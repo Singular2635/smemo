@@ -7,11 +7,15 @@ dadurch ist sie in Sekunden lauffähig und überall reproduzierbar.
 from __future__ import annotations
 
 import io
+import os
 import sys
 import time
 import wave
 from collections.abc import Callable, Iterator
 from pathlib import Path
+
+# Tests bleiben unabhängig von einer lokalen config.json.
+os.environ["SMEMO_CONFIG_FILE"] = ""
 
 import numpy as np
 import pytest

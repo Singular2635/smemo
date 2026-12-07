@@ -1,7 +1,8 @@
 @echo off
 rem Doppelklick-Start für Smemo: führt start.ps1 ohne Rückfragen aus.
+rem Liegt in scripts/ - gearbeitet wird im Projektordner.
 setlocal
-cd /d "%~dp0"
+cd /d "%~dp0.."
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0start.ps1" %*
 set "EXITCODE=%ERRORLEVEL%"
 echo.

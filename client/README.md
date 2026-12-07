@@ -47,7 +47,7 @@ python -m smemo_client gui --no-preview   # ohne automatische Pegel-Vorschau
 ```
 
 Das Fenster (`smemo_client/gui.py`, Tkinter mit Sun-Valley-Design) verbindet sich
-automatisch mit dem Backend (startet es bei Bedarf über `start.ps1`), listet Mikrofone,
+automatisch mit dem Backend (startet es bei Bedarf über `scripts/start.ps1`), listet Mikrofone,
 Ausgänge und Anwendungen und bietet:
 
 * **Hinzufügen** von Mikrofonen, **Ausgängen** (Loopback) und **Programmen**
@@ -63,7 +63,7 @@ Englisch, Französisch, Italienisch, … `gsw` wird serverseitig auf Deutsch mit
 Mundart-Prompt abgebildet; die erkannte Sprache samt Dialekt-Einschätzung steht
 danach auf der Session-Seite.
 
-Beim Doppelklick-Start übernimmt `gui.cmd`/`gui.ps1` im Projektordner die Einrichtung
+Beim Doppelklick-Start übernimmt `scripts/gui.cmd`/`scripts/gui.ps1` im Projektordner die Einrichtung
 (`.venv-client`, Backend, Token, optionales `proc-tap` für Programm-Audio).
 
 ### Programm-Audio (nur Windows)
@@ -97,7 +97,7 @@ $env:SMEMO_TOKEN = "<dein Token>"
 
 ## Sprecherzahl vorgeben
 
-Mit `--speakers N` (bzw. `record.ps1 -Speakers N`) sagst du dem Backend vorab, wie
+Mit `--speakers N` (bzw. `scripts/record.ps1 -Speakers N`) sagst du dem Backend vorab, wie
 viele Personen sprechen – **dich eingerechnet**. Das ist der stärkste Hebel für eine
 stabile Sprechertrennung. `0`/weglassen = automatische Erkennung. Bei `--source split`
 wird die Zahl für die System-Spur um eins reduziert (Mikrofon gilt als „Ich“).

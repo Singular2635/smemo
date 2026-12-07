@@ -31,11 +31,17 @@ gleichwertig möglich – die Schnittstelle ist nur `POST /api/capture/sessions/
 
 ## 2. Projektstruktur
 
+Im Hauptordner liegt nur der Launcher (`smemo.cmd`/`smemo.py`/`smemo.sh`) plus
+Konfiguration (`docker-compose.yml`, `Dockerfile`, `.env`, `config.json`, `README.md`,
+`pytest.ini`). Alle Start-/Aufnahmeskripte liegen sortiert in `scripts/`.
+
 ```
-start.cmd / start.ps1 Ein-Klick-Start (Docker, .env, Modelle, Browser, optional -Record/-Gui)
-smemo.cmd / smemo.sh  Launcher-Fenster: Backend, Frontend, Aufnahme, Einrichtung
-record.cmd / record.ps1 Aufnahme mit einem Klick (startet Backend + Client selbst)
-gui.cmd / gui.ps1     Aufnahme-Fenster: Quellen wählen, Pegel, Start/Pause/Stopp
+smemo.cmd / smemo.sh  Launcher-Fenster (Backend, Frontend, Aufnahme, Einrichtung)
+scripts/start.cmd|ps1 Ein-Klick-Start (Docker, .env, Modelle, Browser, -Record/-Gui)
+scripts/record.cmd|ps1 Aufnahme mit einem Klick (startet Backend + Client selbst)
+scripts/gui.cmd|ps1   Aufnahme-Fenster: Quellen wählen, Pegel, Start/Pause/Stopp
+scripts/              weitere Helfer (fetch_models.py, show-token.ps1, smoke_test.py …)
+config.json           Einstellungen (Modelle, Sprecher, LLM, Limits) – kein Secret
 launcher/             Launcher-Logik (Pfade, .env, Befehle, Aktionen, UI, Theme)
 backend/app/          FastAPI-App (API, UI, Pipeline, Engines, Exporte)
 backend/tests/        pytest-Suite mit Mock-Engines (ohne Modelle lauffähig)
@@ -64,16 +70,32 @@ Der Launcher erkennt die Plattform und bündelt alle Startwege in einem Fenster:
 * **Voraussetzungen prüfen** und **Fehlendes installieren**: `.env` + Token,
   Docker/Compose, Container (optional neu bauen), Sprecher-Modelle, LLM-Modell und
   die Client-Umgebung (`.venv-client`, inkl. `proc-tap` auf Windows)
+* **Dunkelgraues Design** ist Standard; hell mit `SMEMO_GUI_THEME=light`
+  (`$env:SMEMO_GUI_THEME="light"` vor dem Start setzen).
 
 Das Protokoll im Fenster zeigt jeden Befehl mit Ausgabe. Für Skripte/Diagnose ohne
 GUI: `python smemo.py --check`.
 
+### Konfiguration: `.env` (Umgebung/Secrets) und `config.json` (Einstellungen)
+
+* **`.env`** enthält nur Umgebung und Secrets: `SMEMO_PORT`, `SMEMO_API_TOKEN`,
+  `SMEMO_ENABLE_DOCS`, `SMEMO_LOG_LEVEL`, `SMEMO_REMOTE_LLM_API_KEY`.
+* **`config.json`** enthält alle Einstellungen: Whisper-Modell/Gerät/Sprache,
+  Sprecher-Schwellen, LLM-Modell/Temperatur, Limits, Demo-Modus.
+  Bequem editierbar im Launcher über **Einstellungen** (Registerkarten
+  „Modelle“, „Sprecher“, „KI-Auswertung“, „Limits“); nach dem Speichern bietet
+  der Launcher „Backend jetzt neu starten“ an.
+* **Präzedenz:** Umgebungsvariablen (und `.env`) schlagen `config.json` – praktisch
+  für einmalige Tests, z. B. `$env:SMEMO_WHISPER_MODEL="medium"`.
+* Im Container wird `config.json` read-only nach `/app/config.json` gemountet
+  (`SMEMO_CONFIG_FILE`). Ohne Datei gelten die Defaults.
+
 ### Ein Klick / ohne Eingaben
 
 ```powershell
-.\start.cmd          # Doppelklick im Explorer funktioniert ebenfalls
+.\scripts\start.cmd     # Doppelklick im Explorer funktioniert ebenfalls
 # oder
-.\start.ps1          # ohne Browser: .\start.ps1 -NoBrowser
+.\scripts\start.ps1     # ohne Browser: .\scripts\start.ps1 -NoBrowser
 ```
 
 Das Skript erledigt alles selbst:
@@ -93,9 +115,9 @@ Optionen: `-NoBuild`, `-SkipModelPull`, `-SkipModelDownload`, `-NoBrowser`,
 ### Aufnahme-Fenster (GUI)
 
 ```powershell
-.\gui.cmd                  # Doppelklick: verbindet sich (startet Backend bei Bedarf)
-.\gui.ps1                  # dasselbe aus PowerShell
-.\start.ps1 -Gui           # Backend starten und direkt das Fenster öffnen
+.\scripts\gui.cmd            # Doppelklick: verbindet sich (startet Backend bei Bedarf)
+.\scripts\gui.ps1            # dasselbe aus PowerShell
+.\scripts\start.ps1 -Gui     # Backend starten und direkt das Fenster öffnen
 ```
 
 Das Fenster verbindet sich sofort mit dem Backend (startet es bei Bedarf selbst) und
@@ -109,13 +131,13 @@ zeigt dann:
   Start sichtbar („Pegel-Vorschau“), während der Aufnahme live.
 * **Start / Pause / Stopp**: Pause verwirft das Gehörte (kein Audio, keine
   Zeitgutschrift), Stopp lädt die Chunks hoch und startet die Verarbeitung.
-* Titel, Sprache, erwartete Sprecherzahl und Live-Vorschau wie in `record.ps1`.
+* Titel, Sprache, erwartete Sprecherzahl und Live-Vorschau wie in `scripts\record.ps1`.
   Sprache: **automatisch erkennen**, Deutsch, **Schweizerdeutsch (Mundart)**, Englisch, …
 * Modernes Fenster-Design (Sun Valley); dunkel mit `SMEMO_GUI_THEME=dark`
   (`$env:SMEMO_GUI_THEME="dark"` vor dem Start setzen).
 
 **Programm-Audio** nutzt WASAPI-Process-Loopback (Windows 10 2004+) über das Paket
-`proc-tap`. `gui.ps1` installiert es beim ersten Start automatisch (einmalig, inkl.
+`proc-tap`. `scripts\gui.ps1` installiert es beim ersten Start automatisch (einmalig, inkl.
 `scipy`). Ist es nicht vorhanden oder zu alt, bleibt nur die Programm-Auswahl
 deaktiviert – Mikrofon und Ausgänge funktionieren unverändert.
 
@@ -143,25 +165,25 @@ direkt auf **Schweizerdeutsch (Mundart)** zu stellen.
 ### Aufnahme mit einem Klick
 
 ```powershell
-.\record.cmd                        # Doppelklick: nimmt Mikro + Systemaudio auf
-.\record.ps1 -Source mic            # nur Mikrofon
-.\record.ps1 -Source system         # nur Systemaudio
-.\record.ps1 -Title "Weekly Sync" -Duration 1800
-.\record.ps1 -Speakers 3            # erwartete Sprecherzahl (inkl. dir) vorgeben
-.\record.ps1 -Devices               # Geräte anzeigen und beenden
+.\scripts\record.cmd                  # Doppelklick: nimmt Mikro + Systemaudio auf
+.\scripts\record.ps1 -Source mic      # nur Mikrofon
+.\scripts\record.ps1 -Source system   # nur Systemaudio
+.\scripts\record.ps1 -Title "Weekly Sync" -Duration 1800
+.\scripts\record.ps1 -Speakers 3      # erwartete Sprecherzahl (inkl. dir) vorgeben
+.\scripts\record.ps1 -Devices         # Geräte anzeigen und beenden
 ```
 
-`record.ps1` startet **bei Bedarf selbst** das Backend (`start.ps1`), legt beim ersten
+`scripts\record.ps1` startet **bei Bedarf selbst** das Backend (`scripts\start.ps1`), legt beim ersten
 Mal automatisch `.venv-client` an, installiert den Client und beginnt sofort mit der
 Aufnahme. Strg+C beendet und startet die Verarbeitung. Alternativ alles in einem
-Schritt: `.\start.ps1 -Record -Source split`.
+Schritt: `.\scripts\start.ps1 -Record -Source split`.
 
 Mit `-Speakers N` sagst du vorab, wie viele Personen sprechen (dich eingerechnet) –
 die Sprechertrennung wird dadurch deutlich stabiler. Ohne Angabe erkennt Smemo die
 Zahl automatisch.
 
 Automatisch beim Anmelden starten (optional, bewusst nicht voreingestellt):
-Verknüpfung von `record.cmd` in `shell:startup` legen – Smemo nimmt dann nach jedem
+Verknüpfung von `scripts\record.cmd` in `shell:startup` legen – Smemo nimmt dann nach jedem
 Login auf, bis du das Fenster schließt.
 
 ### Manuell (Schritt für Schritt)
@@ -255,7 +277,7 @@ für eine saubere Zuordnung:
 
 | Zeitpunkt | Weg |
 |---|---|
-| beim Aufnehmen | `.\record.ps1 -Speakers 3` bzw. `--speakers 3` im Client |
+| beim Aufnehmen | `.\scripts\record.ps1 -Speakers 3` bzw. `--speakers 3` im Client |
 | beim Upload | Feld **Sprecher (optional)** im Upload-Formular |
 | nachträglich | Zahl auf der Session-Seite eintragen → **Neu verarbeiten** |
 
@@ -274,8 +296,8 @@ als „Ich“: aus `3` werden für die System-Spur 2 erwartete Stimmen.
 4. **Zusammenführen**, wenn dieselbe Person zweimal auftaucht.
 5. **Abschnitte korrigieren** über die Sprecher-Auswahl je Zeile.
 6. **Schwellen justieren** bei kleinteiligen Ergebnissen:
-   `SMEMO_DIARIZATION_THRESHOLD` (Default 0.5) und
-   `SMEMO_SPEAKER_MERGE_THRESHOLD` (Default 0.72) in `.env`.
+   `diarization_threshold` (Default 0.5) und `speaker_merge_threshold`
+   (Default 0.72) in `config.json` (oder Launcher → Einstellungen).
 
 ## 4d. Fortschritt während der Verarbeitung
 
@@ -301,7 +323,7 @@ In der Übersichtsliste gibt es zusätzlich einen Mini-Balken je Aufnahme.
 
 # Echte Engines prüfen (Whisper + sherpa-Diarization, keine Mocks):
 python scripts\fetch_test_audio.py     # echte Sprachprobe (~500 kB, Public Asset)
-# danach in .env: SMEMO_MOCK_PIPELINE=false und SMEMO_WHISPER_MODEL=tiny
+# danach in config.json: "mock_pipeline": false und "whisper_model": "tiny"
 docker compose up -d
 # Datei models\testdata\speech-en.wav im UI hochladen -> Transkript + 2 Sprecher
 
@@ -350,19 +372,23 @@ Details: `docs/SECURITY.md`. Architektur: `docs/ARCHITECTURE.md`.
 
 ## 7. Modell-Konfiguration
 
-| Zweck | Default | Env |
+Alle Werte unten liegen in **`config.json`** (JSON-Schlüssel = Feldname, z. B.
+`whisper_model`); Umgebungsvariablen überschreiben sie bei Bedarf. Bequem
+einstellbar über den Launcher → **Einstellungen**.
+
+| Zweck | Default | Schlüssel in `config.json` |
 |---|---|---|
-| Whisper-Modell | `small` (CPU int8) | `SMEMO_WHISPER_MODEL`, `SMEMO_WHISPER_DEVICE`, `SMEMO_WHISPER_COMPUTE_TYPE` |
-| Diarization | `sherpa_onnx` | `SMEMO_DIARIZATION_ENGINE=none/sherpa_onnx/mock` |
-| Embedding-Modelle | `models/sherpa/{segmentation,embedding}` | `SMEMO_DIARIZATION_MODEL_DIR` |
-| LLM lokal (Ollama) | `llama3.1:8b` | `SMEMO_OLLAMA_MODEL`, `SMEMO_OLLAMA_URL` |
-| LLM remote (optional) | – | `SMEMO_REMOTE_LLM_URL`, `SMEMO_REMOTE_LLM_MODEL`, `SMEMO_REMOTE_LLM_API_KEY` |
-| Standard-Provider | `local` | `SMEMO_LLM_PROVIDER` |
-| Sprecher-Zusammenführung | automatisch (0.72) | `SMEMO_SPEAKER_MERGE_THRESHOLD` |
-| Kurze Cluster | 800 ms | `SMEMO_MIN_SPEAKER_SEGMENT_MS` |
+| Whisper-Modell | `small` (CPU int8) | `whisper_model`, `whisper_device`, `whisper_compute_type` |
+| Diarization | `sherpa_onnx` | `diarization_engine` = `none`/`sherpa_onnx`/`mock` |
+| Embedding-Modelle | `models/sherpa/{segmentation,embedding}` | `SMEMO_DIARIZATION_MODEL_DIR` (Pfad = Umgebung) |
+| LLM lokal (Ollama) | `llama3.1:8b` | `ollama_model` (`SMEMO_OLLAMA_URL` = Umgebung) |
+| LLM remote (optional) | – | `remote_llm_url`, `remote_llm_model` (Key: `.env`) |
+| Standard-Provider | `local` | `llm_provider` |
+| Sprecher-Zusammenführung | automatisch (0.72) | `speaker_merge_threshold` |
+| Kurze Cluster | 800 ms | `min_speaker_segment_ms` |
 
 Ohne Diarization-Modelle läuft alles weiter: die Pipeline fällt auf einen Sprecher
-zurück (Status wird im UI angezeigt). `SMEMO_MOCK_PIPELINE=true` erzeugt Demo-Ergebnisse
+zurück (Status wird im UI angezeigt). `"mock_pipeline": true` erzeugt Demo-Ergebnisse
 ohne Modelle (zum Durchklicken der UI).
 
 ## 7b. LLM-Provider, Modelle pro Schritt und eigene Kategorien
@@ -376,24 +402,30 @@ Smemo kennt zwei Provider-Typen:
 | `local` | Ollama | Standard, komplett lokal (`SMEMO_OLLAMA_URL`) |
 | `remote` (Name frei wählbar) | OpenAI-kompatibel | OpenRouter, LM Studio, vLLM, Ollama `/v1` … |
 
-Der Remote-Provider wird aktiv, sobald `SMEMO_REMOTE_LLM_URL` gesetzt ist.
+Der Remote-Provider wird aktiv, sobald `remote_llm_url` in `config.json` gesetzt ist.
 **Sicherheit:** Da Transkripte den Rechner verlassen, ist ein Remote-Endpunkt nur mit
-`SMEMO_ALLOW_REMOTE_LLM=true` erlaubt (Opt-in). Der API-Key kommt ausschließlich aus
-`.env`/Umgebung.
+`"allow_remote_llm": true` erlaubt (Opt-in). Der API-Key kommt ausschließlich aus
+`.env`/Umgebung (`SMEMO_REMOTE_LLM_API_KEY`).
 
-Beispiel **OpenRouter** in `.env`:
+Beispiel **OpenRouter** in `config.json`:
 
-```ini
-SMEMO_REMOTE_LLM_NAME=openrouter
-SMEMO_REMOTE_LLM_URL=https://openrouter.ai/api/v1
-SMEMO_REMOTE_LLM_MODEL=anthropic/claude-3.5-sonnet
-SMEMO_REMOTE_LLM_API_KEY=sk-or-...
-SMEMO_ALLOW_REMOTE_LLM=true
-# optional: Standard-Provider umstellen
-SMEMO_LLM_PROVIDER=openrouter
+```json
+{
+  "remote_llm_name": "openrouter",
+  "remote_llm_url": "https://openrouter.ai/api/v1",
+  "remote_llm_model": "anthropic/claude-3.5-sonnet",
+  "allow_remote_llm": true,
+  "llm_provider": "openrouter"
+}
 ```
 
-Danach Container neu starten (`.\start.ps1 -NoBuild`) – im UI erscheinen beide Provider
+und in `.env`:
+
+```ini
+SMEMO_REMOTE_LLM_API_KEY=sk-or-...
+```
+
+Danach Container neu starten (`.\scripts\start.ps1 -NoBuild`) – im UI erscheinen beide Provider
 mit ihren Modellen.
 
 ### Modell pro Schritt (Zusammenfassung, Action Items, Protokoll …)
@@ -404,7 +436,7 @@ Die Auswahl passiert an drei Stellen, mit klarer Vorrangregel:
    → gilt nur für diesen Lauf.
 2. **Prompt-Template:** `provider`/`model` (bei eigenen Templates im UI, bei
    Builtin-Templates im Frontmatter der `.md`-Datei) → Standard für diesen Schritt.
-3. **Standard-Provider** (`SMEMO_LLM_PROVIDER`) mit seinem Standardmodell.
+3. **Standard-Provider** (`llm_provider` in `config.json`) mit seinem Standardmodell.
 
 Beispiel: `backend/app/prompts/protocol.md`
 
@@ -482,7 +514,7 @@ Kategorien: `Kernaussagen`, `Beschlüsse`, `Risiken`, `Nächste Schritte`
 | `Unerwarteter Fehler: open() got an unexpected keyword argument 'metadata_errors'` beim Upload | PyAV ≥ 19 hat `metadata_errors` entfernt, faster-whisper 1.2.x übergab es beim Dekodieren von **Dateipfaden**. Ab 0.1.1 übergibt Smemo numpy-Arrays (PyAV-frei) und pinnt `av>=11,<14`. Lösung: `docker compose build api && docker compose up -d` (bzw. lokal `pip install "av>=11,<14" "faster-whisper>=1.0,<1.3"`). |
 | `Spracherkennung fehlgeschlagen: …` | Modell fehlt/Download fehlgeschlagen. `models/whisper` prüfen (Bind-Mount), Internet für den ersten Download, `SMEMO_WHISPER_MODEL` kontrollieren. |
 | `Ollama … nicht erreichbar` | Ollama-Container läuft nicht oder Modell fehlt: `docker compose ps`, `docker compose exec ollama ollama pull llama3.1:8b`. Status: `/api/system/info`. |
-| Remote-Provider „offline“ / blockiert | Ein Remote-Endpunkt ist nur mit `SMEMO_ALLOW_REMOTE_LLM=true` erlaubt (Opt-in, Daten verlassen den Rechner). |
+| Remote-Provider „offline“ / blockiert | Ein Remote-Endpunkt ist nur mit `"allow_remote_llm": true` in `config.json` erlaubt (Opt-in, Daten verlassen den Rechner). |
 | `HTTP 401` beim Remote-Provider | `SMEMO_REMOTE_LLM_API_KEY` fehlt/ungültig (nur in `.env`). |
 | Modell im Dropdown nicht sichtbar | Provider meldet seine Modelle über `/models`; sonst greift der Vorschlags-Katalog. Eigenes Modell einfach ins Feld „Modell“ des Templates eintragen. |
 | `Sprechertrennung inaktiv` / ein Sprecher | `scripts/fetch_models.py` noch nicht gelaufen oder `SMEMO_DIARIZATION_ENGINE=none`. Status auf der Einstellungsseite prüfen. |
