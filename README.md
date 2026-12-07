@@ -48,6 +48,7 @@ scripts/gui.cmd|ps1   Aufnahme-Fenster: Quellen wählen, Pegel, Start/Pause/Stop
 scripts/              weitere Helfer (fetch_models.py, show-token.ps1, smoke_test.py …)
 config.json           Einstellungen (Modelle, Sprecher, LLM, Limits) – kein Secret
 launcher/             Launcher-Logik (Pfade, .env, Befehle, Aktionen, UI, Theme)
+launcher.log          Protokoll der letzten Starts (lokal, wird nicht versioniert)
 backend/app/          FastAPI-App (API, UI, Pipeline, Engines, Exporte)
 backend/tests/        pytest-Suite mit Mock-Engines (ohne Modelle lauffähig)
 backend/Dockerfile    isoliertes Server-Image; Build-Context nur backend/
@@ -62,6 +63,45 @@ docker-compose.yml    api + ollama + caddy (TLS); kanonische Compose-Datei
 ```
 
 ## 3. Schnellstart
+
+### Erstinstallation – in dieser Reihenfolge
+
+```bash
+# 1) Einmalig: Systempakete (Docker, Tkinter, ffmpeg), .env + Token, Client,
+#    Modelle – startet am Ende auch das Backend.
+./scripts/pre-install.sh
+
+# 2) Einmalig: Docker-Socket-Zugriff einrichten. Nötig, wenn Schritt 1 mit
+#    „permission denied“ endet oder `check` es meldet – nach `usermod -aG docker`
+#    greift die Gruppe erst in der nächsten Sitzung, dieser Schritt überbrückt das.
+./scripts/docker-access.sh check     # Ist-Zustand (Exitcode 0 = alles nutzbar)
+./scripts/docker-access.sh fix       # Gruppe „docker“ einrichten + sofort prüfen
+
+# 3) Starten (Backend, Frontend, Aufnahme-Fenster)
+./smemo.sh                           # macOS: ./smemo.sh, Windows: smemo.cmd
+```
+
+**Windows** (kein `bash` nötig): erst
+`powershell -ExecutionPolicy Bypass -File scripts\pre-install.ps1`, dann im Launcher
+den Button **„Docker-Zugriff einrichten“** verwenden – er ruft dieselbe Logik auf.
+Docker Desktop muss dafür gestartet sein.
+
+Wenn `./scripts/docker-access.sh check` weiterhin mit Exitcode 1 endet, nennt die
+Ausgabe die Ursache (Socket-Pfad und -Rechte, Gruppe des Sockets, `DOCKER_HOST`)
+sowie den passenden nächsten Befehl.
+
+**Wenn „Backend starten“ im Fenster nichts bewirkt:** dasselbe in der Konsole
+starten – dort ist jede Zeile sichtbar, bei einem Fehlschlag inklusive
+Container-Status und der letzten API-Protokollzeilen:
+
+```bash
+./smemo.sh --start-backend     # Windows: python smemo.pyw --start-backend
+```
+
+Alle Ausgaben landen zusätzlich mit Zeitstempel in `launcher.log` im Projektordner
+(bei Bedarf direkt dort nachsehen).
+
+Diagnose ohne Änderungen: `./scripts/pre-install.sh --check`.
 
 **Neu:** Die native iOS-/Android-App liegt in [`app/`](app/README.md).
 Unter Fedora/Linux ist auch eine Installation ohne Docker möglich:
@@ -102,8 +142,10 @@ Der Launcher erkennt die Plattform und bündelt alle Startwege in einem Fenster:
   die Client-Umgebung (`.venv-client`, inkl. `proc-tap` auf Windows)
 * **Docker-Check beim Start**: Läuft Docker nicht, zeigt der Launcher rot
   „Backend kann nicht gestartet werden, weil Docker nicht gestartet werden kann“
-  (inkl. Grund: nicht installiert, Dienst aus, Compose fehlt) und deaktiviert
-  „Backend starten“, bis Docker bereit ist.
+  (inkl. Grund: nicht installiert, Dienst aus, Compose fehlt, **kein Zugriff auf
+  den Socket**) und deaktiviert „Backend starten“, bis Docker bereit ist.
+  Fehlt nur der Socket-Zugriff, ist der Button **„Docker-Zugriff einrichten“**
+  aktiv – er richtet die Gruppe ein und prüft sie sofort (kein Ab-/Anmelden).
 * **Dunkelgraues Design** ist Standard; hell mit `SMEMO_GUI_THEME=light`
   (`$env:SMEMO_GUI_THEME="light"` vor dem Start setzen).
 
@@ -287,15 +329,24 @@ Login auf, bis du das Fenster schließt.
 
 ### Frische Installation (ein Skript)
 
-**Linux/macOS** – installiert Docker, Tkinter, ffmpeg, richtet alles ein **und startet das Backend**:
+**Reihenfolge:** `pre-install.sh` → `docker-access.sh fix` → `smemo.sh`.
+Der zweite Schritt ist nur nötig, wenn der Socket-Zugriff fehlt (Meldung
+„permission denied“) – er ist idempotent und lässt sich jederzeit wiederholen.
+
+**Linux/macOS** – `pre-install.sh` installiert Docker, Tkinter, ffmpeg, richtet
+alles ein **und startet das Backend**:
 
 ```bash
-./scripts/pre-install.sh              # Systempakete + Projekt (.env, Client, Modelle) + Start
+./scripts/pre-install.sh              # 1) Systempakete + Projekt (.env, Client, Modelle) + Start
+./scripts/docker-access.sh check      # 2) Zugriff prüfen (Exitcode 0 = nutzbar)
+./scripts/docker-access.sh fix        #    Zugriff einrichten (nur wenn check != 0)
+./smemo.sh                            # 3) Launcher starten
+
 ./scripts/pre-install.sh --check      # nur prüfen (ändert nichts)
 ./scripts/pre-install.sh --dry-run    # zeigen, was passieren würde
 ./scripts/pre-install.sh --runtime podman
 ./scripts/pre-install.sh --skip start --skip whisper
-./scripts/pre-install.sh --fix-access  # nur den Docker-Socket-Zugriff einrichten
+./scripts/pre-install.sh --fix-access  # nur Schritt 2 (Docker-Zugriff einrichten)
 ```
 
 **Windows** – dasselbe über winget (Python 3.12 inkl. Tkinter, ffmpeg, Docker Desktop):
@@ -305,6 +356,10 @@ powershell -ExecutionPolicy Bypass -File scripts\pre-install.ps1
 powershell -ExecutionPolicy Bypass -File scripts\pre-install.ps1 -CheckOnly
 powershell -ExecutionPolicy Bypass -File scripts\pre-install.ps1 -SkipSystem -Skip "whisper"
 ```
+
+Schritt 2 (Docker-Zugriff) entfällt unter Windows – dort gibt es kein `sg`/`usermod`;
+Docker Desktop muss laufen, der Launcher prüft den Zugriff selbst und bietet bei
+Bedarf **„Docker-Zugriff einrichten“** an.
 
 Beide rufen denselben Kern auf (`scripts/preinstall.py`, läuft überall mit Python 3.10+):
 
@@ -328,6 +383,13 @@ Einzeln wiederholbar: `python3 scripts/preinstall.py --skip models` usw.
 die Gruppe gilt aber erst in der **nächsten** Sitzung, bis dahin scheitern
 `docker`-Befehle mit „permission denied“. Deshalb gibt es genau **ein** Skript,
 das über den Zugriff entscheidet: `scripts/docker-access.sh`.
+
+Ist der Zugriff nicht nutzbar, hilft ein Befehl (fragt einmal nach dem Passwort):
+
+```bash
+sudo ./scripts/docker-access.sh fix
+./scripts/docker-access.sh check     # Exitcode 0 = bereit
+```
 
 | Aufruf | Wirkung |
 |---|---|
@@ -845,6 +907,8 @@ Kategorien: `Kernaussagen`, `Beschlüsse`, `Risiken`, `Nächste Schritte`
 
 | Symptom | Ursache / Lösung |
 |---|---|
+| `permission denied` auf `/var/run/docker.sock`, „Backend kann nicht gestartet werden, weil Docker nicht gestartet werden kann …“ | Der Benutzer hat keinen Socket-Zugriff (Gruppe `docker` fehlt, ist in `/etc/group`, greift aber erst nach Neuanmeldung, oder der Socket gehört `root:root` – Snap/Devcontainer/WSL). `./scripts/docker-access.sh check` zeigt die Ursache, `./scripts/docker-access.sh fix` richtet sie ein (nutzt den richtigen Benutzer, auch bei `sudo`) und verifiziert sofort. Danach `./smemo.sh`. Im Launcher: Button **„Docker-Zugriff einrichten“**. |
+| „Backend starten“ scheint zu laufen, aber nichts passiert / keine Ausgabe | Der Start dauert bei den ersten Builds einige Minuten; der Launcher meldet jetzt alle 10 s einen Zwischenstand. Endgültige Klarheit gibt `./smemo.sh --start-backend` (Konsole) bzw. `launcher.log` im Projektordner. Ist der `api`-Container beendet, zeigt der Launcher automatisch `docker compose ps` und die letzten 40 Zeilen von `docker compose logs api` (typisch: fehlendes `SMEMO_API_TOKEN` in `.env`, Rechte auf `data/`, kaputtes Image). |
 | `Unerwarteter Fehler: open() got an unexpected keyword argument 'metadata_errors'` beim Upload | PyAV ≥ 19 hat `metadata_errors` entfernt, faster-whisper 1.2.x übergab es beim Dekodieren von **Dateipfaden**. Ab 0.1.1 übergibt Smemo numpy-Arrays (PyAV-frei) und pinnt `av>=11,<14`. Lösung: `docker compose build api && docker compose up -d` (bzw. lokal `pip install "av>=11,<14" "faster-whisper>=1.0,<1.3"`). |
 | `Spracherkennung fehlgeschlagen: …` | Modell fehlt/Download fehlgeschlagen. `models/whisper` prüfen (Bind-Mount), Internet für den ersten Download, `SMEMO_WHISPER_MODEL` kontrollieren. |
 | `Ollama … nicht erreichbar` | Ollama-Container läuft nicht oder Modell fehlt: `docker compose ps`, `docker compose exec ollama ollama pull llama3.1:8b`. Status: `/api/system/info`. |

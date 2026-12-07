@@ -450,18 +450,77 @@ class LauncherActions:
         self.on_output("Docker wurde nicht rechtzeitig bereit.")
         return False
 
-    def wait_for_health(self, timeout: float = 300.0, interval: float = 2.0) -> bool:
+    def wait_for_health(self, timeout: float = 180.0, interval: float = 2.0) -> bool:
+        """Warten, bis das Backend antwortet – mit Fortschritt und Abbruchgrund.
+
+        Ohne Zwischenmeldungen sah ein Start wie „passiert nichts“ aus: Der
+        Launcher wartete bis zu fünf Minuten. Jetzt wird alle 10 s der Zustand
+        gemeldet, und ist der API-Container beendet, kommen sofort dessen letzte
+        Logzeilen statt eines endlosen Wartens.
+        """
         self.on_output(f"Warte auf Backend ({self.url}) …")
         deadline = time.monotonic() + max(1.0, timeout)
+        started = time.monotonic()
         detail = ""
+        reported = 0.0
         while time.monotonic() < deadline:
             ok, detail = self.health()
             if ok:
                 self.on_output(f"Backend bereit: {self.url}")
                 return True
+            elapsed = time.monotonic() - started
+            if elapsed - reported >= 10:
+                reported = elapsed
+                self.on_output(f"… noch nicht bereit ({int(elapsed)} s): {detail}")
+                status = self.container_status()
+                if status:
+                    self.on_output("  " + status.replace(chr(10), " / "))
+                if self._containers_stopped():
+                    self.on_output(
+                        "Der API-Container ist beendet – das Backend kann so nicht "
+                        "antworten. Protokoll:"
+                    )
+                    self._report_containers(logs=True)
+                    return False
             self._sleep(interval)
         self.on_output(f"Backend antwortet nicht ({detail}).")
+        self._report_containers(logs=True)
         return False
+
+    # -- Container-Zustand (Diagnose beim Start) -----------------------------
+    def container_status(self) -> str:
+        """Einzeiler zum Zustand der Container (``docker compose ps -a``)."""
+        result = self._capture(self.docker("compose", "ps", "-a"), timeout=25)
+        if not result.ok:
+            return ""
+        lines = [line.strip() for line in result.text.splitlines() if line.strip()]
+        # Kopfzeile und Trennlinien weglassen, nur Datenzeilen zeigen.
+        data = [line for line in lines if "smemo" in line.lower()]
+        return " | ".join(data) if data else ""
+
+    def _containers_stopped(self) -> bool:
+        """Ist der API-Container beendet oder in einer Neustart-Schleife?"""
+        text = self.container_status().lower()
+        if not text:
+            return False
+        return "exited" in text or "dead" in text or "restarting" in text
+
+    def _report_containers(self, *, logs: bool = False) -> None:
+        """Container-Status (und optional das API-Log) ins Protokoll schreiben."""
+        status = self.container_status()
+        if status:
+            self.on_output("Container-Status:")
+            for part in status.split(" | "):
+                self.on_output("  " + part)
+        if logs:
+            result = self._capture(
+                self.docker("compose", "logs", "--tail", "40", "api"), timeout=40
+            )
+            lines = [line for line in result.text.splitlines() if line.strip()]
+            if lines:
+                self.on_output("Protokoll des API-Containers (letzte Zeilen):")
+                for line in lines[-40:]:
+                    self.on_output("  " + line)
 
     # -- Client-Umgebung -----------------------------------------------------
     def ensure_client(self, *, with_apps: bool = True) -> bool:
@@ -651,10 +710,41 @@ class LauncherActions:
             )
             return False
         command = self.docker("compose", "up", "-d") + (["--build"] if rebuild else [])
-        if not self.runner.run(command).ok:
-            self.on_output("Backend konnte nicht gestartet werden.")
+        result = self.runner.run(command)
+        if not result.ok:
+            self.on_output("Backend konnte nicht gestartet werden – Ausgabe oben.")
+            self._docker_failure_hint("\n".join(result.output))
+            self._report_containers(logs=True)
             return False
-        return self.wait_for_health() if wait else True
+        self.on_output("Container gestartet – prüfe Erreichbarkeit …")
+        if not wait:
+            return True
+        return self.wait_for_health()
+
+    def _docker_failure_hint(self, text: str) -> None:
+        """Typische Fehlerausgaben in einen konkreten nächsten Schritt übersetzen."""
+        lowered = (text or "").lower()
+        if "cannot open terminal" in lowered or "no tty" in lowered or "sg:" in lowered:
+            self.on_output(
+                "Hinweis: „sg“ braucht ein Terminal. Einmalig "
+                "sudo ./scripts/docker-access.sh fix (richtet „sudo -n“ ein), danach "
+                "den Launcher neu starten."
+            )
+            return
+        if "permission denied" in lowered or "access is denied" in lowered:
+            self.on_output(
+                "Hinweis: kein Zugriff auf den Docker-Socket – Button „Docker-Zugriff "
+                "einrichten“ verwenden (oder sudo ./scripts/docker-access.sh fix)."
+            )
+            return
+        if "cannot connect" in lowered or "is the docker daemon running" in lowered:
+            self.on_output(
+                "Hinweis: der Docker-Daemon läuft nicht – Docker Desktop starten bzw. "
+                "sudo systemctl start docker."
+            )
+            return
+        if "no such file" in lowered and "docker-compose.yml" in lowered:
+            self.on_output(f"Hinweis: docker-compose.yml fehlt in {self.root}.")
 
     def _ensure_docker_for_backend(self) -> None:
         """Docker bei Bedarf starten – nur wenn die CLI überhaupt vorhanden ist."""

@@ -25,16 +25,25 @@ from launcher.config import (  # noqa: E402
 
 
 class FakeRunner:
-    """Sammelt Befehle und liefert feste Rückgabecodes."""
+    """Sammelt Befehle und liefert feste Rückgabecodes (und optional Ausgabe)."""
 
-    def __init__(self, codes: dict[str, int] | None = None) -> None:
+    def __init__(
+        self,
+        codes: dict[str, int] | None = None,
+        outputs: dict[str, list[str]] | None = None,
+    ) -> None:
         self.calls: list[tuple[str, ...]] = []
         self.codes = codes or {}
+        self.outputs = outputs or {}
 
     def run(self, command, **kwargs) -> CommandResult:
         argv = tuple(str(part) for part in command)
         self.calls.append(argv)
-        return CommandResult(argv, self.codes.get(argv[0], 0), [])
+        return CommandResult(
+            argv,
+            self.codes.get(argv[0], 0),
+            list(self.outputs.get(argv[0], [])),
+        )
 
     def has(self, *parts: str) -> bool:
         return any(all(part in " ".join(call) for part in parts) for call in self.calls)
@@ -502,4 +511,104 @@ def test_resolve_falls_back_when_script_is_unusable(
     assert docker_access.resolve(probe, script=script) == docker_access.Access(
         "denied"
     )
+
+
+# -- Backend-Start: Fortschritt und Abbruchgrund -----------------------------
+def test_container_status_shows_only_smemo_lines(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(actions_module, "WINDOWS", False)
+    docker_access_as(monkeypatch, docker_access.DIRECT)
+    ps = [
+        "NAME          IMAGE   STATUS",
+        "smemo-api     local   Up 2 minutes (healthy)",
+        "smemo-ollama  ollama  Up 3 minutes",
+    ]
+    actions = make_actions(
+        tmp_path,
+        capture=capture_text({("docker", "compose", "ps", "-a"): (0, ps)}),
+    )
+    status = actions.container_status()
+    assert "smemo-api" in status and "smemo-ollama" in status
+    assert "IMAGE" not in status
+
+
+def test_containers_stopped_detects_exited(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(actions_module, "WINDOWS", False)
+    docker_access_as(monkeypatch, docker_access.DIRECT)
+    ps = ["smemo-api  local  Exited (1) 2 minutes ago"]
+    actions = make_actions(
+        tmp_path,
+        capture=capture_text({("docker", "compose", "ps", "-a"): (0, ps)}),
+    )
+    assert actions._containers_stopped() is True
+
+
+def test_containers_stopped_false_when_running(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(actions_module, "WINDOWS", False)
+    docker_access_as(monkeypatch, docker_access.DIRECT)
+    ps = ["smemo-api  local  Up 30 seconds (health: starting)"]
+    actions = make_actions(
+        tmp_path,
+        capture=capture_text({("docker", "compose", "ps", "-a"): (0, ps)}),
+    )
+    assert actions._containers_stopped() is False
+
+
+def test_wait_for_health_reports_status_and_container_logs(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Kein stummes Warten: Status alle 10 s, bei beendetem Container sofort Log."""
+    monkeypatch.setattr(actions_module, "WINDOWS", False)
+    docker_access_as(monkeypatch, docker_access.DIRECT)
+    lines: list[str] = []
+    capture = capture_text(
+        {
+            ("docker", "compose", "ps", "-a"): (0, ["smemo-api  local  Exited (1)"]),
+            ("docker", "compose", "logs", "--tail", "40", "api"): (
+                0,
+                ["api  | Traceback", "api  | SMEMO_API_TOKEN fehlt"],
+            ),
+        }
+    )
+    actions = make_actions(
+        tmp_path,
+        capture=capture,
+        health=lambda url, token: (False, "URLError"),
+        on_output=lines.append,
+    )
+    assert actions.wait_for_health(timeout=0.05, interval=0) is False
+    assert any("Backend antwortet nicht" in line for line in lines)
+    assert any("Container-Status" in line for line in lines)
+    assert any("SMEMO_API_TOKEN fehlt" in line for line in lines)
+
+
+def test_start_backend_failure_explains_access_problem(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(actions_module, "WINDOWS", False)
+    docker_access_as(monkeypatch, docker_access.DIRECT)
+    lines: list[str] = []
+    runner = FakeRunner(
+        codes={"docker": 1},
+        outputs={"docker": ["permission denied while trying to connect to the Docker API"]},
+    )
+    actions = make_actions(
+        tmp_path,
+        runner=runner,
+        capture=capture_text({("docker", "compose", "ps", "-a"): (0, ["smemo-api  local  Created"])}),
+        on_output=lines.append,
+    )
+    assert actions.start_backend() is False
+    assert any("konnte nicht gestartet werden" in line for line in lines)
+    assert any("Docker-Socket" in line for line in lines)
+    assert any("Container-Status" in line for line in lines)
+
+
+def test_start_backend_reports_progress(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(actions_module, "WINDOWS", False)
+    docker_access_as(monkeypatch, docker_access.DIRECT)
+    lines: list[str] = []
+    actions = make_actions(tmp_path, on_output=lines.append)
+    assert actions.start_backend() is True
+    assert any("Container gestartet" in line for line in lines)
+    assert any("Backend bereit" in line for line in lines)
 

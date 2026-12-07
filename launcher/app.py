@@ -12,7 +12,8 @@ from typing import Any
 
 from . import __version__
 from .actions import CheckResult, LauncherActions
-from .paths import platform_label
+from .logbook import Logbook
+from .paths import platform_label, project_root
 from .settings import read_raw
 from .settings_dialog import SettingsDialog
 from .theme import configure_theme
@@ -34,6 +35,8 @@ class LauncherApp:
 
         self.events: queue.Queue[tuple[str, Any]] = queue.Queue()
         self.actions = LauncherActions(on_output=lambda line: self._post("log", line))
+        # Jede Zeile zusätzlich auf Platte – auch wenn das Fenster zu ist.
+        self.logbook = Logbook(self.actions.root / "launcher.log")
         self.buttons: dict[str, ttk.Button] = {}
         self._busy = False
         self._closing = False
@@ -51,6 +54,7 @@ class LauncherApp:
             self._log(f"Einstellungen konnten nicht angelegt werden: {exc}")
         self._log(f"Smemo-Launcher {__version__} – {platform_label()}")
         self._log(f"Projektordner: {self.actions.root}")
+        self._log(f"Protokoll: {self.logbook.path}")
         self._refresh_status()
         self._schedule_status()
 
@@ -182,6 +186,7 @@ class LauncherApp:
     def _log(self, message: str) -> None:
         if self._closing:
             return
+        self.logbook.write(message)
         self.log_widget.configure(state="normal")
         self.log_widget.insert("end", message + "\n")
         self.log_widget.see("end")
@@ -587,10 +592,34 @@ def run_checks() -> int:
     return 0 if not missing else 1
 
 
+def run_start_backend() -> int:
+    """Konsolenmodus (``--start-backend``): Backend starten, alles live zeigen.
+
+    Nützlich, wenn im Fenster „nichts passiert“: Hier sieht man jede Zeile,
+    inklusive Container-Status und API-Protokoll bei einem Fehlschlag.
+    """
+    project = project_root()
+    logbook = Logbook(project / "launcher.log")
+
+    def emit(line: str) -> None:
+        print(line, flush=True)
+        logbook.write(line)
+
+    actions = LauncherActions(on_output=emit)
+    print(f"Projektordner: {actions.root}")
+    print(f"Protokoll:     {logbook.path}")
+    ok = actions.start_backend()
+    print()
+    print("Backend läuft." if ok else "Backend konnte nicht gestartet werden.")
+    return 0 if ok else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     arguments = list(argv or [])
     if "--check" in arguments:
         return run_checks()
+    if "--start-backend" in arguments:
+        return run_start_backend()
     try:
         root = tk.Tk()
     except tk.TclError as exc:
