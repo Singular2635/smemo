@@ -40,3 +40,6 @@ _probe*
 _setup*
 # GUI-Einstellungen (Einfach-Modus, stumm-Schalter) â€“ lokal, nicht versionieren
 gui-preferences.json
+
+# Temporärordner von git filter-branch (nicht versionieren)
+.git-rewrite/

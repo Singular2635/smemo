@@ -90,6 +90,45 @@ docker-compose.yml    api + ollama + caddy (TLS); kanonische Compose-Datei
 
 ## 3. Schnellstart
 
+### Docker & Docker Compose installieren (Linux)
+
+Smemo braucht **Docker Engine** mit dem **Compose-Plugin** (`docker compose`).
+Die Vorinstallationsskripte (`scripts/pre-install.*`) erledigen das automatisch;
+manuell je nach Distribution:
+
+**Debian / Ubuntu**
+```bash
+sudo apt-get update
+sudo apt-get install -y docker.io docker-compose-v2
+sudo systemctl enable --now docker
+sudo usermod -aG docker "$USER"     # danach neu anmelden (oder: newgrp docker)
+```
+
+**Fedora / RHEL**
+```bash
+sudo dnf install -y docker docker-compose-plugin
+sudo systemctl enable --now docker
+sudo usermod -aG docker "$USER"
+```
+
+**Arch Linux**
+```bash
+sudo pacman -S --needed docker docker-compose
+sudo systemctl enable --now docker
+sudo usermod -aG docker "$USER"
+```
+
+Fehlt `docker-compose-v2` / `docker-compose-plugin`: offizielles Docker-Repository
+einrichten – <https://docs.docker.com/engine/install/> (bringt `docker compose` mit).
+Prüfen: `docker --version` und `docker compose version`.
+
+**Windows / macOS:** Docker Desktop – <https://docs.docker.com/desktop/>
+(unter Windows „Linux-Container“). Unter Windows ist kein `usermod`/`sg` nötig.
+
+**`.env`:** `SMEMO_API_TOKEN` ist **Pflicht** (Zugangs-Token; Launcher bzw.
+Vorinstallation erzeugen ihn). Optional lässt sich das Startpasswort des
+`admin`-Kontos vorgeben: `SMEMO_ADMIN_INITIAL_PASSWORD` (leer = `admin`/`admin`).
+
 ### Erstinstallation – in dieser Reihenfolge
 
 | Schritt | Windows (PowerShell/CMD) | Linux / macOS (Terminal) |
@@ -270,6 +309,35 @@ Optionen: `-NoBuild`, `-SkipModelPull`, `-SkipModelDownload`, `-NoBrowser`,
    `CREATE DATABASE` aus (SQLite legt die Datei an). Die Werte landen als
    `SMEMO_DB_*` in der `.env`. Server-Datenbanken sind **vorbereitet** –
    das Backend nutzt weiterhin SQLite, Details in [`docs/DATABASE.md`](docs/DATABASE.md).
+
+### Modelle & Hardware (RAM/VRAM)
+
+Die Modellwahl steuert `config.json` (`whisper_model`, `ollama_model`, …) bzw.
+`SMEMO_WHISPER_MODEL` / `SMEMO_OLLAMA_MODEL`. Der Assistent schlägt automatisch
+vor; hier die Übersicht zum Selbst-Entscheiden (Richtwerte, Whisper `int8`/CPU
+bzw. `float16`/GPU):
+
+| Whisper-Modell | Download | RAM (CPU) | VRAM (GPU) | Tempo / Genauigkeit |
+|---|---|---|---|---|
+| `tiny` | ~0,1 GB | ~1 GB | ~1 GB | sehr schnell, ungenau |
+| `base` | ~0,2 GB | ~1 GB | ~1 GB | schnell |
+| `small` | ~0,5 GB | ~2 GB | ~2 GB | Kompromiss (**Standard**) |
+| `medium` | ~1,5 GB | ~4–5 GB | ~4–5 GB | genauer, langsamer |
+| `large-v3` | ~3 GB | ~8–10 GB | ~6–10 GB | beste Genauigkeit |
+
+Empfehlung des Assistenten: GPU ≥10 GB VRAM → `large-v3`, ≥6 GB → `medium`, sonst
+`small`; ohne GPU nach RAM: ≥32 GB → `medium`, ≥16 GB → `small`, ≥8 GB → `base`,
+sonst `tiny`.
+
+| Ollama-LLM | RAM/VRAM (Q4) | Einsatz |
+|---|---|---|
+| `llama3.2:1b` | ~2 GB | < 8 GB RAM |
+| `llama3.2:3b` | ~4 GB | ~8 GB RAM |
+| `llama3.1:8b` | ~6–8 GB | ≥ 16 GB RAM (**Standard**) |
+| größere Modelle (z. B. 70B) | ≥ 40 GB | starke GPU / Server |
+
+Für GPU-Beschleunigung muss Docker die NVIDIA-GPU sehen (NVIDIA Container
+Toolkit); ohne GPU läuft alles auf der CPU (langsamer, aber voll funktionsfähig).
 
 ### Aufnahme-Fenster (GUI)
 
