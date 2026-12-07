@@ -119,6 +119,7 @@ class LauncherApp:
                 self._set_state(f"{label}: fertig", self.colors["ok"])
             else:
                 self._set_state(f"{label}: nicht erfolgreich", self.colors["bad"])
+                self._show_failure(label)
         elif isinstance(result, (list, tuple)):
             self._show_checks(list(result))
         elif isinstance(result, str):
@@ -126,6 +127,23 @@ class LauncherApp:
         elif result is None:
             self._set_state(f"{label}: fertig", self.colors["ok"])
         self._refresh_status()
+
+    def _show_failure(self, label: str) -> None:
+        """Bei einem Fehlschlag die letzten Protokollzeilen als Dialog zeigen.
+
+        Sonst steht der Grund nur im Protokollfeld – bei einem kleinen Fenster
+        oder einem Start über den Dateimanager sieht man ihn sonst nicht.
+        """
+        tail = self.logbook.tail(14)
+        detail = "\n".join(tail) if tail else "Keine Ausgabe vorhanden."
+        try:
+            messagebox.showwarning(
+                f"{label} – nicht erfolgreich",
+                f"{detail}\n\nVollständiges Protokoll: {self.logbook.path}",
+                parent=self.root,
+            )
+        except tk.TclError:  # pragma: no cover - Fenster bereits geschlossen
+            pass
 
     # -- Status --------------------------------------------------------------
     def _schedule_status(self) -> None:

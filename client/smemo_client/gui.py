@@ -59,6 +59,8 @@ from .settings import (
 
 POLL_MS = 100
 PREVIEW_DELAY_MS = 350
+#: Zeitlimit für den lokalen Backend-Start (erster Image-Build braucht Zeit).
+BACKEND_START_TIMEOUT = 900.0
 LANGUAGES: tuple[tuple[str, str], ...] = (
     ("automatisch erkennen", ""),
     ("Deutsch", "de"),
@@ -106,6 +108,56 @@ def find_project_root() -> Path | None:
         ):
             return resolved
     return None
+
+
+def backend_start_command(
+    project_root: Path | None, *, windows: bool | None = None
+) -> list[str] | None:
+    """Befehl, der das lokale Backend startet – je nach Plattform/Projektordner.
+
+    * **Linux/macOS** im Projektordner: ``docker-access.sh run compose up -d``
+      (dasselbe Skript wie Launcher/Vorinstallation; regelt die Gruppe „docker“).
+    * **Windows** im Projektordner: ``start.ps1 -NoBrowser``.
+    * ``None`` = kein lokaler Start möglich (installierte App ohne Projektordner).
+    """
+    if project_root is None:
+        return None
+    root = Path(project_root)
+    is_windows = sys.platform.startswith("win") if windows is None else windows
+    access = root / "scripts" / "docker-access.sh"
+    if not is_windows and access.is_file():
+        return ["bash", str(access), "run", "compose", "up", "-d"]
+    for candidate in (root / "scripts" / "start.ps1", root / "start.ps1"):
+        if candidate.is_file():
+            return [
+                "powershell",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(candidate),
+                "-NoBrowser",
+            ]
+    return None
+
+
+def backend_failure_hint(output: str) -> str:
+    """Aus einer Fehlerausgabe einen konkreten nächsten Schritt machen."""
+    text = (output or "").lower()
+    if "permission denied" in text or "access is denied" in text:
+        return "kein Zugriff auf den Docker-Socket – sudo ./scripts/docker-access.sh fix"
+    if "cannot open terminal" in text or "no tty" in text:
+        return (
+            "Gruppe „docker“ greift nur in einer Anmeldung – "
+            "sudo ./scripts/docker-access.sh fix"
+        )
+    if "cannot connect" in text or "daemon running" in text:
+        return "Docker-Daemon läuft nicht – Docker Desktop bzw. sudo systemctl start docker"
+    if "smemo_api_token" in text:
+        return "SMEMO_API_TOKEN fehlt in .env – ./scripts/pre-install.sh ausführen"
+    if "no space left" in text:
+        return "kein Speicherplatz mehr auf dem Datenträger"
+    return ""
 
 
 def read_env_file(path: Path) -> dict[str, str]:
@@ -1509,8 +1561,9 @@ class SmemoGui:
             except Exception as exc:  # noqa: BLE001 - Backend evtl. noch nicht gestartet
                 self._post("log", f"Backend nicht erreichbar ({exc})")
                 self._post("conn-state", ("starte Backend …", "warn"))
-                if not self._start_backend():
-                    self._post("connect-failed", "Backend konnte nicht gestartet werden")
+                reason = self._start_backend()
+                if reason is not None:
+                    self._post("connect-failed", reason)
                     return
                 health = self._wait_for_health()
                 if health is None:
@@ -1521,52 +1574,81 @@ class SmemoGui:
         finally:
             api.close()
 
-    def _find_start_script(self) -> Path | None:
-        """``start.ps1`` im Projektordner oder in ``scripts/`` finden."""
-        if self.project_root is None:
-            return None
-        for candidate in (
-            self.project_root / "scripts" / "start.ps1",
-            self.project_root / "start.ps1",
-        ):
-            if candidate.is_file():
-                return candidate
-        return None
+    def _run_streaming(
+        self, command: list[str], *, timeout: float = BACKEND_START_TIMEOUT
+    ) -> tuple[int, list[str]]:
+        """Befehl ausführen und jede Zeile **sofort** ins Protokoll schreiben.
 
-    def _start_backend(self) -> bool:
-        script = self._find_start_script()
-        if script is None:
-            self._post(
-                "log",
-                "Kein lokaler Projektordner – Backend bitte auf dem Server starten "
-                f"({self.api_url}).",
-            )
-            return False
-        self._post("log", "Starte Backend (start.ps1 -NoBrowser, kann beim ersten Mal dauern) …")
-        command = [
-            "powershell",
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            str(script),
-            "-NoBrowser",
-        ]
+        Vorher wurde die Ausgabe erst nach dem Ende angezeigt – beim ersten
+        Image-Build (mehrere Minuten) sah das wie ein Hänger aus.
+        """
+        self._post("log", "$ " + " ".join(command))
         try:
-            result = subprocess.run(
+            process = subprocess.Popen(
                 command,
-                cwd=str(self.project_root),
-                capture_output=True,
+                cwd=str(self.project_root) if self.project_root else None,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
                 text=True,
-                timeout=1800,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
             )
-        except Exception as exc:  # noqa: BLE001 - Meldung in der Oberfläche
-            self._post("log", f"start.ps1 fehlgeschlagen: {exc}")
-            return False
-        output = ((result.stdout or "") + (result.stderr or "")).strip()
-        for line in output.splitlines()[-8:]:
-            self._post("log", "  " + line.strip())
-        return result.returncode == 0
+        except OSError as exc:
+            raise RuntimeError(f"Befehl nicht ausführbar: {command[0]} ({exc})") from exc
+        lines: list[str] = []
+        started = time.monotonic()
+        stream = process.stdout
+        try:
+            if stream is not None:
+                for raw in stream:
+                    line = raw.rstrip("\r\n")
+                    if line.strip():
+                        lines.append(line)
+                        self._post("log", "  " + line)
+                    if time.monotonic() - started > timeout:
+                        self._post(
+                            "log",
+                            f"Zeitlimit von {int(timeout)} s erreicht – breche Start ab.",
+                        )
+                        process.kill()
+                        break
+            process.wait(timeout=30)
+        finally:
+            if stream is not None:
+                stream.close()
+        return int(process.returncode or 0), lines
+
+    def _start_backend(self) -> str | None:
+        """Lokales Backend starten: ``None`` = ok, sonst der Grund für die Anzeige.
+
+        Der Grund landet im roten Status oben („nicht verbunden – …“) und im
+        Protokoll, damit man ohne Rätselraten sieht, was fehlt.
+        """
+        command = backend_start_command(self.project_root)
+        if command is None:
+            reason = (
+                "Backend nicht erreichbar und kein lokaler Projektordner – bitte auf "
+                f"dem Server starten ({self.api_url})"
+            )
+            self._post("log", reason)
+            return reason
+        try:
+            code, lines = self._run_streaming(command)
+        except RuntimeError as exc:
+            self._post("log", str(exc))
+            return str(exc)
+        if code != 0:
+            hint = backend_failure_hint("\n".join(lines))
+            reason = f"Backend-Start fehlgeschlagen (Code {code})"
+            if hint:
+                reason += f" – {hint}"
+            self._post("log", reason)
+            diagnostics.log("Backend-Start fehlgeschlagen:\n" + "\n".join(lines[-40:]))
+            return reason
+        self._post("log", "Backend-Start abgeschlossen – warte auf Antwort …")
+        return None
 
     def _wait_for_health(self) -> dict[str, Any] | None:
         deadline = time.monotonic() + 180
