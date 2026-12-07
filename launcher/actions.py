@@ -105,6 +105,15 @@ class LauncherActions:
     def docker_ready(self) -> bool:
         return self._capture(["docker", "info"]).ok
 
+    def docker_permission_denied(self) -> bool:
+        """Kein Zugriff auf den Docker-Socket (Linux: Gruppe ``docker`` fehlt).
+
+        ``docker info`` scheitert dann mit „permission denied", obwohl der Daemon
+        läuft – genau das wurde vorher als „Docker läuft nicht" gemeldet.
+        """
+        text = self._capture(["docker", "info"]).text.lower()
+        return "permission denied" in text or "zugriff verweigert" in text
+
     def compose_ready(self) -> bool:
         return self._capture(["docker", "compose", "version"]).ok
 
@@ -117,13 +126,26 @@ class LauncherActions:
         """
         if not self._capture(["docker", "--version"]).ok:
             return "Docker ist nicht installiert (Befehl „docker“ nicht gefunden)."
-        if not self.docker_ready():
-            if WINDOWS and docker_desktop_path() is None:
-                return "Docker Desktop wurde nicht gefunden bzw. Docker läuft nicht."
-            return "Docker läuft nicht (Docker Desktop bzw. Docker-Dienst starten)."
-        if not self.compose_ready():
-            return "docker compose fehlt (Compose-Plugin in Docker Desktop aktivieren)."
-        return None
+        info = self._capture(["docker", "info"])
+        if info.ok:
+            if not self.compose_ready():
+                return "docker compose fehlt (Compose-Plugin in Docker Desktop aktivieren)."
+            return None
+        text = info.text.lower()
+        if "permission denied" in text or "zugriff verweigert" in text:
+            if WINDOWS:
+                return (
+                    "Kein Zugriff auf die Docker-Pipe – Docker Desktop mit demselben "
+                    "Benutzer starten (nicht als Administrator)."
+                )
+            return (
+                "Docker läuft, aber dein Benutzer darf nicht an den Socket: einmalig "
+                "„sudo usermod -aG docker $USER“, danach ab- und wieder anmelden "
+                "(oder sofort: „newgrp docker“)."
+            )
+        if WINDOWS and docker_desktop_path() is None:
+            return "Docker Desktop wurde nicht gefunden bzw. Docker läuft nicht."
+        return "Docker läuft nicht (Docker Desktop bzw. Docker-Dienst starten)."
 
     def client_ready(self) -> bool:
         return venv_python().is_file()
@@ -187,13 +209,17 @@ class LauncherActions:
             )
         )
         daemon_ok = self.docker_ready()
+        denied = False if daemon_ok else self.docker_permission_denied()
+        if daemon_ok:
+            daemon_hint, daemon_detail = "", "läuft"
+        elif denied:
+            daemon_hint = "sudo usermod -aG docker $USER, danach neu anmelden"
+            daemon_detail = "kein Zugriff auf den Socket"
+        else:
+            daemon_hint = "Docker Desktop starten" if WINDOWS else "sudo systemctl start docker"
+            daemon_detail = "nicht erreichbar"
         checks.append(
-            CheckResult(
-                "Docker-Dienst",
-                daemon_ok,
-                "läuft" if daemon_ok else "nicht erreichbar",
-                "Docker Desktop starten" if WINDOWS else "sudo systemctl start docker",
-            )
+            CheckResult("Docker-Dienst", daemon_ok, daemon_detail, daemon_hint)
         )
         checks.append(
             CheckResult(
@@ -294,6 +320,13 @@ class LauncherActions:
         if self.docker_ready():
             return True
         if not WINDOWS:
+            if self.docker_permission_denied():
+                self.on_output(
+                    "Docker läuft, aber dein Benutzer hat keinen Zugriff auf den Socket. "
+                    "Einmalig: sudo usermod -aG docker $USER – danach ab- und wieder "
+                    "anmelden (oder sofort: newgrp docker)."
+                )
+                return False
             self.on_output("Docker läuft nicht. Starten mit: sudo systemctl start docker")
             return False
         desktop = docker_desktop_path()
@@ -519,7 +552,9 @@ class LauncherActions:
             return
         if not self._capture(["docker", "--version"]).ok:
             return
-        self.on_output("Docker läuft nicht – versuche Docker zu starten …")
+        # Kein pauschales „läuft nicht": Zugriff (Gruppe) und Dienst unterscheiden.
+        problem = self.docker_problem() or "Docker ist nicht bereit."
+        self.on_output(f"Docker ist nicht bereit: {problem}")
         self.start_docker()
 
     def stop_backend(self) -> bool:

@@ -759,6 +759,43 @@ def test_allow_root_flag_continues(
     assert code == 0
 
 
+def test_docker_daemon_state_ok(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        preinstall.subprocess,
+        "run",
+        lambda *a, **k: SimpleNamespace(returncode=0, stdout="", stderr=""),
+    )
+    assert preinstall.docker_daemon_state() == (True, "")
+
+
+def test_docker_daemon_state_detects_permission_denied(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Daemon läuft, Socket-Zugriff fehlt (Gruppe docker) – klare Meldung."""
+    monkeypatch.setattr(
+        preinstall.subprocess,
+        "run",
+        lambda *a, **k: SimpleNamespace(
+            returncode=1,
+            stdout="",
+            stderr=(
+                "permission denied while trying to connect to the Docker daemon "
+                "socket at unix:///var/run/docker.sock"
+            ),
+        ),
+    )
+    ok, note = preinstall.docker_daemon_state()
+    assert ok is False
+    assert "usermod -aG docker" in note
+
+
+def test_linux_wrapper_distinguishes_docker_permission() -> None:
+    text = (REPO_ROOT / "scripts" / "pre-install.sh").read_text(encoding="utf-8")
+    assert "permission denied" in text
+    assert "usermod -aG docker" in text
+    assert text.count("docker info 2>&1") == 1  # nur eine Prüfung, keine Dopplung
+
+
 def test_ctrl_c_exits_cleanly(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

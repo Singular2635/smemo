@@ -428,6 +428,29 @@ def detect_runtime() -> tuple[str, str]:
     return "", ""
 
 
+def docker_daemon_state() -> tuple[bool, str]:
+    """Läuft der Docker-Daemon? (leerer Text = alles in Ordnung).
+
+    Wichtig für Linux: ``docker info`` scheitert mit „permission denied", wenn der
+    Benutzer nicht in der Gruppe ``docker`` ist – der Daemon läuft trotzdem.
+    """
+    try:
+        result = subprocess.run(
+            ["docker", "info"], capture_output=True, text=True, check=False, timeout=20
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False, ""
+    if result.returncode == 0:
+        return True, ""
+    text = ((result.stdout or "") + (result.stderr or "")).lower()
+    if "permission denied" in text or "zugriff verweigert" in text:
+        return False, (
+            "Docker-Daemon läuft, aber ohne Zugriff: sudo usermod -aG docker $USER, "
+            "danach ab- und wieder anmelden (oder sofort: newgrp docker)"
+        )
+    return False, ""
+
+
 # -- Schritte ---------------------------------------------------------------
 def ensure_env(root: Path, reporter: Reporter) -> None:
     """``.env`` anlegen bzw. einen fehlenden Zugangs-Token ergänzen."""
@@ -1202,6 +1225,15 @@ def report_environment(root: Path, reporter: Reporter) -> bool:
     runtime, detail = detect_runtime()
     if runtime:
         reporter.ok(f"Container: {runtime} ({detail})")
+        if runtime == "docker":
+            daemon_ok, daemon_note = docker_daemon_state()
+            if daemon_ok:
+                reporter.ok("Docker-Daemon erreichbar")
+            elif daemon_note:
+                reporter.fail(daemon_note)
+                healthy = False
+            else:
+                reporter.warn("Docker-Daemon nicht erreichbar – sudo systemctl start docker")
     else:
         reporter.warn("weder docker noch podman gefunden – Backend läuft dann nur lokal")
     for name, label in ((".env", "Zugangs-Token"), (".venv-client", "Aufnahme-Client")):

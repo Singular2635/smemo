@@ -147,8 +147,17 @@ fi
 
 if command -v docker >/dev/null 2>&1; then
   say "Docker: $(docker --version 2>/dev/null || echo 'vorhanden')"
-  if ! docker info >/dev/null 2>&1; then
-    warn "Docker-Daemon nicht erreichbar – evtl. neu anmelden (Gruppe 'docker') oder Dienst starten"
+  # "permission denied" heißt NICHT, dass der Daemon steht: die Gruppe "docker"
+  # wird erst nach einer neuen Anmeldung aktiv.
+  docker_error="$(docker info 2>&1 >/dev/null || true)"
+  if [[ -z "$docker_error" ]]; then
+    say "Docker-Daemon: erreichbar"
+  elif printf '%s' "$docker_error" | grep -qi 'permission denied\|zugriff verweigert'; then
+    warn "Docker läuft, aber dein Benutzer hat keinen Zugriff auf den Socket."
+    warn "  Einmalig: sudo usermod -aG docker \$USER"
+    warn "  Danach ab- und wieder anmelden (oder in dieser Sitzung: newgrp docker)"
+  else
+    warn "Docker-Daemon nicht erreichbar – starten mit: sudo systemctl start docker"
   fi
 elif command -v podman >/dev/null 2>&1; then
   say "Podman: $(podman --version 2>/dev/null)"
@@ -248,17 +257,6 @@ else
     zypper) warn "  sudo zypper install python3-tk" ;;
     brew) warn "  brew install python-tk@3.12" ;;
   esac
-fi
-
-if command -v docker >/dev/null 2>&1; then
-  say "Docker: $(docker --version 2>/dev/null || echo 'vorhanden')"
-  if ! docker info >/dev/null 2>&1; then
-    warn "Docker-Daemon nicht erreichbar – evtl. neu anmelden (Gruppe 'docker') oder Dienst starten"
-  fi
-elif command -v podman >/dev/null 2>&1; then
-  say "Podman: $(podman --version 2>/dev/null)"
-else
-  warn "Weder docker noch podman gefunden – Backend kann nur lokal laufen"
 fi
 
 head "Projekt vorbereiten"

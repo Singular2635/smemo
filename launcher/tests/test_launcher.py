@@ -75,6 +75,21 @@ def capture_with(codes: dict[tuple[str, ...], int], *, default: int = 0):
     return capture
 
 
+def capture_text(
+    outputs: dict[tuple[str, ...], tuple[int, list[str]]],
+    *,
+    default: tuple[int, list[str]] = (0, []),
+):
+    """``capture``-Stub mit Ausgabe (z. B. für „permission denied")."""
+
+    def capture(command, **kwargs) -> CommandResult:
+        argv = tuple(str(part) for part in command)
+        code, lines = outputs.get(argv, default)
+        return CommandResult(argv, code, list(lines))
+
+    return capture
+
+
 # -- config ------------------------------------------------------------------
 def test_tokens_are_random_and_long() -> None:
     first, second = generate_token(), generate_token()
@@ -172,6 +187,50 @@ def test_docker_problem_reports_stopped_daemon(tmp_path: Path) -> None:
 
 def test_docker_problem_is_none_when_ready(tmp_path: Path) -> None:
     assert make_actions(tmp_path).docker_problem() is None
+
+
+# -- Docker-Socket ohne Zugriff (Gruppe "docker" noch nicht aktiv) ------------
+SOCKET_DENIED = [
+    "permission denied while trying to connect to the Docker daemon socket at "
+    "unix:///var/run/docker.sock: Get \"http://%2Fvar%2Frun%2Fdocker.sock/v1.45/info\": "
+    "dial unix /var/run/docker.sock: connect: permission denied"
+]
+
+
+def test_docker_problem_detects_missing_group(tmp_path: Path, monkeypatch) -> None:
+    """Daemon läuft, aber ohne Socket-Zugriff – darf nicht 'läuft nicht' heißen."""
+    monkeypatch.setattr(actions_module, "WINDOWS", False)
+    actions = make_actions(
+        tmp_path, capture=capture_text({("docker", "info"): (1, SOCKET_DENIED)})
+    )
+    problem = actions.docker_problem()
+    assert problem is not None
+    assert "usermod -aG docker" in problem
+    assert "läuft nicht" not in problem
+
+
+def test_start_docker_explains_group_problem(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(actions_module, "WINDOWS", False)
+    lines: list[str] = []
+    actions = make_actions(
+        tmp_path,
+        capture=capture_text({("docker", "info"): (1, SOCKET_DENIED)}),
+        on_output=lines.append,
+    )
+    assert actions.start_docker() is False
+    assert any("usermod -aG docker" in line for line in lines)
+    assert not any("systemctl start docker" in line for line in lines)
+
+
+def test_requirements_marks_socket_permission(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(actions_module, "WINDOWS", False)
+    actions = make_actions(
+        tmp_path, capture=capture_text({("docker", "info"): (1, SOCKET_DENIED)})
+    )
+    checks = {check.name: check for check in actions.requirements()}
+    assert checks["Docker-Dienst"].ok is False
+    assert "kein Zugriff" in checks["Docker-Dienst"].detail
+    assert "usermod" in checks["Docker-Dienst"].hint
 
 
 def test_status_contains_docker_problem(tmp_path: Path) -> None:
