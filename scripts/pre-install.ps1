@@ -117,8 +117,8 @@ if ($Skip) { $arguments += @("--skip", $Skip) }
 $code = $LASTEXITCODE
 if ($code -eq 0) {
     Head "Fertig"
-    Say "Backend:          docker compose up -d   (oder: docker-compose up -d)"
+    Say "Backend:          http://127.0.0.1:8080 (startet beim Lauf automatisch mit, wenn Docker Desktop läuft)"
+    Say "Launcher:         smemo.cmd  (startet Backend/Client, öffnet die Oberfläche)"
     Say "Aufnahme-Fenster: .venv-client\Scripts\python.exe -m smemo_client gui"
-    Say "Launcher:         smemo.cmd"
 }
 exit $code

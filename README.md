@@ -286,14 +286,14 @@ Login auf, bis du das Fenster schließt.
 
 ### Frische Installation (ein Skript)
 
-**Linux/macOS** – installiert Docker, Tkinter, ffmpeg und richtet danach alles ein:
+**Linux/macOS** – installiert Docker, Tkinter, ffmpeg, richtet alles ein **und startet das Backend**:
 
 ```bash
-./scripts/pre-install.sh              # Systempakete + Projekt (.env, Client, Modelle)
+./scripts/pre-install.sh              # Systempakete + Projekt (.env, Client, Modelle) + Start
 ./scripts/pre-install.sh --check      # nur prüfen (ändert nichts)
 ./scripts/pre-install.sh --dry-run    # zeigen, was passieren würde
 ./scripts/pre-install.sh --runtime podman
-./scripts/pre-install.sh --skip-system --skip whisper
+./scripts/pre-install.sh --skip start --skip whisper
 ```
 
 **Windows** – dasselbe über winget (Python 3.12 inkl. Tkinter, ffmpeg, Docker Desktop):
@@ -316,10 +316,25 @@ Beide rufen denselben Kern auf (`scripts/preinstall.py`, läuft überall mit Pyt
 | `backend` | `.venv` + `backend/requirements.txt` – nur mit `--with-backend` |
 | `docker` | Image bauen (`docker compose build api`) – nur mit `--with-docker` |
 | `llm` | `llama3.1:8b` nach Ollama – nur mit `--with-llm` (mehrere GB) |
+| `start` | **Backend starten** (`docker compose up -d`, erster Lauf mit `--build`) und auf `/api/health` warten |
 
 Einzeln wiederholbar: `python3 scripts/preinstall.py --skip models` usw.
-Nach der Docker-Installation einmal **neu anmelden** (Gruppe `docker`) oder
-`sudo docker …` verwenden.
+
+#### Docker ohne Ab- und Anmelden
+
+`usermod -aG docker $USER` wird von der Vorinstallation automatisch ausgeführt –
+die Gruppe gilt aber erst in der **nächsten** Sitzung. Bis dahin scheitern
+`docker`-Befehle mit „permission denied“. Smemo überbrückt das selbst:
+
+* **Launcher** und `preinstall.py` prüfen den Zugriff und führen Docker-Befehle
+  bei Bedarf über `sg docker -c "…"` aus (kein Passwort nötig, weil der Benutzer
+  bereits eingetragen ist).
+* Fehlt der Eintrag ganz, zeigt der Launcher weiter den klaren Hinweis
+  (`sudo usermod -aG docker $USER`). Mit sudo-Rechten erledigt das
+  `./scripts/pre-install.sh` – danach genügt `./smemo.sh`.
+
+Nach dem Lauf ist das Backend bereits gestartet (Ausgabe
+`Backend erreichbar: http://127.0.0.1:8080`); der Launcher findet es sofort.
 
 #### Was die Vorinstallation anfasst (Sicherheit)
 

@@ -3,6 +3,7 @@
 Aufbau (bewusst getrennt, damit jeder Teil einzeln testbar bleibt):
 
 * :mod:`launcher.paths`   – Projektpfade, Plattform, virtuelle Umgebung
+* :mod:`launcher.docker_access` – Docker-Zugriff (Gruppe „docker“ ohne Neuanmeldung)
 * :mod:`launcher.config`  – ``.env`` lesen/schreiben, Token, Basis-URL
 * :mod:`launcher.commands`– Befehle ausführen und Ausgaben streamen
 * :mod:`launcher.actions` – Fachlogik (Status, Installation, Start/Stopp)

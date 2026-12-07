@@ -796,6 +796,142 @@ def test_linux_wrapper_distinguishes_docker_permission() -> None:
     assert text.count("docker info 2>&1") == 1  # nur eine Prüfung, keine Dopplung
 
 
+def test_linux_wrapper_announces_group_access() -> None:
+    """Ohne Neuanmeldung: der Wrapper erklärt den Zugriff über die Gruppe."""
+    text = (REPO_ROOT / "scripts" / "pre-install.sh").read_text(encoding="utf-8")
+    assert "ohne Neuanmeldung" in text
+    assert "sg docker" in text or 'grep -qx docker' in text
+
+
+# -- Docker-Zugriff (Gruppe "docker" noch nicht in der Sitzung) ---------------
+def test_docker_command_is_plain_without_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(preinstall, "_DOCKER_PREFIX", [])
+    assert preinstall.docker_command(["docker", "info"]) == ["docker", "info"]
+
+
+def test_docker_command_uses_group_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``sg`` erwartet eine Shell-Zeile – Argumente werden korrekt gequotet."""
+    monkeypatch.setattr(preinstall, "_DOCKER_PREFIX", ["sg", "docker", "-c"])
+    command = preinstall.docker_command(["docker", "compose", "-f", "/tmp/a b.yml", "up"])
+    assert command[:3] == ["sg", "docker", "-c"]
+    assert command[3] == "docker compose -f '/tmp/a b.yml' up"
+
+
+def test_docker_command_uses_sudo_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(preinstall, "_DOCKER_PREFIX", ["sudo", "-n"])
+    assert preinstall.docker_command(["docker", "compose", "up", "-d"]) == [
+        "sudo",
+        "-n",
+        "docker",
+        "compose",
+        "up",
+        "-d",
+    ]
+
+
+def test_docker_access_prefix_detects_stale_group(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Benutzer ist eingetragen, Sitzung kennt die Gruppe nicht → ``sg docker``."""
+    denied = "permission denied while trying to connect to the Docker daemon socket"
+
+    def fake_quiet(command):
+        argv = tuple(str(part) for part in command)
+        if argv == ("docker", "info"):
+            return 1, denied
+        if argv == ("sg", "docker", "-c", "docker info"):
+            return 0, ""
+        return 1, ""
+
+    monkeypatch.setattr(preinstall, "_DOCKER_PREFIX", None)
+    monkeypatch.setattr(preinstall, "_quiet", fake_quiet)
+    monkeypatch.setattr(preinstall, "docker_group_active", lambda: False)
+    monkeypatch.setattr(preinstall, "user_in_docker_group", lambda: True)
+    monkeypatch.setattr(
+        preinstall.shutil,
+        "which",
+        lambda name: "/usr/bin/sg" if name == "sg" else None,
+    )
+    assert preinstall.docker_access_prefix() == ["sg", "docker", "-c"]
+    assert preinstall.docker_command(["docker", "info"]) == [
+        "sg",
+        "docker",
+        "-c",
+        "docker info",
+    ]
+
+
+def test_docker_access_prefix_stays_direct_when_accessible(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(preinstall, "_DOCKER_PREFIX", None)
+    monkeypatch.setattr(preinstall, "_quiet", lambda command: (0, ""))
+    assert preinstall.docker_access_prefix() == []
+
+
+# -- Schritt "start": Backend gleich mitstarten ------------------------------
+def test_start_step_is_part_of_the_installer() -> None:
+    assert "start" in preinstall.STEPS
+
+
+def test_start_backend_skipped_without_runtime(
+    project: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    reporter = preinstall.Reporter()
+    preinstall.start_backend(project, reporter, "")
+    assert not reporter.failures
+    assert "nicht gestartet" in capsys.readouterr().out
+
+
+def test_start_backend_runs_compose_and_waits(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    commands: list[list[str]] = []
+    monkeypatch.setattr(preinstall, "_quiet", lambda command: (0, ""))  # Image existiert
+    monkeypatch.setattr(preinstall, "docker_command", lambda args: list(args))
+    monkeypatch.setattr(
+        preinstall,
+        "run",
+        lambda command, reporter, cwd=None: commands.append(list(command)) or 0,
+    )
+    waited: list[bool] = []
+    monkeypatch.setattr(
+        preinstall,
+        "wait_for_backend",
+        lambda root, reporter, timeout=180.0: waited.append(True) or True,
+    )
+    reporter = preinstall.Reporter()
+    preinstall.start_backend(project, reporter, "docker")
+    assert commands == [["docker", "compose", "up", "-d"]]
+    assert waited == [True]
+    assert not reporter.failures
+
+
+def test_start_backend_builds_on_first_run(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    commands: list[list[str]] = []
+    monkeypatch.setattr(preinstall, "_quiet", lambda command: (1, ""))  # kein Image
+    monkeypatch.setattr(preinstall, "docker_command", lambda args: list(args))
+    monkeypatch.setattr(
+        preinstall,
+        "run",
+        lambda command, reporter, cwd=None: commands.append(list(command)) or 0,
+    )
+    monkeypatch.setattr(
+        preinstall, "wait_for_backend", lambda root, reporter, timeout=180.0: True
+    )
+    preinstall.start_backend(project, preinstall.Reporter(), "docker")
+    assert commands == [["docker", "compose", "up", "-d", "--build"]]
+
+
+def test_env_port_and_token_from_dotenv(project: Path) -> None:
+    (project / ".env").write_text(
+        "SMEMO_PORT=9099\nSMEMO_API_TOKEN=abc123\n", encoding="utf-8"
+    )
+    assert preinstall.env_port(project) == "9099"
+    assert preinstall.env_token(project) == "abc123"
+    assert preinstall.env_port(project / "gibt-es-nicht") == "8080"
+
+
 def test_ctrl_c_exits_cleanly(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

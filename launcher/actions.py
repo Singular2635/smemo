@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from . import docker_access
 from .commands import CommandRunner, OutputSink, run_capture
 from .config import base_url, ensure_env, read_env
 from .database import install_command, verify_command
@@ -70,6 +71,8 @@ class LauncherActions:
         self._sleep = sleep or time.sleep
         self._capture = capture or run_capture
         self.recorder_process: Any | None = None
+        # Einmal ermittelt: leer = direkt, sonst ("sg", "docker", "-c") / ("sudo", "-n").
+        self._docker_prefix: tuple[str, ...] | None = None
         self.refresh()
 
     # -- Zustand -------------------------------------------------------------
@@ -87,6 +90,38 @@ class LauncherActions:
             "install": "Startskripte + .env + Docker + Modelle",
         }
 
+    # -- Docker-Zugriff (Linux: Gruppe "docker") ------------------------------
+    def docker_prefix(self) -> tuple[str, ...]:
+        """Wie Docker-Befehle laufen: direkt oder über ``sg docker``.
+
+        Nach ``usermod -aG docker`` gilt die Gruppe erst in der nächsten Sitzung.
+        Damit das Backend trotzdem startet, wird der Zugriff einmalig ermittelt
+        (mit ``docker info`` geprüft) und danach gemerkt.
+        """
+        if self._docker_prefix is None:
+            self._docker_prefix = self._detect_docker_prefix()
+        return self._docker_prefix
+
+    def docker(self, *args: str) -> list[str]:
+        """Docker-Befehl mit dem Zugriff, der auf diesem Rechner funktioniert."""
+        return docker_access.wrap(["docker", *args], self.docker_prefix())
+
+    def _detect_docker_prefix(self) -> tuple[str, ...]:
+        """Läuft Docker nur über die Gruppe ``docker`` (Sitzung noch veraltet)?"""
+        if WINDOWS or docker_access.group_gid() is None:
+            return ()
+        if self._capture(["docker", "info"]).ok:
+            return ()  # Socket ist zugänglich – nichts zu tun
+        if docker_access.group_active() or not docker_access.member_of_group():
+            return ()
+        if not docker_access.sg_available():
+            return ()
+        probe = docker_access.wrap(["docker", "info"], docker_access.GROUP_PREFIX)
+        if not self._capture(probe).ok:
+            return ()
+        self.on_output(docker_access.pending_note())
+        return docker_access.GROUP_PREFIX
+
     # -- Erreichbarkeit ------------------------------------------------------
     def _default_health(self, url: str, token: str) -> tuple[bool, str]:
         headers = {"X-API-Token": token} if token else {}
@@ -103,7 +138,7 @@ class LauncherActions:
         return self._health(self.url, self.token)
 
     def docker_ready(self) -> bool:
-        return self._capture(["docker", "info"]).ok
+        return self._capture(self.docker("info")).ok
 
     def docker_permission_denied(self) -> bool:
         """Kein Zugriff auf den Docker-Socket (Linux: Gruppe ``docker`` fehlt).
@@ -111,11 +146,10 @@ class LauncherActions:
         ``docker info`` scheitert dann mit „permission denied", obwohl der Daemon
         läuft – genau das wurde vorher als „Docker läuft nicht" gemeldet.
         """
-        text = self._capture(["docker", "info"]).text.lower()
-        return "permission denied" in text or "zugriff verweigert" in text
+        return docker_access.permission_denied(self._capture(self.docker("info")).text)
 
     def compose_ready(self) -> bool:
-        return self._capture(["docker", "compose", "version"]).ok
+        return self._capture(self.docker("compose", "version")).ok
 
     def docker_problem(self) -> str | None:
         """Grund, warum Docker nicht nutzbar ist (``None`` = alles bereit).
@@ -124,15 +158,14 @@ class LauncherActions:
         die Oberfläche klar sagen kann: „Backend kann nicht gestartet werden,
         weil Docker nicht gestartet werden kann.“
         """
-        if not self._capture(["docker", "--version"]).ok:
+        if not self._capture(self.docker("--version")).ok:
             return "Docker ist nicht installiert (Befehl „docker“ nicht gefunden)."
-        info = self._capture(["docker", "info"])
+        info = self._capture(self.docker("info"))
         if info.ok:
             if not self.compose_ready():
                 return "docker compose fehlt (Compose-Plugin in Docker Desktop aktivieren)."
             return None
-        text = info.text.lower()
-        if "permission denied" in text or "zugriff verweigert" in text:
+        if docker_access.permission_denied(info.text):
             if WINDOWS:
                 return (
                     "Kein Zugriff auf die Docker-Pipe – Docker Desktop mit demselben "
@@ -186,7 +219,7 @@ class LauncherActions:
     def restart_backend(self) -> bool:
         """Backend neu starten, damit geänderte Einstellungen greifen."""
         self.on_output("Starte Backend neu (Einstellungen anwenden) …")
-        ok = self.runner.run(["docker", "compose", "restart", "api"]).ok
+        ok = self.runner.run(self.docker("compose", "restart", "api")).ok
         if ok:
             self.wait_for_health()
         else:
@@ -199,7 +232,7 @@ class LauncherActions:
         self.refresh()
         checks: list[CheckResult] = []
 
-        docker_cli = self._capture(["docker", "--version"])
+        docker_cli = self._capture(self.docker("--version"))
         checks.append(
             CheckResult(
                 "Docker (CLI)",
@@ -484,7 +517,7 @@ class LauncherActions:
             )
             return False
 
-        command = ["docker", "compose", "up", "-d"] + (["--build"] if rebuild else [])
+        command = self.docker("compose", "up", "-d") + (["--build"] if rebuild else [])
         if not self.runner.run(command).ok:
             self.on_output("Container konnten nicht gestartet werden.")
             return False
@@ -505,13 +538,13 @@ class LauncherActions:
         model = str(read_value(load_config(self.root), "ollama_model") or "llama3.1:8b")
         self.on_output(f"Prüfe LLM-Modell ({model}) …")
         listing = self._capture(
-            ["docker", "compose", "exec", "-T", "ollama", "ollama", "list"], timeout=30
+            self.docker("compose", "exec", "-T", "ollama", "ollama", "list"), timeout=30
         )
         if listing.ok and model.split(":")[0] in listing.text:
             self.on_output("LLM-Modell vorhanden.")
         else:
             pull = self.runner.run(
-                ["docker", "compose", "exec", "-T", "ollama", "ollama", "pull", model]
+                self.docker("compose", "exec", "-T", "ollama", "ollama", "pull", model)
             )
             if not pull.ok:
                 self.on_output(
@@ -540,7 +573,7 @@ class LauncherActions:
                 f"gestartet werden kann ({problem})."
             )
             return False
-        command = ["docker", "compose", "up", "-d"] + (["--build"] if rebuild else [])
+        command = self.docker("compose", "up", "-d") + (["--build"] if rebuild else [])
         if not self.runner.run(command).ok:
             self.on_output("Backend konnte nicht gestartet werden.")
             return False
@@ -550,7 +583,7 @@ class LauncherActions:
         """Docker bei Bedarf starten – nur wenn die CLI überhaupt vorhanden ist."""
         if self.docker_ready():
             return
-        if not self._capture(["docker", "--version"]).ok:
+        if not self._capture(self.docker("--version")).ok:
             return
         # Kein pauschales „läuft nicht": Zugriff (Gruppe) und Dienst unterscheiden.
         problem = self.docker_problem() or "Docker ist nicht bereit."
@@ -559,7 +592,7 @@ class LauncherActions:
 
     def stop_backend(self) -> bool:
         self.on_output("Stoppe Container …")
-        ok = self.runner.run(["docker", "compose", "down"]).ok
+        ok = self.runner.run(self.docker("compose", "down")).ok
         self.on_output("Container gestoppt." if ok else "Stoppen fehlgeschlagen.")
         return ok
 

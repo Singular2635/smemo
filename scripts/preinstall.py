@@ -24,6 +24,7 @@ Schritte (Reihenfolge, jeder einzeln überspringbar):
     backend  .venv mit backend/requirements.txt (nur für lokale Entwicklung)
     docker   Container-Image bauen (docker/podman)
     llm      llama3.1:8b in Ollama ziehen (mehrere GB)
+    start    Backend starten (docker compose up -d) und Erreichbarkeit prüfen
 
 Rückgabecode 0 = alles erledigt, 1 = mindestens ein Schritt fehlgeschlagen.
 """
@@ -33,23 +34,26 @@ from __future__ import annotations
 import argparse
 import os
 import secrets
+import shlex
 import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Sequence
 from pathlib import Path
 
 MIN_PYTHON = (3, 10)
 # Für neuere Versionen fehlen oft Wheels (numpy & Co.) – nur als Notlösung nutzen.
 MAX_PYTHON = (3, 13)
-PREINSTALL_VERSION = "1.8"
+PREINSTALL_VERSION = "1.9"
 CLIENT_VENV = ".venv-client"
 BACKEND_VENV = ".venv"
 DIRECTORIES = ("data", "models", "models/sherpa", "models/whisper", "models/hf")
 CLIENT_EXTRAS = "mic,apps"
 LLM_MODEL = "llama3.1:8b"
 API_IMAGE = "localhost/smemo-api:local"
-STEPS = ("env", "dirs", "client", "models", "whisper", "backend", "docker", "llm")
+STEPS = ("env", "dirs", "client", "models", "whisper", "backend", "docker", "llm", "start")
+DOCKER_GROUP = "docker"
 
 PROBE = """
 import sys
@@ -428,6 +432,107 @@ def detect_runtime() -> tuple[str, str]:
     return "", ""
 
 
+# -- Docker-Zugriff (Linux: Gruppe "docker") ---------------------------------
+# Nach ``sudo usermod -aG docker $USER`` steht der Benutzer in ``/etc/group``,
+# die laufende Sitzung kennt die Gruppe aber erst nach einer neuen Anmeldung.
+# Damit die Vorinstallation trotzdem durchläuft, werden Docker-Befehle in diesem
+# Fall über ``sg docker -c …`` (kein Passwort nötig) oder ``sudo -n`` ausgeführt.
+_DOCKER_PREFIX: list[str] | None = None
+
+
+def reset_docker_access() -> None:
+    """Prefix neu bestimmen (z. B. nachdem Docker installiert wurde)."""
+    global _DOCKER_PREFIX
+    _DOCKER_PREFIX = None
+
+
+def _quiet(command: Sequence[str]) -> tuple[int, str]:
+    """Kurzen Befehl ohne Ausgabe ausführen: ``(Rückgabecode, Ausgabe)``."""
+    try:
+        result = subprocess.run(
+            [str(part) for part in command],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return 127, ""
+    return result.returncode, (result.stdout or "") + (result.stderr or "")
+
+
+def docker_group_gid() -> int | None:
+    """GID der Gruppe ``docker`` (``None``, wenn es sie nicht gibt)."""
+    try:
+        import grp
+    except ImportError:  # Windows/macOS ohne grp
+        return None
+    try:
+        return int(grp.getgrnam(DOCKER_GROUP).gr_gid)
+    except KeyError:
+        return None
+
+
+def docker_group_active() -> bool:
+    """Kennt diese Sitzung die Gruppe ``docker`` schon?"""
+    gid = docker_group_gid()
+    if gid is None:
+        return False
+    try:
+        return gid == os.getgid() or gid in os.getgroups()
+    except (AttributeError, OSError):
+        return False
+
+
+def user_in_docker_group() -> bool:
+    """Steht der aktuelle Benutzer in ``/etc/group`` bei der Gruppe ``docker``?"""
+    try:
+        import grp
+    except ImportError:
+        return False
+    try:
+        members = grp.getgrnam(DOCKER_GROUP).gr_mem
+    except KeyError:
+        return False
+    user = os.environ.get("USER") or os.environ.get("LOGNAME") or ""
+    return bool(user) and user in members
+
+
+def docker_access_prefix() -> list[str]:
+    """Wie ``docker`` aufgerufen werden kann (einmal ermittelt).
+
+    * ``[]`` – direkt, der Socket ist zugänglich.
+    * ``["sg", "docker", "-c"]`` – Gruppe eingetragen, Sitzung noch veraltet.
+    * ``["sudo", "-n"]`` – nur über sudo ohne Passwort.
+    """
+    global _DOCKER_PREFIX
+    if _DOCKER_PREFIX is not None:
+        return list(_DOCKER_PREFIX)
+    prefix: list[str] = []
+    code, text = _quiet(["docker", "info"])
+    denied = "permission denied" in text.lower() or "zugriff verweigert" in text.lower()
+    if code != 0 and denied:
+        if not docker_group_active() and user_in_docker_group() and shutil.which("sg"):
+            if _quiet(["sg", DOCKER_GROUP, "-c", "docker info"])[0] == 0:
+                prefix = ["sg", DOCKER_GROUP, "-c"]
+        if not prefix and shutil.which("sudo"):
+            if _quiet(["sudo", "-n", "docker", "info"])[0] == 0:
+                prefix = ["sudo", "-n"]
+    _DOCKER_PREFIX = prefix
+    return list(prefix)
+
+
+def docker_command(args: Sequence[str]) -> list[str]:
+    """``docker …`` mit dem Prefix, der auf diesem Rechner funktioniert."""
+    argv = [str(part) for part in args]
+    prefix = docker_access_prefix()
+    if not prefix:
+        return argv
+    if prefix[-1] == "-c":  # "sg" erwartet eine Shell-Zeile, keine Argumentliste
+        return [*prefix, " ".join(shlex.quote(part) for part in argv)]
+    return [*prefix, *argv]
+
+
 def docker_daemon_state() -> tuple[bool, str]:
     """Läuft der Docker-Daemon? (leerer Text = alles in Ordnung).
 
@@ -436,7 +541,11 @@ def docker_daemon_state() -> tuple[bool, str]:
     """
     try:
         result = subprocess.run(
-            ["docker", "info"], capture_output=True, text=True, check=False, timeout=20
+            docker_command(["docker", "info"]),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=20,
         )
     except (OSError, subprocess.SubprocessError):
         return False, ""
@@ -444,10 +553,13 @@ def docker_daemon_state() -> tuple[bool, str]:
         return True, ""
     text = ((result.stdout or "") + (result.stderr or "")).lower()
     if "permission denied" in text or "zugriff verweigert" in text:
-        return False, (
+        hint = (
             "Docker-Daemon läuft, aber ohne Zugriff: sudo usermod -aG docker $USER, "
             "danach ab- und wieder anmelden (oder sofort: newgrp docker)"
         )
+        if user_in_docker_group() and not docker_group_active():
+            return False, hint + " – Launcher und Start nutzen die Gruppe automatisch"
+        return False, hint
     return False, ""
 
 
@@ -1157,7 +1269,7 @@ def build_images(root: Path, reporter: Reporter, runtime: str) -> None:
             "backend",
         ]
     else:
-        command = ["docker", "compose", "build", "api"]
+        command = docker_command(["docker", "compose", "build", "api"])
     if run(command, reporter, cwd=root):
         reporter.fail("Container-Image konnte nicht gebaut werden (Läuft der Daemon?)")
         return
@@ -1172,7 +1284,9 @@ def pull_llm(root: Path, reporter: Reporter, runtime: str) -> None:
     if runtime == "podman":
         command = ["podman", "exec", "smemo-ollama", "ollama", "pull", LLM_MODEL]
     else:
-        command = ["docker", "compose", "exec", "-T", "ollama", "ollama", "pull", LLM_MODEL]
+        command = docker_command(
+            ["docker", "compose", "exec", "-T", "ollama", "ollama", "pull", LLM_MODEL]
+        )
     if run(command, reporter, cwd=root):
         reporter.fail(
             f"{LLM_MODEL} nicht geladen – Container muss laufen "
@@ -1180,6 +1294,97 @@ def pull_llm(root: Path, reporter: Reporter, runtime: str) -> None:
         )
         return
     reporter.ok(f"{LLM_MODEL} liegt in Ollama")
+
+
+# -- Backend starten ---------------------------------------------------------
+def env_port(root: Path, default: str = "8080") -> str:
+    """Port des Backends aus ``.env`` (``SMEMO_PORT``), sonst 8080."""
+    try:
+        text = (root / ".env").read_text(encoding="utf-8-sig")
+    except OSError:
+        return default
+    for line in text.splitlines():
+        if line.startswith("SMEMO_PORT="):
+            value = line.split("=", 1)[1].strip().strip("'\"")
+            if value.isdigit():
+                return value
+    return default
+
+
+def env_token(root: Path) -> str:
+    """Zugangs-Token aus ``.env`` (leer, wenn nicht vorhanden)."""
+    try:
+        text = (root / ".env").read_text(encoding="utf-8-sig")
+    except OSError:
+        return ""
+    for line in text.splitlines():
+        if line.startswith("SMEMO_API_TOKEN="):
+            return line.split("=", 1)[1].strip().strip("'\"")
+    return ""
+
+
+def backend_healthy(url: str, token: str) -> bool:
+    """Antwortet ``/api/health`` mit ``ok``? (Token wird mitgesendet.)"""
+    import json
+    import urllib.error
+    import urllib.request
+
+    headers = {"X-API-Token": token} if token else {}
+    request = urllib.request.Request(f"{url}/api/health", headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=4) as response:  # noqa: S310 - lokal
+            payload = json.load(response)
+    except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+        return False
+    return str(payload.get("status") or "") == "ok"
+
+
+def wait_for_backend(root: Path, reporter: Reporter, *, timeout: float = 180.0) -> bool:
+    """Warten, bis das Backend antwortet (erster Start braucht Zeit)."""
+    url = f"http://127.0.0.1:{env_port(root)}"
+    token = env_token(root)
+    reporter.info(f"warte auf {url} (bis zu {int(timeout)} s) …")
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if backend_healthy(url, token):
+            return True
+        time.sleep(2)
+    return False
+
+
+def start_backend(root: Path, reporter: Reporter, runtime: str) -> None:
+    """Backend starten (``docker compose up -d``) und Erreichbarkeit prüfen."""
+    if runtime == "podman":
+        reporter.skip("Podman: Backend starten mit ./scripts/podman.sh start")
+        return
+    if runtime != "docker":
+        reporter.skip("keine Container-Laufzeit – Backend wird nicht gestartet")
+        return
+    if reporter.dry_run:
+        reporter.info("würde Backend starten: docker compose up -d")
+        return
+    has_image = _quiet(docker_command(["docker", "image", "inspect", API_IMAGE]))[0] == 0
+    command = docker_command(
+        ["docker", "compose", "up", "-d"] + ([] if has_image else ["--build"])
+    )
+    if has_image:
+        reporter.info("Starte Backend …")
+    else:
+        reporter.info("Starte Backend (erster Start baut das Image – das dauert einige Minuten) …")
+    if run(command, reporter, cwd=root):
+        reporter.warn(
+            "Backend konnte nicht gestartet werden – der Launcher (smemo.sh/smemo.cmd) "
+            "holt das nach, sobald Docker bereit ist."
+        )
+        return
+    reporter.ok("Container gestartet")
+    if wait_for_backend(root, reporter):
+        reporter.ok(f"Backend erreichbar: http://127.0.0.1:{env_port(root)}")
+    else:
+        reporter.warn(
+            "Backend antwortet noch nicht – Protokoll: docker compose logs api "
+            "(der Launcher wartet beim Start erneut)"
+        )
 
 
 # -- Prüfung und Start -------------------------------------------------------
@@ -1307,6 +1512,7 @@ def _main(argv: list[str] | None = None) -> int:
     root = Path(args.root).expanduser().resolve() if args.root else repo_root()
     reporter = Reporter(dry_run=args.dry_run)
     _VENV_PYTHON.clear()  # frischer Lauf → Interpreter neu bestimmen
+    reset_docker_access()  # frischer Lauf → Docker-Zugriff neu prüfen
     if args.version:
         print(f"preinstall {PREINSTALL_VERSION}")
         print(f"Skript:  {Path(__file__).resolve()}")
@@ -1357,6 +1563,8 @@ def _main(argv: list[str] | None = None) -> int:
         build_images(root, reporter, runtime)
     if args.with_llm and "llm" not in skip:
         pull_llm(root, reporter, runtime)
+    if "start" not in skip:
+        start_backend(root, reporter, runtime)
 
     reporter.head("Ergebnis")
     if reporter.failures:
@@ -1370,7 +1578,8 @@ def _main(argv: list[str] | None = None) -> int:
         "Alles vorbereitet"
         + (" (Trockenlauf – nichts geändert)" if reporter.dry_run else "")
     )
-    reporter.info("Backend starten: ./smemo.sh   (oder docker compose up -d / ./scripts/podman.sh start)")
+    reporter.info(f"Backend:          http://127.0.0.1:{env_port(root)}")
+    reporter.info("Launcher:         ./smemo.sh   (Windows: smemo.cmd)")
     if os.name == "nt":
         reporter.info("Aufnahme-Fenster: .venv-client\\Scripts\\python.exe -m smemo_client gui")
     else:

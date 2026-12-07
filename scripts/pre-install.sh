@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
-# Smemo-Vorinstallation (Linux/macOS): Systempakete installieren und danach
-# alles Projektlokale anlegen (siehe scripts/preinstall.py).
+# Smemo-Vorinstallation (Linux/macOS): Systempakete installieren, danach alles
+# Projektlokale anlegen (siehe scripts/preinstall.py) und das Backend starten.
 #
-#   ./scripts/pre-install.sh                 # Docker + Tkinter + ffmpeg + Projekt
+#   ./scripts/pre-install.sh                 # Docker + Tkinter + ffmpeg + Projekt + Start
 #   ./scripts/pre-install.sh --runtime podman
 #   ./scripts/pre-install.sh --skip-system   # nur der Projekt-Teil
+#   ./scripts/pre-install.sh --skip start    # ohne Backend-Start
 #   ./scripts/pre-install.sh --dry-run       # nur zeigen, nichts ändern
 #   ./scripts/pre-install.sh --check         # nur prüfen
 #
+# Nach dem Lauf startet ./smemo.sh den Launcher – ohne Ab- und Anmelden, auch
+# wenn die Gruppe "docker" in dieser Sitzung noch nicht aktiv ist.
 # Alles, was nicht hier steht (z. B. --skip models), geht an preinstall.py.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -21,7 +24,7 @@ RUNTIME="auto"       # auto | docker | podman | none
 EXTRA=""             # Weitergabe an preinstall.py
 
 usage() {
-  sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [[ $# -gt 0 ]]; do
@@ -141,6 +144,8 @@ if [[ "$(uname -s)" == "Linux" && "$SKIP_SYSTEM" != "1" ]]; then
     run $SUDO systemctl enable --now docker 2>/dev/null || warn "docker-Dienst konnte nicht gestartet werden"
   fi
   if [[ -n "$SUDO" ]] && command -v usermod >/dev/null 2>&1; then
+    # Die Gruppe gilt erst in der nächsten Sitzung – Launcher und preinstall.py
+    # nutzen sie bis dahin automatisch über "sg docker" (kein Passwort nötig).
     run $SUDO usermod -aG docker "$USER" 2>/dev/null || warn "usermod -aG docker fehlgeschlagen"
   fi
 fi
@@ -153,11 +158,23 @@ if command -v docker >/dev/null 2>&1; then
   if [[ -z "$docker_error" ]]; then
     say "Docker-Daemon: erreichbar"
   elif printf '%s' "$docker_error" | grep -qi 'permission denied\|zugriff verweigert'; then
-    warn "Docker läuft, aber dein Benutzer hat keinen Zugriff auf den Socket."
-    warn "  Einmalig: sudo usermod -aG docker \$USER"
-    warn "  Danach ab- und wieder anmelden (oder in dieser Sitzung: newgrp docker)"
+    if id -nG "$USER" 2>/dev/null | tr ' ' '\n' | grep -qx docker && command -v sg >/dev/null 2>&1; then
+      say "Docker-Daemon: erreichbar über die Gruppe „docker“ (ohne Neuanmeldung)"
+      say "  Benutzer ist eingetragen; Smemo nutzt die Gruppe automatisch."
+    else
+      warn "Docker läuft, aber dein Benutzer hat keinen Zugriff auf den Socket."
+      warn "  Einmalig: sudo usermod -aG docker \$USER"
+      warn "  Danach ab- und wieder anmelden (oder in dieser Sitzung: newgrp docker)"
+      warn "  Mit sudo-Rechten übernimmt das dieses Skript automatisch."
+    fi
   else
-    warn "Docker-Daemon nicht erreichbar – starten mit: sudo systemctl start docker"
+    warn "Docker-Daemon nicht erreichbar – versuche zu starten:"
+    run $SUDO systemctl start docker 2>/dev/null || true
+    if docker info >/dev/null 2>&1; then
+      say "Docker-Daemon: jetzt erreichbar"
+    else
+      warn "  Starten mit: sudo systemctl start docker"
+    fi
   fi
 elif command -v podman >/dev/null 2>&1; then
   say "Podman: $(podman --version 2>/dev/null)"
