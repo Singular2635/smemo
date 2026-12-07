@@ -39,6 +39,7 @@ import sys
 from pathlib import Path
 
 MIN_PYTHON = (3, 10)
+PREINSTALL_VERSION = "1.2"
 CLIENT_VENV = ".venv-client"
 BACKEND_VENV = ".venv"
 DIRECTORIES = ("data", "models", "models/sherpa", "models/whisper", "models/hf")
@@ -159,6 +160,53 @@ def pip_index_args(index_url: str) -> list[str]:
     """Eigener Paketindex (Firmennetz/Proxy) für pip."""
     url = (index_url or "").strip()
     return ["--index-url", url] if url else []
+
+
+def pip_available(python: Path) -> bool:
+    """Hat die Umgebung ein funktionierendes pip?"""
+    result = subprocess.run(
+        [str(python), "-m", "pip", "--version"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return result.returncode == 0
+
+
+def install_package(
+    python: Path,
+    target: str,
+    reporter: Reporter,
+    *,
+    root: Path,
+    log_name: str,
+    index_url: str = "",
+) -> tuple[bool, str]:
+    """Paket installieren – erst editierbar, sonst normal (mit klarer Ursache)."""
+    index = pip_index_args(index_url)
+    attempts = (("editierbar", ["-e", target]), ("normal", [target]))
+    output = ""
+    for label, extra in attempts:
+        code, output = run_pip(
+            [
+                str(python),
+                "-m",
+                "pip",
+                "install",
+                "--upgrade",
+                "--disable-pip-version-check",
+                *index,
+                *extra,
+            ],
+            reporter,
+            root=root,
+            log_name=log_name,
+        )
+        if code == 0:
+            reporter.info(f"Installationsart: {label}")
+            return True, output
+        reporter.warn(f"Installation ({label}) fehlgeschlagen – nächster Versuch")
+    return False, output
 
 
 class Reporter:
@@ -395,6 +443,14 @@ def ensure_client(
     if python is None:
         return
     index = pip_index_args(index_url)
+    if not reporter.dry_run and not pip_available(python):
+        reporter.warn("pip fehlt in der Umgebung – wird über ensurepip nachgezogen")
+        run_pip(
+            [str(python), "-m", "ensurepip", "--upgrade", *index],
+            reporter,
+            root=root,
+            log_name="pip-client.log",
+        )
     code, _ = run_pip(
         [str(python), "-m", "pip", "install", "--upgrade", "--quiet", "pip", *index],
         reporter,
@@ -404,25 +460,22 @@ def ensure_client(
     if code:
         reporter.warn("pip konnte nicht aktualisiert werden – fahre fort")
     spec = f"{source}[{extras}]" if extras else str(source)
-    code, output = run_pip(
-        [
-            str(python),
-            "-m",
-            "pip",
-            "install",
-            "--upgrade",
-            "--disable-pip-version-check",
-            *index,
-            "-e",
-            spec,
-        ],
+    ok, output = install_package(
+        python,
+        spec,
         reporter,
         root=root,
         log_name="pip-client.log",
+        index_url=index_url,
     )
-    if code != 0:
-        reporter.fail("Aufnahme-Client konnte nicht installiert werden")
+    if not ok:
+        cause = _last_line(output)
+        reporter.fail(
+            "Aufnahme-Client konnte nicht installiert werden"
+            + (f" – {cause}" if cause else "")
+        )
         reporter.info(f"Hilfe: {pip_hint(output)}")
+        reporter.info("Details/Protokoll: pip-client.log im Projektordner")
         return
     reporter.ok(f"Aufnahme-Client bereit: {python}")
 
@@ -437,6 +490,14 @@ def ensure_backend(root: Path, reporter: Reporter, *, index_url: str = "") -> No
     if python is None:
         return
     index = pip_index_args(index_url)
+    if not reporter.dry_run and not pip_available(python):
+        reporter.warn("pip fehlt in der Umgebung – wird über ensurepip nachgezogen")
+        run_pip(
+            [str(python), "-m", "ensurepip", "--upgrade", *index],
+            reporter,
+            root=root,
+            log_name="pip-backend.log",
+        )
     code, _ = run_pip(
         [
             str(python),
@@ -457,13 +518,26 @@ def ensure_backend(root: Path, reporter: Reporter, *, index_url: str = "") -> No
     if code:
         reporter.warn("pip konnte nicht aktualisiert werden – fahre fort")
     code, output = run_pip(
-        [str(python), "-m", "pip", "install", "--disable-pip-version-check", *index, "-r", str(requirements)],
+        [
+            str(python),
+            "-m",
+            "pip",
+            "install",
+            "--disable-pip-version-check",
+            *index,
+            "-r",
+            str(requirements),
+        ],
         reporter,
         root=root,
         log_name="pip-backend.log",
     )
     if code != 0:
-        reporter.fail("Backend-Abhängigkeiten konnten nicht installiert werden")
+        cause = _last_line(output)
+        reporter.fail(
+            "Backend-Abhängigkeiten konnten nicht installiert werden"
+            + (f" – {cause}" if cause else "")
+        )
         reporter.info(f"Hilfe: {pip_hint(output)}")
         return
     reporter.ok(f"Backend-Umgebung bereit: {python}")
@@ -541,7 +615,7 @@ def pull_llm(root: Path, reporter: Reporter, runtime: str) -> None:
 # -- Prüfung und Start -------------------------------------------------------
 def report_environment(root: Path, reporter: Reporter) -> bool:
     """Voraussetzungen prüfen (Python, Tkinter, ffmpeg, Container, Dateien)."""
-    reporter.head(f"Prüfung: {root}")
+    reporter.head(f"Prüfung (preinstall {PREINSTALL_VERSION}): {root}")
     healthy = True
     info = probe_python(sys.executable)
     version = info.get("version", "?")
@@ -602,6 +676,11 @@ def main(argv: list[str] | None = None) -> int:
         description="Smemo-Vorbereitung: .env, Ordner, Client-Umgebung und Modelle anlegen.",
     )
     parser.add_argument("--root", default=None, help="Projektordner (Standard: dieses Repo)")
+    parser.add_argument(
+        "--version",
+        action="store_true",
+        help="Version dieses Skripts anzeigen und beenden",
+    )
     parser.add_argument("--check", action="store_true", help="nur prüfen, nichts ändern")
     parser.add_argument("--dry-run", action="store_true", help="nur zeigen, was passieren würde")
     parser.add_argument(
@@ -622,6 +701,11 @@ def main(argv: list[str] | None = None) -> int:
 
     root = Path(args.root).expanduser().resolve() if args.root else repo_root()
     reporter = Reporter(dry_run=args.dry_run)
+    if args.version:
+        print(f"preinstall {PREINSTALL_VERSION}")
+        print(f"Skript:  {Path(__file__).resolve()}")
+        print(f"Python:  {sys.version.split()[0]} ({sys.executable})")
+        return 0
     skip = {name.strip() for name in args.skip.split(",") if name.strip()}
     unknown = skip - set(STEPS)
     if unknown:
@@ -630,7 +714,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if report_environment(root, reporter) else 1
 
     runtime, detail = detect_runtime()
-    reporter.head(f"Smemo vorbereiten: {root}")
+    reporter.head(f"Smemo vorbereiten (preinstall {PREINSTALL_VERSION}): {root}")
+    reporter.info(f"Skript: {Path(__file__).resolve()}")
     if runtime:
         reporter.info(f"Container-Laufzeit: {runtime} ({detail})")
     if "env" not in skip:

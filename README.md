@@ -336,6 +336,11 @@ Meldungen enthalten jetzt die **Originalausgabe** des Systems und einen passende
 Nur den Projekt-Teil wiederholen: `./scripts/pre-install.sh --skip-system`
 (bzw. `python3 scripts/preinstall.py --skip models,whisper`).
 
+Welche Fassung des Skripts läuft? `python3 scripts/preinstall.py --version`
+(zeigt Version, Pfad und Python). Das Skript versucht bei der Client-Installation
+automatisch zuerst `-e` (editierbar) und danach eine normale Installation; fehlt
+`pip` in der Umgebung, wird es über `ensurepip` nachgezogen.
+
 ### Manuell (Schritt für Schritt)
 
 ```powershell

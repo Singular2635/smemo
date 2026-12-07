@@ -108,6 +108,7 @@ def test_client_install_uses_venv_and_extras(project: Path, monkeypatch: pytest.
         return 0, ""
 
     monkeypatch.setattr(preinstall, "run_pip", fake_run_pip)
+    monkeypatch.setattr(preinstall, "pip_available", lambda python: True)
     reporter = preinstall.Reporter()
     preinstall.ensure_client(project, reporter)
     assert not reporter.failures
@@ -286,6 +287,7 @@ def test_client_install_failure_shows_hint(
 ) -> None:
     fake_python = project / ".venv-client" / "bin" / "python"
     monkeypatch.setattr(preinstall, "create_venv", lambda root, name, reporter: fake_python)
+    monkeypatch.setattr(preinstall, "pip_available", lambda python: True)
     calls = {"count": 0}
 
     def fake_run_pip(command, reporter, *, root, log_name):
@@ -297,8 +299,38 @@ def test_client_install_failure_shows_hint(
     monkeypatch.setattr(preinstall, "run_pip", fake_run_pip)
     reporter = preinstall.Reporter()
     preinstall.ensure_client(project, reporter)
-    assert any("konnte nicht installiert werden" in item for item in reporter.failures)
+    assert reporter.failures
+    # Ursache steht direkt in der [xx]-Zeile (nicht nur im Hinweis darunter)
+    assert "gcc" in reporter.failures[0]
     assert "build-essential" in capsys.readouterr().out
+
+
+def test_install_falls_back_to_regular_install(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Scheitert `-e` (editierbar), wird normal installiert."""
+    python = project / ".venv-client" / "bin" / "python"
+    seen: list[list[str]] = []
+
+    def fake_run_pip(command, reporter, *, root, log_name):
+        seen.append(list(command))
+        editable = "-e" in command
+        return (1, "ERROR: editable kaputt") if editable else (0, "")
+
+    monkeypatch.setattr(preinstall, "run_pip", fake_run_pip)
+    reporter = preinstall.Reporter()
+    ok, _ = preinstall.install_package(
+        python, str(project / "client"), reporter, root=project, log_name="x.log"
+    )
+    assert ok is True
+    assert len(seen) == 2 and "-e" in seen[0] and "-e" not in seen[1]
+
+
+def test_version_flag(capsys: pytest.CaptureFixture[str]) -> None:
+    assert preinstall.main(["--version"]) == 0
+    out = capsys.readouterr().out
+    assert preinstall.PREINSTALL_VERSION in out
+    assert "preinstall.py" in out
 
 
 def test_pip_index_args() -> None:
