@@ -308,6 +308,21 @@ Der Transkriptions-Fortschritt ist **echt**: er kommt aus den Whisper-Zeitstempe
 läuft der Balken unbestimmt („Aufnahme läuft …“), bei der LLM-Auswertung ebenfalls.
 In der Übersichtsliste gibt es zusätzlich einen Mini-Balken je Aufnahme.
 
+## 4e. Transkript & Auswertung im UI
+
+* **Suche**: Das Feld über dem Transkript filtert nach Text und Sprecher, Treffer
+  werden markiert und gezählt („x von y Abschnitten“).
+* **Ein-/Ausklappen**: Das Transkript lässt sich ausblenden; der Zustand bleibt beim
+  automatischen Aktualisieren (Polling) erhalten.
+* **Abschnitt anhören**: Der ▶-Knopf je Zeile springt auf die **Spur des Abschnitts**
+  (bei getrennten Aufnahmen) und stoppt am Segmentende. Der Player lädt die Spur
+  explizit (`preload="none"` + `load()`), damit der Sprung nicht stumm bleibt.
+* **Auswertung exportieren**: In jeder fertigen KI-Auswertung gibt es „Kopieren“
+  (Zwischenablage), „PDF“ und „Word“ (DOCX, offenes OOXML-Format – Word/LibreOffice
+  lesen es direkt). Beides entsteht im Backend **ohne Zusatzbibliotheken**
+  (`backend/app/exporters/documents.py`), der Dateiname enthält Aufnahme + Auswertung.
+* Endpunkt: `GET /api/sessions/{id}/analyses/{analysis_id}/export?format=pdf|docx|markdown|text`
+
 ## 5. Verifikation (konkrete Tests)
 
 ```powershell

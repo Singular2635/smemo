@@ -87,7 +87,7 @@ code {
 label { display: flex; flex-direction: column; gap: 6px; font-size: 13px; color: var(--muted); }
 .checkbox-label { flex-direction: row; align-items: center; gap: 8px; color: var(--text); }
 
-input[type="text"], input[type="password"], input[type="file"], select, textarea {
+input[type="text"], input[type="password"], input[type="file"], input[type="search"], select, textarea {
   background: var(--panel-2);
   color: var(--text);
   border: 1px solid var(--border);
@@ -212,6 +212,13 @@ button.transcript-time:hover { color: var(--accent); }
 }
 .transcript-speaker { font-weight: 600; font-size: 13px; overflow-wrap: anywhere; }
 .transcript-row.partial { opacity: 0.6; font-style: italic; }
+.transcript-tools { margin-bottom: 10px; gap: 8px; }
+#transcript-search { flex: 0 1 300px; min-width: 180px; }
+.transcript mark { background: rgba(242, 193, 78, 0.35); color: var(--text); border-radius: 3px; padding: 0 1px; }
+.transcript-empty { color: var(--muted); font-size: 13px; }
+.analysis-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0 4px; }
+.analysis-actions .button { padding: 6px 12px; font-size: 13px; }
+.clipboard-helper { position: fixed; top: -1000px; left: -1000px; opacity: 0; }
 select.speaker-select {
   padding: 3px 6px;
   font-size: 12.5px;

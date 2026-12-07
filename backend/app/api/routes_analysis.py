@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException, Request, Response, status
+import re
+from urllib.parse import quote
+
+from fastapi import APIRouter, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, Field
 
 from .. import repository as repo
+from ..exporters import DOCUMENT_FORMATS, build_analysis_export
 from ..llm import LLMError, is_local_llm_url
 from ..prompts import load_prompts, parse_categories
 from .deps import context
@@ -59,6 +63,37 @@ async def get_analysis(request: Request, analysis_id: str) -> dict:
     if analysis is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Auswertung nicht gefunden.")
     return analysis
+
+
+@router.get("/sessions/{session_id}/analyses/{analysis_id}/export")
+async def export_analysis(
+    request: Request,
+    session_id: str,
+    analysis_id: str,
+    format: str = Query("pdf"),
+) -> Response:
+    """Auswertung als Dokument herunterladen (PDF, Word/DOCX, Markdown, TXT)."""
+    session = _require_session(request, session_id)
+    analysis = repo.get_analysis(context(request).db, analysis_id)
+    if analysis is None or str(analysis.get("session_id")) != session_id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Auswertung nicht gefunden.")
+    if format not in DOCUMENT_FORMATS:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            detail="Unbekanntes Format. Erlaubt: " + ", ".join(sorted(DOCUMENT_FORMATS)),
+        )
+    if not str(analysis.get("content") or "").strip():
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            detail="Auswertung ist noch nicht fertig (kein Inhalt).",
+        )
+    payload, doc_format = build_analysis_export(format, session, analysis)
+    title = str(analysis.get("title") or analysis.get("template_key") or "Auswertung")
+    base = f"{session.get('title') or 'smemo'}_{title}"
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", base)[:80].strip("_") or "auswertung"
+    filename = f"{safe}.{doc_format.extension}"
+    headers = {"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"}
+    return Response(content=payload, media_type=doc_format.media_type, headers=headers)
 
 
 @router.delete("/analyses/{analysis_id}", status_code=status.HTTP_204_NO_CONTENT)

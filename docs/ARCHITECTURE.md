@@ -88,6 +88,12 @@ aus dem Template gebaut (`{{transcript}}`, `{{title}}`, `{{date}}`, `{{duration}
 Ollama (`/api/chat`) oder einen OpenAI-kompatiblen Endpunkt (`/chat/completions`,
 z. B. OpenRouter) geschickt. Ergebnis + Provider + Modell landen in `analyses`.
 
+Jede Auswertung lässt sich als **PDF**, **DOCX** (OOXML, Word-kompatibel) sowie
+Markdown/Klartext herunterladen:
+`GET /api/sessions/{id}/analyses/{analysis_id}/export?format=pdf|docx|markdown|text`.
+Erzeugt wird das in `exporters/documents.py` ohne Zusatzbibliotheken (PDF mit
+Helvetica/WinAnsi, DOCX als ZIP mit OOXML-Teilen).
+
 Der Router (`llm/router.py`) kennt Provider-Typen (`ollama`, `openai`, `mock`), liefert
 je Provider eine Modellliste mit Stärke-Einordnung (`llm/catalog.py`) und erzwingt den
 Local-Only-Guard: Remote-URLs nur mit `SMEMO_ALLOW_REMOTE_LLM=true`.
