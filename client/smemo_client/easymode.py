@@ -171,7 +171,7 @@ def preferences_path(project_root: Path | str | None = None) -> Path:
 def load_preferences(path: Path) -> dict[str, Any]:
     """Einstellungen lesen; kaputte/fehlende Datei = leere Einstellungen."""
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return {}
     return payload if isinstance(payload, dict) else {}

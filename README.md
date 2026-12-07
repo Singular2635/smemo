@@ -169,6 +169,32 @@ Optionen: `-NoBuild`, `-SkipModelPull`, `-SkipModelDownload`, `-NoBrowser`,
 
 ### Aufnahme-Fenster (GUI)
 
+Das Aufnahme-Fenster gibt es in **zwei Varianten** – derselbe Code, unterschiedlich
+gestartet:
+
+| Variante | Start | Zugang |
+|---|---|---|
+| **Eigenständiges Programm** (für Anwender) | Startmenü „Smemo Aufnahme“ (`smemo-recorder`) | beim ersten Start eintragen: Server-Adresse, Zugangs-Token, optional Benutzerkonto |
+| **Im Projekt** (Entwicklung/Debug) | `scripts\gui.cmd`, Launcher → „Aufnahme-Fenster“ | `.env` bzw. `SMEMO_API` + `SMEMO_TOKEN` |
+
+```powershell
+powershell -ExecutionPolicy Bypass -File installer\install.ps1   # installieren (Windows)
+./installer/install.sh                                           # Linux/macOS
+smemo-recorder --settings                                        # Einrichtung ändern
+```
+
+Die Einrichtung liegt danach in `%APPDATA%\Smemo\recorder.json` (Linux/macOS:
+`~/.config/smemo` bzw. `~/Library/Application Support/Smemo`), Aufnahmen unter
+`recordings` daneben. Vom Launcher gesetzte Umgebungswerte haben Vorrang – so
+bleibt der Debug-Weg mit der `.env` unverändert. Details:
+[`installer/README.md`](installer/README.md).
+
+Jeder Start wird in `%APPDATA%\Smemo\client.log` protokolliert (nötig, weil das
+Programm ohne Konsole läuft); die Startmenü-Verknüpfung **„Smemo Aufnahme
+(Diagnose)"** startet es mit Konsole. Das Fenster-Symbol stammt aus
+`client/smemo_client/assets/logo.png`, erzeugt aus `logo/entwurf1.jpg` mit
+`scripts/make_icons.ps1`.
+
 ```powershell
 .\scripts\gui.cmd            # Doppelklick: verbindet sich (startet Backend bei Bedarf)
 .\scripts\gui.ps1            # dasselbe aus PowerShell

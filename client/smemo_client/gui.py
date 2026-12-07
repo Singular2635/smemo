@@ -16,13 +16,14 @@ import threading
 import time
 import traceback
 import webbrowser
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable
 
 import tkinter as tk
 from tkinter import messagebox, ttk
 
+from . import diagnostics
 from .api import SmemoApiClient
 from .apps import app_capture_available, list_apps
 from .capture import create_backend, describe_backends
@@ -45,7 +46,16 @@ from .levels import (
     rms_to_percent,
     system_key,
 )
+from .onboarding import RecorderSetupDialog
 from .recorder import Recorder, RecordOptions
+from .settings import (
+    RecorderConfig,
+    config_path,
+    default_config_dir,
+    needs_setup,
+    recordings_dir,
+    resolve_config,
+)
 
 POLL_MS = 100
 PREVIEW_DELAY_MS = 350
@@ -73,8 +83,11 @@ KIND_COLORS = {"mic": "#8b5cf6", "system": "#0ea5e9", "app": "#f59e0b"}
 KIND_LABELS = {"mic": "MIKROFON", "system": "AUSGANG", "app": "PROGRAMM"}
 
 
-def find_project_root() -> Path:
-    """Projektordner finden (enthält ``start.ps1`` oder ``docker-compose.yml``)."""
+def find_project_root() -> Path | None:
+    """Projektordner finden (enthält ``start.ps1`` oder ``docker-compose.yml``).
+
+    ``None`` = eigenständiger Betrieb ohne Projektordner (installierte App).
+    """
     candidates: list[Path] = []
     env_root = os.environ.get("SMEMO_ROOT", "").strip()
     if env_root:
@@ -92,15 +105,18 @@ def find_project_root() -> Path:
             or (resolved / "start.ps1").is_file()
         ):
             return resolved
-    return Path.cwd().resolve()
+    return None
 
 
 def read_env_file(path: Path) -> dict[str, str]:
-    """Einfache ``KEY=WERT``-Datei lesen (wie ``record.ps1``)."""
+    """Einfache ``KEY=WERT``-Datei lesen (wie ``record.ps1``).
+
+    ``utf-8-sig`` toleriert ein BOM (z. B. nach Bearbeitung in Notepad).
+    """
     settings: dict[str, str] = {}
     if not path.is_file():
         return settings
-    for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+    for line in path.read_text(encoding="utf-8-sig", errors="ignore").splitlines():
         stripped = line.strip()
         if not stripped or stripped.startswith("#") or "=" not in stripped:
             continue
@@ -454,7 +470,14 @@ class SourceRow:
 class SmemoGui:
     """Hauptfenster der Aufnahme-GUI."""
 
-    def __init__(self, root: tk.Tk, *, preview: bool = True) -> None:
+    def __init__(
+        self,
+        root: tk.Tk,
+        *,
+        preview: bool = True,
+        config: RecorderConfig | None = None,
+        config_file: Path | None = None,
+    ) -> None:
         self.root = root
         self.colors = configure_theme(root)
         self.root.title("Smemo Aufnahme")
@@ -464,16 +487,26 @@ class SmemoGui:
         # machen, damit die Oberfläche nie stillschweigend "einfriert".
         self.root.report_callback_exception = self._report_callback_error
 
-        self.project_root = find_project_root()
-        self._prefs_path = preferences_path(self.project_root)
-        self._preferences = load_preferences(self._prefs_path)
+        # Zugang: Umgebungsvariablen (Launcher/Debug) vor Benutzer-Konfiguration.
+        self.config_file = Path(config_file) if config_file else config_path()
+        self.config = config or resolve_config(self.config_file)
         self._easy_defaults: EasyDefaults | None = None
-        settings = read_env_file(self.project_root / ".env")
-        self.token = settings.get("SMEMO_API_TOKEN", "").strip()
-        port = settings.get("SMEMO_PORT", "").strip() or "8080"
-        self.api_url = (
-            os.environ.get("SMEMO_API", "").strip().rstrip("/") or f"http://127.0.0.1:{port}"
-        )
+
+        # Projektordner (Launcher/Entwicklung) – sonst Benutzerprofil (installiert).
+        self.project_root = find_project_root()
+        self.data_root = self.project_root or default_config_dir()
+        try:
+            self.data_root.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        self._prefs_path = preferences_path(self.data_root)
+        self._preferences = load_preferences(self._prefs_path)
+
+        env_settings = read_env_file(self.project_root / ".env") if self.project_root else {}
+        port = env_settings.get("SMEMO_PORT", "").strip() or "8080"
+        self.api_url = self.config.url or f"http://127.0.0.1:{port}"
+        self.token = self.config.token or env_settings.get("SMEMO_API_TOKEN", "").strip()
+        self.session_token = self.config.session_token
 
         self._events: queue.Queue[tuple[str, Any]] = queue.Queue()
         self._mic_options: list[tuple[str | None, str]] = []
@@ -513,8 +546,10 @@ class SmemoGui:
         self._build_ui()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self._poll_job = self.root.after(POLL_MS, self._poll)
-        self._log(f"Projektordner: {self.project_root}")
+        self._log(f"Ablage: {self.data_root}")
         self._log(f"Backend-Ziel: {self.api_url}")
+        if self.session_token:
+            self._log(f"Anmeldung: Benutzerkonto {self.config.username or ''}".rstrip())
         self._log(f"Design: {self.colors['theme']} ({self.colors['mode']})")
         self._start_thread(self._connect_worker)
         self._start_thread(self._devices_worker)
@@ -556,6 +591,9 @@ class SmemoGui:
         )
         self.browser_button.pack(side="right", padx=(6, 0))
         ttk.Button(header, text="Neu verbinden", command=self._reconnect).pack(side="right")
+        ttk.Button(header, text="Einstellungen", command=self._open_settings).pack(
+            side="right", padx=(0, 6)
+        )
 
         sources_card = self._card(wrap)
         sources_card.pack(fill="x", pady=(14, 0))
@@ -1281,6 +1319,10 @@ class SmemoGui:
         except (tk.TclError, ValueError):
             speakers = 0
         title = self.title_var.get().strip() or "Aufnahme " + time.strftime("%Y-%m-%d %H:%M")
+        # Projektordner (Launcher/Entwicklung) oder Benutzerprofil (installierte App).
+        out_dir = (
+            recordings_dir() if self.project_root is None else self.project_root / "recordings"
+        )
         options = RecordOptions(
             source=source,
             title=title,
@@ -1290,9 +1332,9 @@ class SmemoGui:
             mic_devices=mic_devices,
             system_devices=system_devices,
             apps=app_pids,
-            out_dir=self.project_root / "recordings",
+            out_dir=out_dir,
         )
-        api = SmemoApiClient(self.api_url, self.token)
+        api = self._client()
         recorder = Recorder(
             options,
             api,
@@ -1429,6 +1471,30 @@ class SmemoGui:
         self._schedule_preview()
 
     # -- Verbindung -----------------------------------------------------------
+    def _client(self, timeout: float = 60.0) -> SmemoApiClient:
+        """API-Client mit dem aktuellen Zugang (Token und/oder Benutzer-Sitzung)."""
+        return SmemoApiClient(
+            self.api_url, self.token, session_token=self.session_token, timeout=timeout
+        )
+
+    def _open_settings(self) -> None:
+        """Adresse/Zugang ändern (erster Start oder Wechsel des Kontos)."""
+        dialog = RecorderSetupDialog(
+            self.root,
+            config=self.config,
+            config_file=self.config_file,
+        )
+        saved = dialog.show()
+        if saved is None:
+            return
+        self.config = saved
+        self.api_url = saved.url
+        self.token = saved.token
+        self.session_token = saved.session_token
+        self._log(f"Einstellungen gespeichert: {self.config_file}")
+        self._log(f"Backend-Ziel: {self.api_url}")
+        self._reconnect()
+
     def _reconnect(self) -> None:
         self._connected = False
         self.connect_label.configure(text="● verbinde …", foreground=self.colors["warn"])
@@ -1436,7 +1502,7 @@ class SmemoGui:
         self._start_thread(self._connect_worker)
 
     def _connect_worker(self) -> None:
-        api = SmemoApiClient(self.api_url, self.token, timeout=8.0)
+        api = self._client(timeout=8.0)
         try:
             try:
                 health = api.health()
@@ -1457,6 +1523,8 @@ class SmemoGui:
 
     def _find_start_script(self) -> Path | None:
         """``start.ps1`` im Projektordner oder in ``scripts/`` finden."""
+        if self.project_root is None:
+            return None
         for candidate in (
             self.project_root / "scripts" / "start.ps1",
             self.project_root / "start.ps1",
@@ -1468,7 +1536,11 @@ class SmemoGui:
     def _start_backend(self) -> bool:
         script = self._find_start_script()
         if script is None:
-            self._post("log", f"start.ps1 nicht gefunden (Projektordner: {self.project_root})")
+            self._post(
+                "log",
+                "Kein lokaler Projektordner – Backend bitte auf dem Server starten "
+                f"({self.api_url}).",
+            )
             return False
         self._post("log", "Starte Backend (start.ps1 -NoBrowser, kann beim ersten Mal dauern) …")
         command = [
@@ -1499,7 +1571,7 @@ class SmemoGui:
     def _wait_for_health(self) -> dict[str, Any] | None:
         deadline = time.monotonic() + 180
         while time.monotonic() < deadline and not self._closing:
-            api = SmemoApiClient(self.api_url, self.token, timeout=5.0)
+            api = self._client(timeout=5.0)
             try:
                 return api.health()
             except Exception:  # noqa: BLE001 - warten und erneut versuchen
@@ -1616,10 +1688,10 @@ class SmemoGui:
         except Exception:  # noqa: BLE001 - Log darf nicht erneut scheitern
             pass
         try:
-            (self.project_root / "gui-error.log").write_text(text, encoding="utf-8")
+            (self.data_root / "gui-error.log").write_text(text, encoding="utf-8")
         except OSError:
             pass
-        print(text, file=sys.stderr)
+        diagnostics.log("Fehler im Callback: " + text.strip().replace("\n", " | "))
 
     def _on_close(self) -> None:
         if self._recording or self._finishing:
@@ -1648,17 +1720,108 @@ class SmemoGui:
         self.root.destroy()
 
 
+def _set_window_icon(root: tk.Tk) -> None:
+    """Fenster- und Taskleisten-Symbol aus dem mitgelieferten Logo setzen."""
+    asset = Path(__file__).resolve().parent / "assets" / "logo.png"
+    if not asset.is_file():
+        diagnostics.log(f"Logo fehlt: {asset}")
+        return
+    try:
+        # Referenz am Fenster halten – Tk gibt das Bild sonst wieder frei.
+        image = tk.PhotoImage(file=str(asset))
+        root.iconphoto(True, image)
+        root._smemo_icon = image  # type: ignore[attr-defined]
+        diagnostics.log(f"Fenster-Symbol: {asset}")
+    except Exception as exc:  # noqa: BLE001 - fehlendes Logo darf nichts verhindern
+        diagnostics.log(f"Fenster-Symbol nicht gesetzt: {exc}")
+
+
 def main(argv: list[str] | None = None) -> int:
-    """Startet die Tkinter-Oberfläche (Rückgabecode für die Kommandozeile)."""
-    options = list(argv or [])
+    """Startet die Tkinter-Oberfläche (Rückgabecode für die Kommandozeile).
+
+    Beim **ersten Start** (keine Server-Adresse bekannt) erscheint die Einrichtung;
+    ``--settings`` öffnet sie erneut. Vom Launcher gestartet kommen Adresse und
+    Token über die Umgebung (``SMEMO_API``/``SMEMO_TOKEN``) – dann entfällt der Dialog.
+
+    Jeder Start wird protokolliert (``client.log`` im Benutzerprofil): unter
+    ``pythonw`` (Startmenü) gibt es keine Konsole, ein stiller Abbruch wäre sonst
+    nicht nachvollziehbar.
+    """
+    diagnostics.install_stream_redirect()
+    diagnostics.install_excepthooks()
+    try:
+        return _start(list(argv or []))
+    except BaseException as exc:  # noqa: BLE001 - Startfehler sichtbar machen
+        details = diagnostics.log_exception("Startfehler", exc)
+        lines = [line.strip() for line in details.strip().splitlines() if line.strip()]
+        summary = "\n".join(lines[-4:]) if lines else str(exc)
+        diagnostics.show_error("Smemo Aufnahme startet nicht", summary)
+        return 1
+
+
+def _start(options: list[str]) -> int:
+    diagnostics.log(
+        "Start: Python {} ({}), argv={}, cwd={}".format(
+            sys.version.split()[0], sys.executable, options, Path.cwd()
+        )
+    )
     preview = "--no-preview" not in options
+    force_settings = "--settings" in options
+
+    config_file = config_path()
+    for index, value in enumerate(options):
+        if value == "--config" and index + 1 < len(options):
+            config_file = Path(options[index + 1]).expanduser()
+        elif value.startswith("--config="):
+            config_file = Path(value.split("=", 1)[1]).expanduser()
+
+    config = resolve_config(config_file)
+    project_root = find_project_root()
+    if not config.url and project_root is not None:
+        # Entwicklung im Projektordner: .env liefert Port und Token.
+        env_settings = read_env_file(project_root / ".env")
+        port = env_settings.get("SMEMO_PORT", "").strip() or "8080"
+        config = replace(
+            config,
+            url=f"http://127.0.0.1:{port}",
+            token=config.token or env_settings.get("SMEMO_API_TOKEN", "").strip(),
+        )
+    diagnostics.log(
+        f"Konfiguration: {config_file} (Quelle {config.source}, "
+        f"Adresse {config.url or '—'}, Zugang {config.mode})"
+    )
+
     try:
         root = tk.Tk()
     except tk.TclError as exc:
-        print(f"FEHLER: Tkinter-Oberfläche nicht verfügbar ({exc}).", file=sys.stderr)
+        diagnostics.log(f"Tkinter nicht verfügbar: {exc}")
+        diagnostics.show_error("Smemo Aufnahme startet nicht", f"Tkinter nicht verfügbar: {exc}")
         return 1
-    SmemoGui(root, preview=preview)
+    diagnostics.log("Tkinter gestartet")
+    _set_window_icon(root)
+
+    first_run = needs_setup(config)
+    if first_run or force_settings:
+        root.withdraw()
+        saved = RecorderSetupDialog(
+            root, config=config, config_file=config_file, first_run=first_run
+        ).show()
+        if saved is None and first_run:
+            root.destroy()
+            diagnostics.log("Einrichtung abgebrochen – kein Start ohne Server-Adresse.")
+            diagnostics.stderr_write(
+                "Einrichtung abgebrochen – ohne Server-Adresse kann das Programm "
+                "nicht aufnehmen."
+            )
+            return 1
+        config = saved or config
+        root.deiconify()
+        diagnostics.log(f"Einrichtung gespeichert: {config_file}")
+
+    SmemoGui(root, preview=preview, config=config, config_file=config_file)
+    diagnostics.log("Fenster aufgebaut – Ereignisschleife läuft")
     root.mainloop()
+    diagnostics.log("Fenster geschlossen")
     return 0
 
 

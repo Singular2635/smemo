@@ -17,6 +17,8 @@ from smemo_client.gui import SmemoGui  # noqa: E402
 REQUIRED_METHODS = (
     "_poll",
     "_handle_event",
+    "_client",
+    "_open_settings",
     "_update_timer",
     "_apply_easy_levels",
     "_apply_easy_defaults",
@@ -45,3 +47,13 @@ def test_preview_and_levels_are_separate_concerns() -> None:
     source = (CLIENT_ROOT / "smemo_client" / "gui.py").read_text(encoding="utf-8")
     assert "def _apply_easy_levels" in source
     assert "_apply_easy_levels(levels)" in source
+
+
+def test_workers_never_touch_tk_variables() -> None:
+    """Tk-Variablen im Hintergrund-Thread → ``main thread is not in main loop``."""
+    source = (CLIENT_ROOT / "smemo_client" / "gui.py").read_text(encoding="utf-8")
+    for name in ("_connect_worker", "_devices_worker", "_apps_worker", "_record_worker"):
+        start = source.index(f"def {name}(")
+        end = source.find("\n    def ", start + 1)
+        block = source[start : end if end != -1 else len(source)]
+        assert "_var.get()" not in block, f"{name}: Tk-Variable im Worker gelesen"

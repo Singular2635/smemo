@@ -1,11 +1,52 @@
 # Smemo Client (nativ)
 
 Nimmt **Mikrofon** und/oder **Systemaudio** (WASAPI-Loopback unter Windows,
-PulseAudio-Monitor unter Linux) auf und streamt PCM-Chunks an die lokale Smemo-API.
+PulseAudio-Monitor unter Linux) auf und streamt PCM-Chunks an die Smemo-API.
 Der Client läuft bewusst **nativ** (nicht in Docker), weil Container keinen Zugriff
 auf die Audio-Geräte des Hosts haben.
 
-## Installation
+## Zwei Betriebsarten
+
+| Betrieb | Start | Zugang |
+|---|---|---|
+| **Eigenständiges Programm** (empfohlen für Anwender) | Startmenü „Smemo Aufnahme“ bzw. `smemo-recorder` | beim ersten Start eintragen, danach gespeichert |
+| **Im Projekt** (Entwicklung/Debug) | `scripts/gui.cmd`, Launcher → „Aufnahme-Fenster“ | `.env` / `SMEMO_API` + `SMEMO_TOKEN` |
+
+### Eigenständiges Programm + Installer
+
+```powershell
+powershell -ExecutionPolicy Bypass -File installer\install.ps1    # Windows
+./installer/install.sh                                            # Linux/macOS
+```
+
+Der Installer legt eine eigene Python-Umgebung im Benutzerprofil an
+(`%LOCALAPPDATA%\SmemoRecorder` bzw. `~/.local/share/SmemoRecorder`), installiert
+`smemo-client` hinein und erzeugt einen Start-Eintrag. Kein Admin-Recht nötig.
+Details: [`installer/README.md`](../installer/README.md).
+
+**Erster Start:** Dialog für **Server-Adresse**, **Zugangs-Token** (Pflicht) und –
+optional – **Benutzername + Passwort**, wenn Aufnahmen einem Benutzerkonto
+zugeordnet werden sollen.
+
+* Adresse: `http://192.168.1.20:8080` (oder `https://…` hinter Caddy)
+* Zugangs-Token: **immer erforderlich**; steht auf dem Server in der `.env`
+  (`SMEMO_API_TOKEN`)
+* Benutzerkonto (optional): das Passwort wird **nicht** gespeichert – nur die
+  Anmelde-Sitzung (Bearer). Läuft die Sitzung ab, meldet sich das Programm erneut.
+
+Gespeichert wird in:
+
+| System | Datei |
+|---|---|
+| Windows | `%APPDATA%\Smemo\recorder.json` (Aufnahmen: `…\Smemo\recordings`) |
+| macOS | `~/Library/Application Support/Smemo/recorder.json` |
+| Linux | `~/.config/smemo/recorder.json` (`$XDG_CONFIG_HOME`) |
+
+Überschreiben: `SMEMO_RECORDER_CONFIG=<Pfad>`. Umgebungsvariablen `SMEMO_API` /
+`SMEMO_TOKEN` haben **Vorrang** – so startet der Launcher das Fenster zum Debuggen.
+Änderungen im Fenster über den Knopf **Einstellungen** (oder `smemo-recorder --settings`).
+
+## Installation im Projekt (Entwicklung)
 
 ```powershell
 python -m venv .venv-client
@@ -42,12 +83,14 @@ python -m smemo_client record --simulate C:\pfad\test.wav --source mic --duratio
 ## Aufnahme-Fenster (GUI)
 
 ```powershell
-python -m smemo_client gui            # Fenster mit Quellenauswahl und Pegeln
+smemo-recorder                       # installiertes Programm (ohne Konsole)
+python -m smemo_client gui           # Fenster mit Quellenauswahl und Pegeln
 python -m smemo_client gui --no-preview   # ohne automatische Pegel-Vorschau
+python -m smemo_client gui --settings     # Einrichtung/Änderung der Verbindung
 ```
 
 Das Fenster (`smemo_client/gui.py`, Tkinter mit Sun-Valley-Design) verbindet sich
-automatisch mit dem Backend (startet es bei Bedarf über `scripts/start.ps1`), listet Mikrofone,
+mit dem Backend (startet es im Projektordner bei Bedarf über `scripts/start.ps1`), listet Mikrofone,
 Ausgänge und Anwendungen und bietet:
 
 * **Hinzufügen** von Mikrofonen, **Ausgängen** (Loopback) und **Programmen**
@@ -82,6 +125,10 @@ Der Token wird per `--token` oder Umgebungsvariable `SMEMO_TOKEN` übergeben:
 ```powershell
 $env:SMEMO_TOKEN = "<dein Token>"
 ```
+
+Das **installierte Programm** merkt sich Adresse und Zugang in
+`recorder.json` (siehe oben); `--config <Pfad>` bzw. `SMEMO_RECORDER_CONFIG`
+wählt eine andere Datei.
 
 ## Aufnahmequellen
 

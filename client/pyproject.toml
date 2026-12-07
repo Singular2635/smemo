@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "smemo-client"
-version = "0.4.0"
-description = "Nativer Aufnahme-Client für Smemo (Mikrofon + WASAPI-Loopback/Systemaudio)"
+version = "0.5.3"
+description = "Eigenständiger Aufnahme-Client für Smemo (Mikrofon + WASAPI-Loopback/Systemaudio)"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -25,5 +25,14 @@ dev = ["pytest>=8.0"]
 [project.scripts]
 smemo-client = "smemo_client.cli:main"
 
+[project.gui-scripts]
+# Eigenständiges Programm: `smemo-recorder` startet die Oberfläche (unter Windows
+# ohne Konsolenfenster, weil gui-scripts pythonw nutzen).
+smemo-recorder = "smemo_client.gui:main"
+
 [tool.setuptools]
 packages = ["smemo_client", "smemo_client.capture"]
+
+[tool.setuptools.package-data]
+# Logo für Fenster-/Taskleisten-Symbol (Tk liest PNG) und für Verknüpfungen (ICO).
+smemo_client = ["assets/*.png", "assets/*.ico"]

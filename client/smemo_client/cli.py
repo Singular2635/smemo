@@ -70,6 +70,16 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Pegel-Vorschau im Leerlauf nicht automatisch starten",
     )
+    gui.add_argument(
+        "--settings",
+        action="store_true",
+        help="Einrichtung öffnen (Server-Adresse, Zugangs-Token, Benutzerkonto)",
+    )
+    gui.add_argument(
+        "--config",
+        default=None,
+        help="Andere Konfigurationsdatei (Standard: recorder.json im Benutzerprofil)",
+    )
 
     return parser
 
@@ -181,7 +191,14 @@ def _handle_gui(args: argparse.Namespace) -> int:
     except Exception as exc:  # noqa: BLE001 - Tkinter kann fehlen (Server/CI)
         print(f"FEHLER: GUI nicht verfügbar ({exc}).", file=sys.stderr)
         return 1
-    argv = ["--no-preview"] if getattr(args, "no_preview", False) else []
+    argv: list[str] = []
+    if getattr(args, "no_preview", False):
+        argv.append("--no-preview")
+    if getattr(args, "settings", False):
+        argv.append("--settings")
+    config = getattr(args, "config", None)
+    if config:
+        argv.extend(["--config", str(config)])
     return gui_main(argv)
 
 
