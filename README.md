@@ -895,6 +895,37 @@ nutzt genau diese Dateien (`tls /certs/server.crt /certs/server.key`). Der Name 
 Pflicht. Sicherer als eine Portfreigabe ist ein **VPN** (z. B. WireGuard/Tailscale);
 Smemo ist Local-First gebaut.
 
+**Grafik: welche Zertifikats-Datei gehört wohin?**
+
+```text
+ certs/smemo-ca.key ──signiert──► certs/server.crt ──┐
+ certs/smemo-ca.crt                certs/server.key ──┼─► Caddy (HTTPS :8443)
+        │                                              └─►  tls …/server.crt …/server.key
+        │  smemo-ca.crt/.cer auf JEDES Client-Gerät kopieren (trust store)
+        ▼
+ Clients (Browser/App) vertrauen der CA  →  keine Zertifikatswarnung
+```
+
+| Datei | Wohin? |
+|---|---|
+| `server.crt` + `server.key` | nur Server (Caddy, `./certs`) |
+| `smemo-ca.key` | nur Server (geheim, signiert) |
+| `smemo-ca.crt` / `smemo-ca.cer` | jedes Client-Gerät (installieren) |
+| `smemo-server.pfx` | optional, Windows-Import |
+
+**Konfigurationsordner (`config.json` + `.env`):** Beide dürfen in einem Unterordner
+liegen. Setze `SMEMO_CONFIG_DIR` auf diesen Ordner (Umgebungsvariable bzw. im Compose
+`environment:`). Die App lädt beim Start `config.json` und – falls vorhanden – die
+`.env` daraus; Präzedenz: echte Umgebungsvariablen > `.env` > `config.json`. Im
+Container per Volume gebunden und `SMEMO_CONFIG_DIR=/config` gesetzt → beim Neustart
+(`docker compose restart api`) neu gelesen.
+
+**Nur zum Debuggen – HTTP:** `SMEMO_BIND_ADDRESS=0.0.0.0` gibt die API unverschlüsselt
+auf `:8080` frei (Standard bleibt Loopback). `SMEMO_LAN_BIND` betrifft nur Caddy
+(HTTPS `:8443`). Bei HTTP zusätzlich die IP in `SMEMO_ALLOWED_HOSTS` eintragen und
+`SMEMO_COOKIE_SECURE=auto` (nicht `always`) setzen – sonst `400 Invalid host header`
+bzw. Login-Probleme.
+
 ## 5. Verifikation (konkrete Tests)
 
 ```powershell

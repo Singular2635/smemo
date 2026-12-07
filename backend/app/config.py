@@ -28,11 +28,26 @@ __version__ = "0.4.0"
 # Einstellungen liegen in config.json (kein Secret). Pfad überschreibbar über
 # SMEMO_CONFIG_FILE; ein leerer Wert deaktiviert die Datei (z. B. in Tests).
 CONFIG_FILE_ENV = "SMEMO_CONFIG_FILE"
+CONFIG_DIR_ENV = "SMEMO_CONFIG_DIR"
 DEFAULT_CONFIG_FILE = "config.json"
 
 
 def resolve_config_file() -> Path | None:
-    """Pfad zur ``config.json`` (oder ``None``, wenn nicht vorhanden/gewünscht)."""
+    """Pfad zur ``config.json`` (oder ``None``, wenn nicht vorhanden/gewünscht).
+
+    Reihenfolge:
+    1. ``SMEMO_CONFIG_DIR`` – Ordner, der ``config.json`` (und ``.env``) enthält
+       (z. B. per Docker-Volume gebunden); hat Vorrang, wenn die Datei existiert.
+    2. ``SMEMO_CONFIG_FILE`` – expliziter Dateipfad (leerer Wert = deaktiviert).
+    3. ``config.json`` im aktuellen Arbeitsverzeichnis.
+    """
+    config_dir = os.environ.get(CONFIG_DIR_ENV, "").strip()
+    if config_dir:
+        candidate = Path(config_dir).expanduser() / DEFAULT_CONFIG_FILE
+        if not candidate.is_absolute():
+            candidate = Path.cwd() / candidate
+        if candidate.is_file():
+            return candidate
     raw = os.environ.get(CONFIG_FILE_ENV)
     if raw is not None and not raw.strip():
         return None
@@ -482,4 +497,18 @@ class Settings(BaseSettings):
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
+    """Einstellungen laden – optional aus ``SMEMO_CONFIG_DIR`` (config.json + .env).
+
+    Ist ``SMEMO_CONFIG_DIR`` gesetzt und enthält eine ``.env``, liest die App sie
+    beim Start mit (Präzedenz: echte Umgebungsvariablen > ``.env`` > ``config.json``).
+    Ein Container-Neustart (``restart``) startet den Prozess neu und liest die Datei
+    dadurch erneut ein.
+    """
+    config_dir = os.environ.get(CONFIG_DIR_ENV, "").strip()
+    if config_dir:
+        env_file = Path(config_dir).expanduser() / ".env"
+        if not env_file.is_absolute():
+            env_file = Path.cwd() / env_file
+        if env_file.is_file():
+            return Settings(_env_file=str(env_file))
     return Settings()
