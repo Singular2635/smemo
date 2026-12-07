@@ -40,11 +40,14 @@ def test_builtin_prompts_available(client) -> None:
 def test_analysis_runs_and_stores_content(client, wav_bytes, wait_for) -> None:
     session_id = _upload_and_wait(client, wav_bytes, wait_for)
     created = client.post(
-        f"/api/sessions/{session_id}/analyses", json={"template_key": "summary"}
+        f"/api/sessions/{session_id}/analyses",
+        json={"template_key": "summary", "model": "mock-large", "provider": "mock"},
     )
     assert created.status_code == 202, created.text
     analysis = created.json()
     assert analysis["status"] == "running"
+    assert analysis["provider"] == "mock"
+    assert analysis["model"] == "mock-large"
 
     finished = _wait_analysis(client, analysis["id"])
     assert finished["status"] == "completed", finished.get("error")
@@ -53,6 +56,31 @@ def test_analysis_runs_and_stores_content(client, wav_bytes, wait_for) -> None:
     listing = client.get(f"/api/sessions/{session_id}/analyses")
     assert listing.status_code == 200
     assert len(listing.json()["analyses"]) == 1
+
+
+def test_analysis_rejects_unknown_provider(client, wav_bytes, wait_for) -> None:
+    session_id = _upload_and_wait(client, wav_bytes, wait_for)
+    response = client.post(
+        f"/api/sessions/{session_id}/analyses",
+        json={"template_key": "summary", "provider": "gibtsnicht"},
+    )
+    assert response.status_code == 400
+
+
+def test_llm_providers_endpoint(client) -> None:
+    response = client.get("/api/llm/providers")
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["default_provider"] == "mock"
+    provider = payload["providers"][0]
+    assert provider["name"] == "mock"
+    assert provider["type"] == "mock"
+    assert provider["available"] is True
+    assert provider["models"]
+
+    models = client.get("/api/llm/models", params={"provider": "mock"})
+    assert models.status_code == 200
+    assert models.json()["provider"] == "mock"
 
 
 def test_analysis_unknown_template_is_rejected(client, wav_bytes, wait_for) -> None:
@@ -67,12 +95,22 @@ def test_custom_prompt_lifecycle(client) -> None:
     body = "Fasse kurz zusammen.\n\n{{transcript}}"
     created = client.post(
         "/api/prompts",
-        json={"key": "team_sync", "title": "Team Sync", "description": "Test", "body": body},
+        json={
+            "key": "team_sync",
+            "title": "Team Sync",
+            "description": "Test",
+            "body": body,
+            "categories": "Kernaussagen\nAufgaben",
+            "model": "qwen2.5:14b",
+        },
     )
     assert created.status_code == 201, created.text
 
     listing = client.get("/api/prompts").json()["prompts"]
-    assert any(prompt["key"] == "team_sync" and prompt["source"] == "custom" for prompt in listing)
+    entry = next(prompt for prompt in listing if prompt["key"] == "team_sync")
+    assert entry["source"] == "custom"
+    assert entry["categories"] == ["Kernaussagen", "Aufgaben"]
+    assert entry["model"] == "qwen2.5:14b"
 
     removed = client.delete("/api/prompts/team_sync")
     assert removed.status_code == 204
@@ -87,6 +125,13 @@ def test_custom_prompt_lifecycle(client) -> None:
         "/api/prompts", json={"key": "bad", "title": "Bad", "body": "ohne Platzhalter"}
     )
     assert invalid.status_code == 400
+
+    # Unbekannter Provider wird abgelehnt
+    unknown = client.post(
+        "/api/prompts",
+        json={"key": "bad2", "title": "Bad", "body": "{{transcript}}", "provider": "gibtsnicht"},
+    )
+    assert unknown.status_code == 400
 
 
 def test_ollama_status_endpoint(client) -> None:

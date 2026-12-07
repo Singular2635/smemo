@@ -25,8 +25,10 @@ class FakeApi:
         self.finished: list[str] = []
         self.created: list[dict] = []
 
-    def create_capture(self, *, title, source, live, language=""):
-        self.created.append({"title": title, "source": source, "live": live})
+    def create_capture(self, *, title, source, live, language="", speakers=0):
+        self.created.append(
+            {"title": title, "source": source, "live": live, "speakers": speakers}
+        )
         roles = {
             "mic": ["microphone"],
             "system": ["system"],
@@ -102,6 +104,19 @@ def test_recorder_offline_mode(tmp_path: Path, wav_file: Path) -> None:
     assert summary["tracks"][0]["uploaded_bytes"] == 0
     assert summary["tracks"][0]["wav"] is not None
     assert "pipeline_started" not in summary
+
+
+def test_recorder_forwards_speaker_hint(tmp_path: Path, wav_file: Path) -> None:
+    api = FakeApi()
+    options = RecordOptions(
+        source="split",
+        chunk_seconds=2.0,
+        simulate=wav_file,
+        out_dir=tmp_path / "hint",
+        speakers=3,
+    )
+    Recorder(options, api).run()
+    assert api.created[0]["speakers"] == 3
 
 
 def test_recorder_rejects_unknown_source(wav_file: Path) -> None:

@@ -22,18 +22,18 @@ python -m smemo_client devices
 python -m smemo_client health --api http://127.0.0.1:8080
 
 # Aufnahme: Mikro + System getrennt (empfohlen)
-python -m smemo_client record --source split --title "Weekly" --live
+python -m smemo_client record --source split --title "Weekly" --live --speakers 3
 
 # Nur Systemaudio / nur Mikro / beides gemischt
 python -m smemo_client record --source system
 python -m smemo_client record --source mic
-python -m smemo_client record --source mix
+python -m smemo_client record --source mixed
 
 # Zeitlich begrenzt (z. B. 60 s), ohne Upload (nur lokale WAV-Datei)
 python -m smemo_client record --source split --duration 60 --no-upload --out-dir .\recordings
 
-# Datei-Upload
-python -m smemo_client upload C:\pfad\meeting.m4a --title "Kunde XY"
+# Datei-Upload (mit Sprecher-Vorgabe, 0 = automatisch)
+python -m smemo_client upload C:\pfad\meeting.m4a --title "Kunde XY" --speakers 2
 
 # Ohne Audio-Hardware testen: WAV-Datei "live" einspielen
 python -m smemo_client record --simulate C:\pfad\test.wav --source mic --duration 6
@@ -58,6 +58,13 @@ $env:SMEMO_TOKEN = "<dein Token>"
 
 `split` ist der Standard, weil die Sprecherzuordnung damit am stabilsten ist
 (lokale Stimme ist eindeutig, Remote-Stimmen werden getrennt).
+
+## Sprecherzahl vorgeben
+
+Mit `--speakers N` (bzw. `record.ps1 -Speakers N`) sagst du dem Backend vorab, wie
+viele Personen sprechen – **dich eingerechnet**. Das ist der stärkste Hebel für eine
+stabile Sprechertrennung. `0`/weglassen = automatische Erkennung. Bei `--source split`
+wird die Zahl für die System-Spur um eins reduziert (Mikrofon gilt als „Ich“).
 
 ## Chunk-Protokoll
 

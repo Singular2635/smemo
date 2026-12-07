@@ -69,6 +69,10 @@ class Storage:
     def wav_path(self, session_id: str, track_id: str) -> Path:
         return self.work_dir(session_id) / f"{track_id}.wav"
 
+    def mix_path(self, session_id: str) -> Path:
+        """Mixdown aller Spuren (Mikrofon + System) für die Wiedergabe."""
+        return self.work_dir(session_id) / "mix.wav"
+
     def upload_path(self, session_id: str, extension: str) -> Path:
         safe_ext = re.sub(r"[^a-z0-9]", "", extension.lower())[:8] or "bin"
         return self.raw_dir(session_id) / f"upload.{safe_ext}"

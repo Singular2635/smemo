@@ -49,6 +49,11 @@ Telemetrie und keine externen API-Aufrufe zur Laufzeit.
   interne Container-Hostnamen (`ollama`), `host.docker.internal`.
 * Öffentliche Hosts werden blockiert, solange `SMEMO_ALLOW_REMOTE_LLM=false` ist.
   Das ist das zentrale Sicherheitsnetz gegen versehentlichen Datenabfluss.
+* **Zweiter Provider (OpenAI-kompatibel, z. B. OpenRouter):** gleiche Prüfung. Ein
+  Remote-Endpunkt ist ausschließlich mit `SMEMO_ALLOW_REMOTE_LLM=true` nutzbar – dann
+  verlassen Transkripte bewusst den Rechner (im UI/README dokumentiert). Der API-Key
+  existiert nur als `SMEMO_REMOTE_LLM_API_KEY` in `.env`/Umgebung, wird nie geloggt und
+  nur als `Authorization: Bearer`-Header gesendet. Default-Provider bleibt `local`.
 * Transkripte werden vor dem LLM-Aufruf auf `SMEMO_TRANSCRIPT_MAX_CHARS` gekürzt
   (Standard 60.000 Zeichen), damit der Kontext nicht unbemerkt explodiert.
 

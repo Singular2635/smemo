@@ -31,6 +31,16 @@ class PromptTemplate:
     description: str
     body: str
     source: str = "builtin"
+    provider: str = ""
+    model: str = ""
+    categories: tuple[str, ...] = ()
+
+
+def parse_categories(value: str) -> tuple[str, ...]:
+    """Kategorien aus ``a, b; c`` oder Zeilenlisten lesen."""
+    raw = (value or "").replace("\n", ",").replace(";", ",")
+    items = [item.strip() for item in raw.split(",")]
+    return tuple(item for item in items if item)
 
 
 def _parse_prompt_file(path: Path) -> PromptTemplate | None:
@@ -40,6 +50,9 @@ def _parse_prompt_file(path: Path) -> PromptTemplate | None:
         return None
     title = path.stem
     description = ""
+    provider = ""
+    model = ""
+    categories: tuple[str, ...] = ()
     body = text
     if text.lstrip().startswith("---"):
         lines = text.splitlines()
@@ -49,7 +62,14 @@ def _parse_prompt_file(path: Path) -> PromptTemplate | None:
                 header_end = index
                 break
         if header_end is not None:
+            # Mehrzeilige Kategorien ("categories:" gefolgt von "- Punkt") unterstützen
+            pending_list = False
             for line in lines[1:header_end]:
+                stripped = line.strip()
+                if pending_list and stripped.startswith("-"):
+                    categories = categories + (stripped[1:].strip(),)
+                    continue
+                pending_list = False
                 if ":" not in line:
                     continue
                 key, value = line.split(":", 1)
@@ -59,6 +79,15 @@ def _parse_prompt_file(path: Path) -> PromptTemplate | None:
                     title = value or title
                 elif key == "description":
                     description = value
+                elif key == "provider":
+                    provider = value
+                elif key == "model":
+                    model = value
+                elif key == "categories":
+                    if value:
+                        categories = parse_categories(value)
+                    else:
+                        pending_list = True
             body = "\n".join(lines[header_end + 1 :]).strip()
     if not body.strip():
         return None
@@ -68,6 +97,9 @@ def _parse_prompt_file(path: Path) -> PromptTemplate | None:
         description=description,
         body=body.strip(),
         source="builtin",
+        provider=provider,
+        model=model,
+        categories=tuple(item for item in categories if item),
     )
 
 
@@ -95,6 +127,9 @@ def load_custom_prompts(db: Database) -> dict[str, PromptTemplate]:
             description=str(row.get("description") or ""),
             body=body,
             source="custom",
+            provider=str(row.get("provider") or ""),
+            model=str(row.get("model") or ""),
+            categories=parse_categories(str(row.get("categories") or "")),
         )
     return templates
 
@@ -107,10 +142,31 @@ def load_prompts(db: Database | None = None) -> dict[str, PromptTemplate]:
     return templates
 
 
+def _category_block(categories: tuple[str, ...]) -> str:
+    return "\n".join(f"- {item}" for item in categories)
+
+
 def render_prompt(template: PromptTemplate, context: dict[str, Any]) -> str:
+    """Setzt Platzhalter ein und erzwingt ggf. die gewünschten Kategorien.
+
+    Enthält das Template ``{{categories}}``, wird dort die Liste eingesetzt.
+    Fehlt der Platzhalter, aber es sind Kategorien definiert, wird eine
+    verbindliche Abschnittsliste angehängt.
+    """
+    values = dict(context)
+    if template.categories:
+        values["categories"] = _category_block(template.categories)
     body = template.body
-    for key, value in context.items():
+    for key, value in values.items():
         body = body.replace("{{" + key + "}}", str(value))
+    if template.categories and "{{categories}}" not in template.body:
+        body = (
+            body.rstrip()
+            + "\n\nVerwende genau diese Abschnitte in dieser Reihenfolge "
+            "(keine zusätzlichen):\n"
+            + _category_block(template.categories)
+            + "\n"
+        )
     return body
 
 

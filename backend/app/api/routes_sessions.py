@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 from pathlib import Path
+from typing import Any
 from urllib.parse import quote
 
 import numpy as np
@@ -13,7 +14,7 @@ from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
 from .. import repository as repo
-from ..audio import SAMPLE_RATE, decode_to_wav16k
+from ..audio import SAMPLE_RATE, decode_to_wav16k, mix_audio_files
 from ..audio.decode import DecodeError
 from ..exporters import FORMATS, export_session
 from ..profiles import remember_voice
@@ -44,6 +45,25 @@ class SegmentPatch(BaseModel):
 class SpeakerMerge(BaseModel):
     source_cluster_id: str = Field(min_length=8, max_length=64)
     target_cluster_id: str = Field(min_length=8, max_length=64)
+
+
+class ReprocessRequest(BaseModel):
+    # Neue Vorgabe für die Sprecherzahl (0 = automatisch erkennen).
+    speakers: int | None = Field(default=None, ge=0, le=20)
+
+
+def _clamp_speakers(value: int) -> int:
+    return max(0, min(20, int(value or 0)))
+
+
+def _ensure_mix(storage: Any, session_id: str, rows: list[dict]) -> Path:
+    """Baut (und cached) einen Mixdown aller Spuren – neu, wenn eine Quelle neuer ist."""
+    sources = [storage.resolve(row["wav_path"]) for row in rows]
+    target = storage.mix_path(session_id)
+    newest = max(path.stat().st_mtime for path in sources)
+    if target.is_file() and target.stat().st_size > 44 and target.stat().st_mtime >= newest:
+        return target
+    return mix_audio_files(sources, target, SAMPLE_RATE)
 
 
 def _require_session(request: Request, session_id: str) -> dict:
@@ -94,6 +114,7 @@ async def create_session(
     title: str = Form(""),
     language: str = Form(""),
     auto_analyze: bool = Form(False),
+    speakers: int = Form(0),
 ) -> dict:
     """Datei-Upload: validieren, dekodieren (16 kHz mono) und Pipeline starten."""
     ctx = context(request)
@@ -107,6 +128,7 @@ async def create_session(
         source="upload",
         language=(language or "").strip() or settings.whisper_language,
         original_filename=display_name,
+        speaker_count=_clamp_speakers(speakers),
     )
     session_id = session["id"]
     destination = ctx.storage.upload_path(session_id, extension)
@@ -176,11 +198,23 @@ async def delete_session(request: Request, session_id: str) -> Response:
 
 
 @router.post("/{session_id}/reprocess", status_code=status.HTTP_202_ACCEPTED)
-async def reprocess(request: Request, session_id: str) -> dict:
+async def reprocess(
+    request: Request, session_id: str, payload: ReprocessRequest | None = None
+) -> dict:
     session = _require_session(request, session_id)
     ctx = context(request)
     if session["status"] in ACTIVE_STATUSES:
         raise HTTPException(status.HTTP_409_CONFLICT, detail="Session wird bereits verarbeitet.")
+    if payload is not None and payload.speakers is not None:
+        repo.update_session(
+            ctx.db, session_id, speaker_count=_clamp_speakers(payload.speakers)
+        )
+        repo.add_event(
+            ctx.db,
+            session_id,
+            "Sprecher-Vorgabe geändert: "
+            + ("automatisch." if payload.speakers == 0 else f"{payload.speakers} Sprecher."),
+        )
     repo.delete_segments(ctx.db, session_id)
     repo.update_session(
         ctx.db,
@@ -188,6 +222,7 @@ async def reprocess(request: Request, session_id: str) -> dict:
         status="queued",
         stage_message="Erneute Verarbeitung eingeplant ...",
         error="",
+        progress=1,
     )
     ctx.runner.start(session_id)
     return session_detail(request, session_id)
@@ -203,14 +238,32 @@ async def get_events(request: Request, session_id: str) -> dict:
 async def get_audio(
     request: Request, session_id: str, track: str | None = Query(None)
 ) -> FileResponse:
+    """Audio der Session: Spur-ID oder ``mix`` (Standard, wenn mehrere Spuren existieren).
+
+    Ohne ``track`` bekommt man bei getrennten Aufnahmen (Mikrofon + System) einen
+    Mixdown, damit beim Abspielen beide Stimmen hörbar sind.
+    """
     _require_session(request, session_id)
     ctx = context(request)
-    candidates = [row for row in repo.list_tracks(ctx.db, session_id) if row.get("wav_path")]
-    if track:
-        candidates = [row for row in candidates if row["id"] == track]
-    if not candidates:
+    rows = [
+        row
+        for row in repo.list_tracks(ctx.db, session_id)
+        if row.get("wav_path") and ctx.storage.resolve(row["wav_path"]).is_file()
+    ]
+    if not rows:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Keine Audiodatei vorhanden.")
-    path = ctx.storage.resolve(candidates[0]["wav_path"])
+
+    wanted = (track or "").strip()
+    if wanted and wanted not in {"mix", "all"}:
+        row = next((item for item in rows if item["id"] == wanted), None)
+        if row is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Spur nicht gefunden.")
+        path = ctx.storage.resolve(row["wav_path"])
+    elif len(rows) == 1:
+        path = ctx.storage.resolve(rows[0]["wav_path"])
+    else:
+        path = await asyncio.to_thread(_ensure_mix, ctx.storage, session_id, rows)
+
     if not path.is_file():
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Audiodatei fehlt.")
     return FileResponse(path, media_type="audio/wav", filename=f"{session_id}.wav")

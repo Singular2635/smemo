@@ -32,7 +32,8 @@ gleichwertig möglich – die Schnittstelle ist nur `POST /api/capture/sessions/
 ## 2. Projektstruktur
 
 ```
-start.cmd / start.ps1 Ein-Klick-Start (Docker, .env, Modelle, Browser)
+start.cmd / start.ps1 Ein-Klick-Start (Docker, .env, Modelle, Browser, optional -Record)
+record.cmd / record.ps1 Aufnahme mit einem Klick (startet Backend + Client selbst)
 backend/app/          FastAPI-App (API, UI, Pipeline, Engines, Exporte)
 backend/tests/        pytest-Suite mit Mock-Engines (ohne Modelle lauffähig)
 client/smemo_client/  nativer Aufnahme-Client (soundcard/WASAPI-Loopback)
@@ -63,7 +64,32 @@ Das Skript erledigt alles selbst:
 5. lädt fehlende Modelle (sherpa-Sprechermodelle, Ollama-LLM)
 6. öffnet `http://127.0.0.1:8080`
 
-Optionen: `-NoBuild`, `-SkipModelPull`, `-SkipModelDownload`, `-NoBrowser`.
+Optionen: `-NoBuild`, `-SkipModelPull`, `-SkipModelDownload`, `-NoBrowser`,
+`-Record` (startet direkt eine Aufnahme), `-Source mic|system|split|mixed`.
+
+### Aufnahme mit einem Klick
+
+```powershell
+.\record.cmd                        # Doppelklick: nimmt Mikro + Systemaudio auf
+.\record.ps1 -Source mic            # nur Mikrofon
+.\record.ps1 -Source system         # nur Systemaudio
+.\record.ps1 -Title "Weekly Sync" -Duration 1800
+.\record.ps1 -Speakers 3            # erwartete Sprecherzahl (inkl. dir) vorgeben
+.\record.ps1 -Devices               # Geräte anzeigen und beenden
+```
+
+`record.ps1` startet **bei Bedarf selbst** das Backend (`start.ps1`), legt beim ersten
+Mal automatisch `.venv-client` an, installiert den Client und beginnt sofort mit der
+Aufnahme. Strg+C beendet und startet die Verarbeitung. Alternativ alles in einem
+Schritt: `.\start.ps1 -Record -Source split`.
+
+Mit `-Speakers N` sagst du vorab, wie viele Personen sprechen (dich eingerechnet) –
+die Sprechertrennung wird dadurch deutlich stabiler. Ohne Angabe erkennt Smemo die
+Zahl automatisch.
+
+Automatisch beim Anmelden starten (optional, bewusst nicht voreingestellt):
+Verknüpfung von `record.cmd` in `shell:startup` legen – Smemo nimmt dann nach jedem
+Login auf, bis du das Fenster schließt.
 
 ### Manuell (Schritt für Schritt)
 
@@ -97,11 +123,11 @@ $env:SMEMO_TOKEN = "<dein Token>"
 .\.venv-client\Scripts\python.exe -m smemo_client devices
 
 # Meeting aufnehmen: Mikro + Systemaudio getrennt (empfohlen für Sprecherzuordnung)
-.\.venv-client\Scripts\python.exe -m smemo_client record --source split --title "Weekly" --live
+.\.venv-client\Scripts\python.exe -m smemo_client record --source split --title "Weekly" --live --speakers 3
 
 # Alternative: nur Systemaudio, nur Mikro, oder beides gemischt
 .\.venv-client\Scripts\python.exe -m smemo_client record --source system
-.\.venv-client\Scripts\python.exe -m smemo_client record --source mix
+.\.venv-client\Scripts\python.exe -m smemo_client record --source mixed
 
 # Datei-Upload per CLI (zusätzlich zum Drag & Drop in der UI)
 .\.venv-client\Scripts\python.exe -m smemo_client upload C:\pfad\meeting.m4a --title "Kunde XY"
@@ -118,7 +144,7 @@ $env:SMEMO_TOKEN = "<dein Token>"
 | Mikrofon | Client `--source mic` | eine Spur → „Ich“ |
 | Systemaudio | Client `--source system` | Loopback-Spur → Diarization |
 | Beides getrennt (`split`, Standard) | Client, 2 Spuren | Mikro = „Ich“, System = Diarization |
-| Beides gemischt (`mix`) | Client, 1 Spur | Diarization auf dem Mix |
+| Beides gemischt (`mixed`) | Client, 1 Spur | Diarization auf dem Mix |
 
 Getrennte Spuren sind qualitativ besser: Der lokale Sprecher ist eindeutig, das LLM
 bekommt saubere Turns. `mix` ist der bequeme Fallback.
@@ -127,7 +153,8 @@ bekommt saubere Turns. `mix` ist der bequeme Fallback.
 
 Auf der Session-Seite gibt es pro Abschnitt:
 
-* **▶ abspielen** – spielt genau diesen Abschnitt (Start bis Ende) und markiert die Zeile
+* **▶ abspielen** – spielt genau diesen Abschnitt (Start bis Ende) und markiert die
+  Zeile; ein zweiter Klick auf **■** hält sofort an
 * **Sprecher-Auswahl** – ordnet den Abschnitt einer anderen Person zu, falls die
   Erkennung daneben lag (wird sofort in der DB gespeichert)
 * **Sprecher-Panel** – Name vergeben und mit **„Stimme merken“** als Stimmprofil
@@ -141,7 +168,43 @@ und sehr kurze Cluster dem zeitlich nächsten Sprecher zugeschlagen
 (`SMEMO_MIN_SPEAKER_SEGMENT_MS`, Default 800 ms). Die Mikrofon-Spur wird dabei nie
 mit Remote-Spuren verschmolzen.
 
-## 4c. Fortschritt während der Verarbeitung
+Neben dem Player sitzt die **Spur-Auswahl**: „Alle Spuren (Mix)“ spielt Mikrofon und
+Systemaudio zusammen ab (Standard bei getrennten Aufnahmen), alternativ hörst du nur
+eine Spur. Klickst du bei einer Spur auf ▶, wechselt der Player automatisch auf die
+Spur, aus der der Abschnitt stammt – so hörst du immer die Stimme, die dort
+tatsächlich gesprochen hat.
+
+## 4c. Sprecherzahl: automatisch oder vorgeben
+
+Standardmäßig schätzt Smemo die Anzahl der Sprecher selbst (Clustering über
+Stimm-Embeddings). Wenn du die Zahl kennst, gib sie an – das ist der stärkste Hebel
+für eine saubere Zuordnung:
+
+| Zeitpunkt | Weg |
+|---|---|
+| beim Aufnehmen | `.\record.ps1 -Speakers 3` bzw. `--speakers 3` im Client |
+| beim Upload | Feld **Sprecher (optional)** im Upload-Formular |
+| nachträglich | Zahl auf der Session-Seite eintragen → **Neu verarbeiten** |
+
+`0`/leer heißt automatisch. Bei getrennten Spuren (`split`) zählt die Mikrofon-Spur
+als „Ich“: aus `3` werden für die System-Spur 2 erwartete Stimmen.
+
+### Wie du die Sprechererkennung zusätzlich verbesserst
+
+1. **Getrennt aufnehmen** (`--source split`): „Ich“ ist eindeutig, nur die
+   System-Spur wird diarisiert.
+2. **Zahl vorgeben** (siehe oben) – verhindert, dass eine Stimme in zwei Sprecher
+   zerfällt oder zwei Stimmen verschmelzen.
+3. **„Stimme merken“** im Sprecher-Panel: künftige Aufnahmen werden automatisch so
+   benannt (Cosine-Matching, `SMEMO_SPEAKER_MATCH_THRESHOLD`, Default 0.62 –
+   kleiner = großzügiger).
+4. **Zusammenführen**, wenn dieselbe Person zweimal auftaucht.
+5. **Abschnitte korrigieren** über die Sprecher-Auswahl je Zeile.
+6. **Schwellen justieren** bei kleinteiligen Ergebnissen:
+   `SMEMO_DIARIZATION_THRESHOLD` (Default 0.5) und
+   `SMEMO_SPEAKER_MERGE_THRESHOLD` (Default 0.72) in `.env`.
+
+## 4d. Fortschritt während der Verarbeitung
 
 Die Session-Seite zeigt einen **Fortschrittsbalken mit Prozentwert und Schritt-Kette**
 („Audio vorbereiten → Transkribieren → Sprecher erkennen → KI-Auswertung → Fertig“).
@@ -219,13 +282,114 @@ Details: `docs/SECURITY.md`. Architektur: `docs/ARCHITECTURE.md`.
 | Whisper-Modell | `small` (CPU int8) | `SMEMO_WHISPER_MODEL`, `SMEMO_WHISPER_DEVICE`, `SMEMO_WHISPER_COMPUTE_TYPE` |
 | Diarization | `sherpa_onnx` | `SMEMO_DIARIZATION_ENGINE=none/sherpa_onnx/mock` |
 | Embedding-Modelle | `models/sherpa/{segmentation,embedding}` | `SMEMO_DIARIZATION_MODEL_DIR` |
-| LLM | `llama3.1:8b` | `SMEMO_OLLAMA_MODEL`, `SMEMO_OLLAMA_URL` |
+| LLM lokal (Ollama) | `llama3.1:8b` | `SMEMO_OLLAMA_MODEL`, `SMEMO_OLLAMA_URL` |
+| LLM remote (optional) | – | `SMEMO_REMOTE_LLM_URL`, `SMEMO_REMOTE_LLM_MODEL`, `SMEMO_REMOTE_LLM_API_KEY` |
+| Standard-Provider | `local` | `SMEMO_LLM_PROVIDER` |
 | Sprecher-Zusammenführung | automatisch (0.72) | `SMEMO_SPEAKER_MERGE_THRESHOLD` |
 | Kurze Cluster | 800 ms | `SMEMO_MIN_SPEAKER_SEGMENT_MS` |
 
 Ohne Diarization-Modelle läuft alles weiter: die Pipeline fällt auf einen Sprecher
 zurück (Status wird im UI angezeigt). `SMEMO_MOCK_PIPELINE=true` erzeugt Demo-Ergebnisse
 ohne Modelle (zum Durchklicken der UI).
+
+## 7b. LLM-Provider, Modelle pro Schritt und eigene Kategorien
+
+### Zwei Provider: lokal und OpenAI-kompatibel
+
+Smemo kennt zwei Provider-Typen:
+
+| Provider | Typ | Zweck |
+|---|---|---|
+| `local` | Ollama | Standard, komplett lokal (`SMEMO_OLLAMA_URL`) |
+| `remote` (Name frei wählbar) | OpenAI-kompatibel | OpenRouter, LM Studio, vLLM, Ollama `/v1` … |
+
+Der Remote-Provider wird aktiv, sobald `SMEMO_REMOTE_LLM_URL` gesetzt ist.
+**Sicherheit:** Da Transkripte den Rechner verlassen, ist ein Remote-Endpunkt nur mit
+`SMEMO_ALLOW_REMOTE_LLM=true` erlaubt (Opt-in). Der API-Key kommt ausschließlich aus
+`.env`/Umgebung.
+
+Beispiel **OpenRouter** in `.env`:
+
+```ini
+SMEMO_REMOTE_LLM_NAME=openrouter
+SMEMO_REMOTE_LLM_URL=https://openrouter.ai/api/v1
+SMEMO_REMOTE_LLM_MODEL=anthropic/claude-3.5-sonnet
+SMEMO_REMOTE_LLM_API_KEY=sk-or-...
+SMEMO_ALLOW_REMOTE_LLM=true
+# optional: Standard-Provider umstellen
+SMEMO_LLM_PROVIDER=openrouter
+```
+
+Danach Container neu starten (`.\start.ps1 -NoBuild`) – im UI erscheinen beide Provider
+mit ihren Modellen.
+
+### Modell pro Schritt (Zusammenfassung, Action Items, Protokoll …)
+
+Die Auswahl passiert an drei Stellen, mit klarer Vorrangregel:
+
+1. **UI (Session-Seite):** Provider + Modell direkt vor dem Auswerten wählen
+   → gilt nur für diesen Lauf.
+2. **Prompt-Template:** `provider`/`model` (bei eigenen Templates im UI, bei
+   Builtin-Templates im Frontmatter der `.md`-Datei) → Standard für diesen Schritt.
+3. **Standard-Provider** (`SMEMO_LLM_PROVIDER`) mit seinem Standardmodell.
+
+Beispiel: `backend/app/prompts/protocol.md`
+
+```markdown
+---
+title: Vollständiges Protokoll
+provider: openrouter
+model: anthropic/claude-3.5-sonnet
+categories:
+  - Ausgangslage
+  - Beschlossene Punkte
+  - Aufgaben
+---
+Erzeuge ein Protokoll … {{transcript}}
+```
+
+Typischer Aufbau: Zusammenfassung mit starkem Modell, Aufgabenliste mit dem schnellen
+lokalen Modell (Kosten/Qualität pro Schritt steuern).
+
+### Modelle nach Stärke wählen
+
+`GET /api/llm/providers` liefert je Provider die Modelle inklusive `strength`
+(`sehr schnell` → `sehr stark`) und einem Hinweis. Grundlage sind die tatsächlich
+installierten/verfügbaren Modelle plus ein kuratierter Katalog
+(`backend/app/llm/catalog.py`); unbekannte Modelle sind wählbar und werden als
+`unbekannt` einsortiert.
+
+| Stärke | Lokal (Beispiele) | Remote (Beispiele) |
+|---|---|---|
+| sehr schnell | `llama3.2:1b` | – |
+| schnell | `llama3.2:3b`, `phi3` | `openai/gpt-4o-mini`, `google/gemini-flash-1.5` |
+| ausgewogen | `llama3.1:8b`, `qwen2.5:7b`, `gemma2:9b` | `mistralai/mistral-small` |
+| stark | `qwen2.5:14b` | `openai/gpt-4o`, `meta-llama/llama-3.1-70b-instruct` |
+| sehr stark | `llama3.1:70b`, `qwen2.5:32b`, `mixtral:8x7b` | `anthropic/claude-3.5-sonnet` |
+
+### Eigene Prompt-Templates mit eigenen Kategorien
+
+Einstellungen → „Prompt-Templates“: Key, Titel, Prompt, **Provider/Modell** und
+**Kategorien** (eine pro Zeile). Im Prompt stehen `{{transcript}}`, `{{title}}`,
+`{{date}}`, `{{duration}}`, `{{participants}}`, `{{language}}` und `{{categories}}` zur
+Verfügung.
+
+* Mit `{{categories}}` setzt du die Liste selbst in den Prompt ein.
+* Ohne Platzhalter hängt Smemo eine verbindliche Abschnittsliste an
+  („Verwende genau diese Abschnitte …“).
+
+Beispiel für eine eigene Zusammenfassung mit Kategorien:
+
+```
+Fasse das Gespräch auf Deutsch zusammen.
+Nutze ausschließlich diese Abschnitte:
+{{categories}}
+
+Transkript:
+{{transcript}}
+```
+
+Kategorien: `Kernaussagen`, `Beschlüsse`, `Risiken`, `Nächste Schritte`
 
 ## 8. Grenzen des Prototyps
 
@@ -245,6 +409,9 @@ ohne Modelle (zum Durchklicken der UI).
 | `Unerwarteter Fehler: open() got an unexpected keyword argument 'metadata_errors'` beim Upload | PyAV ≥ 19 hat `metadata_errors` entfernt, faster-whisper 1.2.x übergab es beim Dekodieren von **Dateipfaden**. Ab 0.1.1 übergibt Smemo numpy-Arrays (PyAV-frei) und pinnt `av>=11,<14`. Lösung: `docker compose build api && docker compose up -d` (bzw. lokal `pip install "av>=11,<14" "faster-whisper>=1.0,<1.3"`). |
 | `Spracherkennung fehlgeschlagen: …` | Modell fehlt/Download fehlgeschlagen. `models/whisper` prüfen (Bind-Mount), Internet für den ersten Download, `SMEMO_WHISPER_MODEL` kontrollieren. |
 | `Ollama … nicht erreichbar` | Ollama-Container läuft nicht oder Modell fehlt: `docker compose ps`, `docker compose exec ollama ollama pull llama3.1:8b`. Status: `/api/system/info`. |
+| Remote-Provider „offline“ / blockiert | Ein Remote-Endpunkt ist nur mit `SMEMO_ALLOW_REMOTE_LLM=true` erlaubt (Opt-in, Daten verlassen den Rechner). |
+| `HTTP 401` beim Remote-Provider | `SMEMO_REMOTE_LLM_API_KEY` fehlt/ungültig (nur in `.env`). |
+| Modell im Dropdown nicht sichtbar | Provider meldet seine Modelle über `/models`; sonst greift der Vorschlags-Katalog. Eigenes Modell einfach ins Feld „Modell“ des Templates eintragen. |
 | `Sprechertrennung inaktiv` / ein Sprecher | `scripts/fetch_models.py` noch nicht gelaufen oder `SMEMO_DIARIZATION_ENGINE=none`. Status auf der Einstellungsseite prüfen. |
 | Client findet kein Loopback | `python -m smemo_client devices` – auf Windows muss ein Wiedergabegerät aktiv sein (WASAPI-Loopback); sonst `--source mic`. |
 | 401 nach dem Setzen von `SMEMO_API_TOKEN` | Neu anmelden (`/login`) oder Client mit `--token`/`SMEMO_TOKEN` starten; Container neu starten, damit die Env greift. |

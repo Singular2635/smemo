@@ -34,6 +34,8 @@ class CaptureCreate(BaseModel):
     source: Literal["mic", "system", "mixed", "split"] = "split"
     live: bool = False
     language: str = Field(default="", max_length=16)
+    # Erwartete Sprecherzahl inklusive der aufnehmenden Person (0 = automatisch).
+    speakers: int = Field(default=0, ge=0, le=20)
 
 
 def _require_capturing(request: Request, session_id: str) -> dict:
@@ -62,6 +64,7 @@ async def create_capture(request: Request, payload: CaptureCreate) -> dict:
         capture_source=payload.source,
         live=payload.live,
         language=payload.language.strip() or ctx.settings.whisper_language,
+        speaker_count=payload.speakers,
     )
     session_id = session["id"]
     tracks = []

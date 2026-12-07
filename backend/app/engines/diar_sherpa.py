@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -26,7 +27,9 @@ class SherpaDiarization:
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
-        self._pipeline = None
+        # Ein Pipeline-Objekt je Clustervorgabe (-1 = automatisch). sherpa-onnx
+        # backt die Clusterzahl in die Config, daher lohnt ein kleiner Cache.
+        self._pipelines: dict[int, Any] = {}
         self._lock = threading.Lock()
         self._call_lock = threading.Lock()
 
@@ -69,10 +72,18 @@ class SherpaDiarization:
             "diarization",
         )
 
-    def _build_pipeline(self):
+    def _num_clusters(self, num_speakers: int | None) -> int:
+        """Clusterzahl: explizite Vorgabe > Umgebungsvariable > automatisch (-1)."""
+        if num_speakers is not None and int(num_speakers) > 0:
+            return int(num_speakers)
+        configured = int(self.settings.diarization_num_speakers)
+        return configured if configured > 0 else -1
+
+    def _build_pipeline(self, num_clusters: int):
         with self._lock:
-            if self._pipeline is not None:
-                return self._pipeline
+            cached = self._pipelines.get(num_clusters)
+            if cached is not None:
+                return cached
             import sherpa_onnx as so
 
             segmentation, embedding = self.model_paths()
@@ -81,8 +92,6 @@ class SherpaDiarization:
                     "Diarization-Modelle fehlen – scripts/fetch_models.py ausführen "
                     "oder SMEMO_DIARIZATION_ENGINE=none setzen."
                 )
-            configured = int(self.settings.diarization_num_speakers)
-            num_clusters = configured if configured > 0 else -1
             config = so.OfflineSpeakerDiarizationConfig(
                 segmentation=so.OfflineSpeakerSegmentationModelConfig(
                     pyannote=so.OfflineSpeakerSegmentationPyannoteModelConfig(
@@ -100,12 +109,13 @@ class SherpaDiarization:
             if not config.validate():
                 raise EngineError("Diarization-Konfiguration ist ungültig (Modelle prüfen).")
             try:
-                self._pipeline = so.OfflineSpeakerDiarization(config)
+                pipeline = so.OfflineSpeakerDiarization(config)
             except Exception as exc:  # noqa: BLE001
                 raise EngineError(
                     f"Diarization-Pipeline konnte nicht erstellt werden: {exc}"
                 ) from exc
-            return self._pipeline
+            self._pipelines[num_clusters] = pipeline
+            return pipeline
 
     def diarize(
         self,
@@ -114,7 +124,7 @@ class SherpaDiarization:
         *,
         num_speakers: int | None = None,
     ) -> list[DiarizationTurn]:
-        pipeline = self._build_pipeline()
+        pipeline = self._build_pipeline(self._num_clusters(num_speakers))
         audio = np.ascontiguousarray(np.asarray(samples, dtype=np.float32))
         expected_rate = int(getattr(pipeline, "sample_rate", 16000) or 16000)
         if int(sample_rate) != expected_rate:

@@ -22,7 +22,7 @@ from .api.deps import AppContext
 from .config import Settings, __version__ as app_version, get_settings
 from .db import Database
 from .engines import build_engines
-from .llm import build_llm
+from .llm import build_llm_router
 from .pipeline import AnalysisService, LiveTranscriber, PipelineRunner
 from .security import require_token
 from .storage import Storage
@@ -130,7 +130,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     database.init_schema()
     storage = Storage(settings)
     engines = build_engines(settings)
-    llm = build_llm(settings)
+    llm = build_llm_router(settings)
     analysis = AnalysisService(settings, database, llm)
     runner = PipelineRunner(settings, storage, database, engines, analysis)
     live = LiveTranscriber(settings, storage, database, engines)
@@ -154,7 +154,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             settings.data_root,
             engines.stt.name,
             engines.diarization.name,
-            llm.name,
+            llm.default_provider,
         )
         try:
             yield

@@ -7,7 +7,10 @@ param(
     [switch]$NoBuild,
     [switch]$SkipModelPull,
     [switch]$SkipModelDownload,
-    [switch]$NoBrowser
+    [switch]$NoBrowser,
+    [switch]$Record,
+    [ValidateSet("mic", "system", "split", "mixed")]
+    [string]$Source = "split"
 )
 
 $ErrorActionPreference = "Stop"
@@ -177,5 +180,12 @@ if ($generatedToken.Length -gt 0) {
 Write-Host "   Logs:   docker compose logs -f api" -ForegroundColor DarkGray
 Write-Host "   Stoppen: docker compose down" -ForegroundColor DarkGray
 if (-not $NoBrowser) { Start-Process $baseUrl }
+
+if ($Record) {
+    Write-Host ""
+    Write-Host "== Aufnahme starten ==" -ForegroundColor Cyan
+    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "record.ps1") -Source $Source
+    exit $LASTEXITCODE
+}
 exit 0
 

@@ -40,6 +40,12 @@ def build_parser() -> argparse.ArgumentParser:
     record.add_argument("--system-device", default=None, help="Geräte-ID/Name des Loopbacks")
     record.add_argument("--backend", default="soundcard", choices=["soundcard", "sounddevice"])
     record.add_argument("--simulate", default=None, help="WAV-Datei als Live-Quelle einspielen")
+    record.add_argument(
+        "--speakers",
+        type=int,
+        default=0,
+        help="Erwartete Sprecherzahl inkl. dir (0 = automatisch)",
+    )
     record.add_argument("--no-upload", action="store_true", help="Nur lokal aufnehmen, kein Upload")
     record.add_argument("--api", default="http://127.0.0.1:8080")
     record.add_argument("--token", default=None)
@@ -49,6 +55,9 @@ def build_parser() -> argparse.ArgumentParser:
     upload.add_argument("--title", default="")
     upload.add_argument("--language", default="")
     upload.add_argument("--auto-analyze", action="store_true")
+    upload.add_argument(
+        "--speakers", type=int, default=0, help="Erwartete Sprecherzahl (0 = automatisch)"
+    )
     upload.add_argument("--api", default="http://127.0.0.1:8080")
     upload.add_argument("--token", default=None)
 
@@ -84,6 +93,7 @@ def _handle_record(args: argparse.Namespace) -> int:
         simulate=Path(args.simulate) if args.simulate else None,
         upload=not args.no_upload,
         backend=args.backend,
+        speakers=max(0, int(args.speakers or 0)),
     )
     api = None
     if options.upload:
@@ -161,6 +171,7 @@ def _handle_upload(args: argparse.Namespace) -> int:
             title=args.title,
             language=args.language,
             auto_analyze=args.auto_analyze,
+            speakers=max(0, int(args.speakers or 0)),
         )
     except SmemoApiError as exc:
         print(f"FEHLER: {exc}", file=sys.stderr)
