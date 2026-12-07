@@ -42,7 +42,7 @@ from pathlib import Path
 MIN_PYTHON = (3, 10)
 # Für neuere Versionen fehlen oft Wheels (numpy & Co.) – nur als Notlösung nutzen.
 MAX_PYTHON = (3, 13)
-PREINSTALL_VERSION = "1.7"
+PREINSTALL_VERSION = "1.8"
 CLIENT_VENV = ".venv-client"
 BACKEND_VENV = ".venv"
 DIRECTORIES = ("data", "models", "models/sherpa", "models/whisper", "models/hf")
@@ -148,6 +148,58 @@ def pip_hint(output: str) -> str:
     return "pip-Ausgabe oben prüfen; vollständiges Protokoll steht im Projektordner"
 
 
+# Zeilen, die pip selbst als Hinweis anhängt – nicht als Ursache taugen.
+_PIP_NOISE = ("hint:", "note:", "see ", "you may need", "to fix this")
+_NETWORK_MARKERS = (
+    "connection",
+    "timed out",
+    "timeout",
+    "temporary failure",
+    "ssl",
+    "proxy",
+    "network",
+    "remote server",
+    "readtimeouterror",
+    "newconnectionerror",
+    "connectionerror",
+)
+
+
+def pip_cause(output: str) -> str:
+    """Aussagekräftigste Fehlerzeile aus einer pip-Ausgabe (ohne ``hint:``)."""
+    lines = [line.strip() for line in (output or "").splitlines() if line.strip()]
+    noisy = tuple(_PIP_NOISE)
+    # 1) echte Fehlerzeilen bevorzugen
+    for line in reversed(lines):
+        low = line.lower()
+        if low.startswith(noisy):
+            continue
+        if (
+            low.startswith("error")
+            or "no matching distribution" in low
+            or "failed building" in low
+            or "could not build" in low
+            or "could not find a version" in low
+        ):
+            return line
+    # 2) Netzwerkfehler
+    for line in reversed(lines):
+        low = line.lower()
+        if any(marker in low for marker in _NETWORK_MARKERS):
+            return line
+    # 3) letzte sinnvolle Zeile
+    for line in reversed(lines):
+        if not line.lower().startswith(noisy):
+            return line
+    return ""
+
+
+def is_network_error(output: str) -> bool:
+    """Lohnt ein neuer Versuch (Netzwerk/Proxy/Timeout)?"""
+    lowered = (output or "").lower()
+    return any(marker in lowered for marker in _NETWORK_MARKERS)
+
+
 def run_pip(
     command: list[str],
     reporter: Reporter,
@@ -155,31 +207,71 @@ def run_pip(
     root: Path,
     log_name: str,
 ) -> tuple[int, str]:
-    """pip ausführen, Ausgabe zeigen und bei Fehlern mitschreiben."""
+    """pip ausführen und die Ausgabe **live** durchreichen (und mitschreiben).
+
+    Vorher wurde die Ausgabe komplett abgefangen – bei großen Downloads sah das
+    wie ein Hänger aus. Fortschrittsbalken (pip schreibt sie mit ``\\r``) werden
+    übersprungen, damit die Konsole lesbar bleibt; alles landet im Protokoll.
+    """
     shown = " ".join(str(part) for part in command)
     reporter.info(f"$ {shown}")
     if reporter.dry_run:
         return 0, ""
-    result = subprocess.run(
-        [str(part) for part in command], capture_output=True, text=True, check=False
-    )
-    output = (result.stdout or "") + (result.stderr or "")
-    for line in output.strip().splitlines()[-15:]:
-        if line.strip():
-            reporter.info(line.rstrip())
-    if result.returncode != 0:
+    try:
+        process = subprocess.Popen(  # noqa: S603 - feste Argumentliste
+            [str(part) for part in command],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except OSError as exc:
+        reporter.warn(f"Befehl nicht ausführbar: {shown} ({exc})")
+        return 127, ""
+
+    collected: list[str] = []
+    stream = process.stdout
+    try:
+        if stream is not None:
+            for raw in stream:
+                line = raw.rstrip("\n")
+                if not line.strip():
+                    continue
+                collected.append(line)
+                if "\r" in line:
+                    continue  # Fortschrittsbalken – nur ins Protokoll
+                reporter.info(line)
+    except KeyboardInterrupt:
+        process.terminate()
+        raise
+    finally:
+        if stream is not None:
+            stream.close()
+
+    code = process.wait()
+    output = "\n".join(collected)
+    if code != 0:
         try:
             (root / log_name).write_text(output, encoding="utf-8")
             reporter.info(f"vollständiges Protokoll: {root / log_name}")
         except OSError:
             pass
-    return result.returncode, output
+    return code, output
 
 
 def pip_index_args(index_url: str) -> list[str]:
     """Eigener Paketindex (Firmennetz/Proxy) für pip."""
     url = (index_url or "").strip()
     return ["--index-url", url] if url else []
+
+
+# Netzwerk-Toleranz für pip: langsamere Verbindungen brechen sonst bei 15 s ab.
+PIP_NETWORK_ARGS = ("--timeout", "30", "--retries", "5")
+# Eigene Wiederholungen bei Netzwerkfehlern (pip-Cache hilft beim zweiten Lauf).
+PIP_ATTEMPTS = 3
+PIP_RETRY_DELAY = 5
 
 
 def pip_available(python: Path) -> bool:
@@ -207,25 +299,40 @@ def install_package(
     attempts = (("editierbar", ["-e", target]), ("normal", [target]))
     output = ""
     for label, extra in attempts:
-        code, output = run_pip(
-            [
-                str(python),
-                "-m",
-                "pip",
-                "install",
-                "--upgrade",
-                "--disable-pip-version-check",
-                *index,
-                *extra,
-            ],
-            reporter,
-            root=root,
-            log_name=log_name,
-        )
-        if code == 0:
-            reporter.info(f"Installationsart: {label}")
-            return True, output
-        reporter.warn(f"Installation ({label}) fehlgeschlagen – nächster Versuch")
+        for attempt in range(1, PIP_ATTEMPTS + 1):
+            if attempt > 1:
+                reporter.info(
+                    f"Netzwerkfehler – neuer Versuch {attempt}/{PIP_ATTEMPTS} "
+                    f"in {PIP_RETRY_DELAY} s (pip-Cache wird genutzt) …"
+                )
+                time.sleep(PIP_RETRY_DELAY)
+            code, output = run_pip(
+                [
+                    str(python),
+                    "-m",
+                    "pip",
+                    "install",
+                    "--upgrade",
+                    "--disable-pip-version-check",
+                    *PIP_NETWORK_ARGS,
+                    *index,
+                    *extra,
+                ],
+                reporter,
+                root=root,
+                log_name=log_name,
+            )
+            if code == 0:
+                reporter.info(f"Installationsart: {label}")
+                return True, output
+            if not is_network_error(output):
+                reporter.warn(f"Installation ({label}) fehlgeschlagen – nächster Versuch")
+                break  # dauerhafter Fehler (z. B. kein Wheel) → andere Art probieren
+            if attempt == PIP_ATTEMPTS:
+                reporter.warn(
+                    f"Installation ({label}): Netzwerk nach {PIP_ATTEMPTS} Versuchen "
+                    "weiterhin gestört"
+                )
     return False, output
 
 
@@ -476,6 +583,7 @@ def install_pip_without_ensurepip(
         reporter.warn(f"unsichere Quelle abgelehnt: {GET_PIP_URL}")
         return False
     reporter.warn("ensurepip fehlt – hole pip über get-pip.py nach (einmalig)")
+    reporter.info("lade get-pip.py (~2,4 MB) …")
     temp = Path(tempfile.mkdtemp(prefix="smemo-getpip-"))
     script = temp / "get-pip.py"
     try:
@@ -498,6 +606,7 @@ def install_pip_without_ensurepip(
         reporter.warn(f"get-pip.py nicht ladbar: {exc}")
         reporter.info("Ohne Internet: sudo apt install python3.X-venv  (oder uv nutzen)")
         return False
+    reporter.info("installiere pip in die Umgebung (kann 30 s dauern) …")
     try:
         code, output = run_pip(
             [str(python), str(script), "--no-warn-script-location"],
@@ -857,7 +966,17 @@ def ensure_client(
             log_name="pip-client.log",
         )
     code, _ = run_pip(
-        [str(python), "-m", "pip", "install", "--upgrade", "--quiet", "pip", *index],
+        [
+            str(python),
+            "-m",
+            "pip",
+            "install",
+            "--upgrade",
+            "--quiet",
+            "pip",
+            *PIP_NETWORK_ARGS,
+            *index,
+        ],
         reporter,
         root=root,
         log_name="pip-client.log",
@@ -874,12 +993,18 @@ def ensure_client(
         index_url=index_url,
     )
     if not ok:
-        cause = _last_line(output)
+        cause = pip_cause(output)
         reporter.fail(
             "Aufnahme-Client konnte nicht installiert werden"
             + (f" – {cause}" if cause else "")
         )
         reporter.info(f"Hilfe: {pip_hint(output)}")
+        if is_network_error(output):
+            reporter.info(
+                "Netzwerk war instabil: einfach erneut starten – bereits geladene "
+                "Pakete liegen im pip-Cache und werden nicht neu geholt."
+            )
+            reporter.info("Alternativ anderen Index nutzen: --pip-index https://…/simple")
         reporter.info("Details/Protokoll: pip-client.log im Projektordner")
         return
     reporter.ok(f"Aufnahme-Client bereit: {python}")
@@ -929,6 +1054,7 @@ def ensure_backend(
             "pip",
             "setuptools",
             "wheel",
+            *PIP_NETWORK_ARGS,
             *index,
         ],
         reporter,
@@ -944,6 +1070,7 @@ def ensure_backend(
             "pip",
             "install",
             "--disable-pip-version-check",
+            *PIP_NETWORK_ARGS,
             *index,
             "-r",
             str(requirements),
@@ -953,7 +1080,7 @@ def ensure_backend(
         log_name="pip-backend.log",
     )
     if code != 0:
-        cause = _last_line(output)
+        cause = pip_cause(output)
         reporter.fail(
             "Backend-Abhängigkeiten konnten nicht installiert werden"
             + (f" – {cause}" if cause else "")

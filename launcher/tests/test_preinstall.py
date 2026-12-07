@@ -455,6 +455,184 @@ def test_failure_summary_does_not_loop(
     assert out.count("Client-Quelle fehlt") <= 4  # nicht dutzendfach
 
 
+class _Stream:
+    """Iterierbarer Ersatz für ``Popen.stdout`` (mit ``close``)."""
+
+    def __init__(self, lines: list[str]) -> None:
+        self._iterator = iter([f"{line}\n" for line in lines])
+
+    def __iter__(self) -> "_Stream":
+        return self
+
+    def __next__(self) -> str:
+        return next(self._iterator)
+
+    def close(self) -> None:
+        return
+
+
+class _FakePopen:
+    def __init__(self, lines: list[str], code: int = 0) -> None:
+        self.stdout = _Stream(lines)
+        self._code = code
+
+    def wait(self) -> int:
+        return self._code
+
+    def terminate(self) -> None:
+        return
+
+
+def test_pip_cause_prefers_error_over_hint() -> None:
+    """Die pip-eigene 'hint:'-Zeile ist keine Ursache."""
+    output = (
+        "ERROR: Could not install packages due to an OSError: "
+        "HTTPSConnectionPool(host='pypi.org', port=443): Read timed out.\n"
+        "hint: This is probably a temporary issue with the remote server or the "
+        "network connection. If this error persists, check the network configuration."
+    )
+    cause = preinstall.pip_cause(output)
+    assert cause.startswith("ERROR:")
+    assert "hint:" not in cause.lower()
+    assert preinstall.is_network_error(output) is True
+
+
+def test_is_network_error_classification() -> None:
+    assert preinstall.is_network_error("ReadTimeoutError ... read timed out")
+    assert preinstall.is_network_error("Temporary failure in name resolution")
+    assert not preinstall.is_network_error(
+        "ERROR: No matching distribution found for numpy"
+    )
+    assert not preinstall.is_network_error("error: command 'gcc' failed")
+
+
+def test_install_retries_on_network_error(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = {"count": 0}
+    sleeps: list[int] = []
+    monkeypatch.setattr(preinstall.time, "sleep", lambda seconds: sleeps.append(seconds))
+
+    def fake_run_pip(command, reporter, *, root, log_name):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return 1, "ReadTimeoutError: HTTPSConnectionPool(host='pypi.org'): read timed out"
+        return 0, ""
+
+    monkeypatch.setattr(preinstall, "run_pip", fake_run_pip)
+    ok, _ = preinstall.install_package(
+        Path("py"), "client[mic,apps]", preinstall.Reporter(), root=project, log_name="x.log"
+    )
+    assert ok is True
+    assert calls["count"] == 2
+    assert sleeps == [preinstall.PIP_RETRY_DELAY]
+
+
+def test_install_does_not_retry_permanent_error(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fehlendes Wheel o. Ä. wird nicht endlos wiederholt."""
+    calls = {"count": 0}
+    monkeypatch.setattr(preinstall.time, "sleep", lambda seconds: None)
+
+    def fake_run_pip(command, reporter, *, root, log_name):
+        calls["count"] += 1
+        return 1, "ERROR: No matching distribution found for numpy"
+
+    monkeypatch.setattr(preinstall, "run_pip", fake_run_pip)
+    ok, output = preinstall.install_package(
+        Path("py"), "client[mic,apps]", preinstall.Reporter(), root=project, log_name="x.log"
+    )
+    assert ok is False
+    assert calls["count"] == 2  # editierbar + normal, aber kein Netz-Retry
+    assert "No matching distribution" in output
+
+
+def test_client_install_uses_network_tolerance(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """pip bekommt --timeout/--retries (langsame Verbindung)."""
+    seen: list[list[str]] = []
+    monkeypatch.setattr(
+        preinstall, "venv_python_for", lambda reporter, override="": Path(sys.executable)
+    )
+    monkeypatch.setattr(
+        preinstall, "create_venv", lambda root, name, reporter, **kwargs: project / "py"
+    )
+    monkeypatch.setattr(preinstall, "pip_available", lambda python: True)
+
+    def fake_run_pip(command, reporter, *, root, log_name):
+        seen.append(list(command))
+        return 0, ""
+
+    monkeypatch.setattr(preinstall, "run_pip", fake_run_pip)
+    preinstall.ensure_client(project, preinstall.Reporter())
+    installs = [command for command in seen if "client[mic,apps]" in " ".join(command)]
+    assert installs
+    assert "--timeout" in installs[-1] and "--retries" in installs[-1]
+
+
+def test_run_pip_streams_output_and_logs_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """pip-Ausgabe erscheint live; bei Fehlern landet alles im Protokoll."""
+    fake = _FakePopen(["Collecting numpy", "ERROR: kaputt"], code=1)
+    monkeypatch.setattr(preinstall.subprocess, "Popen", lambda *a, **k: fake)
+    reporter = preinstall.Reporter()
+    code, output = preinstall.run_pip(
+        ["pip"], reporter, root=tmp_path, log_name="pip-client.log"
+    )
+    assert code == 1
+    assert "Collecting numpy" in capsys.readouterr().out  # live sichtbar
+    assert "ERROR: kaputt" in output
+    assert (tmp_path / "pip-client.log").read_text(encoding="utf-8") == (
+        "Collecting numpy\nERROR: kaputt"
+    )
+
+
+def test_run_pip_hides_progress_bars(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = _FakePopen(
+        [
+            "Collecting numpy",
+            "  45%|####      | 7.2/16.0 MB\r",
+            "Successfully installed numpy-2.3.0",
+        ]
+    )
+    monkeypatch.setattr(preinstall.subprocess, "Popen", lambda *a, **k: fake)
+    reporter = preinstall.Reporter()
+    assert preinstall.run_pip(
+        ["pip"], reporter, root=tmp_path, log_name="x.log"
+    )[0] == 0
+    out = capsys.readouterr().out
+    assert "Collecting numpy" in out and "Successfully installed" in out
+    assert "45%" not in out  # Fortschrittsbalken unterdrückt
+
+
+def test_get_pip_runs_bootstrap(
+    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Erfolgsfall: Download → pip installieren, mit Fortschrittsmeldungen."""
+    _patch_urlopen(monkeypatch, _FakeResponse(b"#!/usr/bin/env python\n# get-pip\n"))
+    commands: list[list[str]] = []
+
+    def fake_run_pip(command, reporter, *, root, log_name):
+        commands.append(list(command))
+        return 0, ""
+
+    monkeypatch.setattr(preinstall, "run_pip", fake_run_pip)
+    monkeypatch.setattr(preinstall, "pip_available", lambda path: True)
+    reporter = preinstall.Reporter()
+    ok = preinstall.install_pip_without_ensurepip(
+        Path("python"), reporter, root=project, log_name="x.log"
+    )
+    assert ok is True
+    out = capsys.readouterr().out
+    assert "lade get-pip.py" in out and "installiere pip" in out
+    assert any("get-pip.py" in command for command in commands[0])
+
+
 def test_retire_directory_renames_instead_of_deleting(tmp_path: Path) -> None:
     """Kaputte Umgebung wird umbenannt, nicht gelöscht (safe)."""
     target = tmp_path / ".venv-client"
@@ -597,11 +775,9 @@ def test_ctrl_c_exits_cleanly(
 def test_run_pip_writes_log_on_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(
-        preinstall.subprocess,
-        "run",
-        lambda *a, **k: SimpleNamespace(returncode=1, stdout="", stderr="ERROR: kaputt"),
-    )
+    """Regression: Fehler landen im Protokoll (Ausgabe wird jetzt live gezeigt)."""
+    fake = _FakePopen(["ERROR: kaputt"], code=1)
+    monkeypatch.setattr(preinstall.subprocess, "Popen", lambda *a, **k: fake)
     reporter = preinstall.Reporter()
     code, output = preinstall.run_pip(
         ["pip"], reporter, root=tmp_path, log_name="pip-client.log"

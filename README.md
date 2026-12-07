@@ -348,7 +348,7 @@ Meldungen enthalten die **Originalausgabe** des Systems und einen passenden Hinw
 | `… ensurepip is not available` / „Failing command" | venv-Paket fehlt: `sudo apt install python3-venv python3.12-venv` (bzw. `python3.14-venv` für Python 3.14). **Das Skript versucht es inzwischen selbst**: Umgebung ohne pip anlegen und pip über `get-pip.py` nachziehen (braucht Internet) |
 | `… No module named pip` | Umgebung ohne `pip` (Debian ohne `python3-venv`): `sudo apt install python3-venv python3.12-venv`, dann `rm -rf .venv-client`; das Skript zieht `pip` sonst selbst per `ensurepip` nach |
 | `… No matching distribution found` | Paket existiert nicht für diese Python-Version → Python 3.12 verwenden |
-| `… Connection refused` / `name resolution` | Internet/Proxy: `HTTPS_PROXY` setzen oder `--pip-index https://…/simple` |
+| `… Connection refused` / `name resolution` / `Read timed out` | Internet/Proxy: `HTTPS_PROXY` setzen oder `--pip-index https://…/simple`; das Skript wiederholt Netzwerkfehler selbst (3×, pip-Cache hilft) |
 | etwas anderes | vollständiges pip-Protokoll liegt als `pip-client.log` im Projektordner |
 
 Nur den Projekt-Teil wiederholen: `./scripts/pre-install.sh --skip-system`
