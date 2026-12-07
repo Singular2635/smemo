@@ -129,6 +129,19 @@ Prüfen: `docker --version` und `docker compose version`.
 Vorinstallation erzeugen ihn). Optional lässt sich das Startpasswort des
 `admin`-Kontos vorgeben: `SMEMO_ADMIN_INITIAL_PASSWORD` (leer = `admin`/`admin`).
 
+### Einrichtung per Setup-Assistent (CLI)
+
+Der geführte Assistent erledigt Token, Admin-Passwort, Betriebsart (lokal / LAN),
+TLS **oder** zusätzlich HTTP und erzeugt das Zertifikat (lokale CA) bzw. eine
+Let's-Encrypt-`Caddyfile` – inklusive Anleitung, welche CA auf Windows/Linux/
+macOS/Android/iOS installiert werden muss:
+
+```bash
+python setup.py
+# danach starten:
+docker compose up -d --build        # bzw. ./smemo.sh
+```
+
 ### Erstinstallation – in dieser Reihenfolge
 
 | Schritt | Windows (PowerShell/CMD) | Linux / macOS (Terminal) |
