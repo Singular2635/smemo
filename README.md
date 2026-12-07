@@ -155,10 +155,26 @@ Optionen: `-NoBuild`, `-SkipModelPull`, `-SkipModelDownload`, `-NoBrowser`,
 Das Fenster verbindet sich sofort mit dem Backend (startet es bei Bedarf selbst) und
 zeigt dann:
 
-* **Quellen hinzufügen**: Mikrofone, **Ausgänge** (Loopback eines Ausgabegeräts) und
-  **Programme** (nur der Ton einer Anwendung, z. B. Teams). Mikrofon und
-  System/Programm bleiben getrennte Spuren, mehrere Einträge einer Gruppe werden
-  gemischt.
+**Einfach-Modus (Standard, für Einsteiger):** keine Geräteauswahl – zwei Zeilen,
+automatisch belegt:
+
+* **Mikrofon** – Standard-Mikrofon des Systems
+* **Systemton** – Standard-Ausgabegerät (Loopback)
+
+Jede Zeile hat nur ein Häkchen **„nicht aufnehmen“** („stumm“), alles andere
+passiert automatisch: Pegelvorschau, Start, Pause, Stopp. Beide Geräte werden als
+**Systemvorgabe** aufgenommen und vor jedem Start sowie über **„Geräte prüfen“**
+neu ausgelesen – wechselst du in Windows die Standardausgabe (z. B. Headset
+anstecken), gilt sofort das neue Gerät, ohne Neustart.
+Der Schalter **„Einfacher Modus“** oben in den Aufnahme-Quellen schaltet auf die
+ausführliche Ansicht um (Geräte/Programme frei wählen). Die Wahl wird in
+`gui-preferences.json` gemerkt; `SMEMO_GUI_EASY=0` erzwingt die ausführliche
+Ansicht.
+
+* **Quellen hinzufügen** (ausführliche Ansicht): Mikrofone, **Ausgänge** (Loopback
+  eines Ausgabegeräts) und **Programme** (nur der Ton einer Anwendung, z. B. Teams).
+  Mikrofon und System/Programm bleiben getrennte Spuren, mehrere Einträge einer
+  Gruppe werden gemischt.
 * **Pegel je Quelle**: runde Pegelbalken mit Spitzenhalter und dB-Wert – schon vor dem
   Start sichtbar („Pegel-Vorschau“), während der Aufnahme live.
 * **Start / Pause / Stopp**: Pause verwirft das Gehörte (kein Audio, keine

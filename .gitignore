@@ -38,3 +38,5 @@ Thumbs.db
 *.log
 _probe*
 _setup*
+# GUI-Einstellungen (Einfach-Modus, stumm-Schalter) – lokal, nicht versionieren
+gui-preferences.json

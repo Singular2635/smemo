@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import webbrowser
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,7 +25,17 @@ from tkinter import messagebox, ttk
 
 from .api import SmemoApiClient
 from .apps import app_capture_available, list_apps
-from .capture import describe_backends
+from .capture import create_backend, describe_backends
+from .easymode import (
+    EasyDefaults,
+    EasySelection,
+    build_selection,
+    easy_mode_enabled,
+    load_preferences,
+    preferences_path,
+    resolve_defaults,
+    save_preferences,
+)
 from .levels import (
     LevelMonitor,
     MeterSource,
@@ -449,8 +460,14 @@ class SmemoGui:
         self.root.title("Smemo Aufnahme")
         self.root.geometry("1060x800")
         self.root.minsize(960, 700)
+        # Tkinter schluckt Fehler in Callbacks (unter pythonw unsichtbar) – sichtbar
+        # machen, damit die Oberfläche nie stillschweigend "einfriert".
+        self.root.report_callback_exception = self._report_callback_error
 
         self.project_root = find_project_root()
+        self._prefs_path = preferences_path(self.project_root)
+        self._preferences = load_preferences(self._prefs_path)
+        self._easy_defaults: EasyDefaults | None = None
         settings = read_env_file(self.project_root / ".env")
         self.token = settings.get("SMEMO_API_TOKEN", "").strip()
         port = settings.get("SMEMO_PORT", "").strip() or "8080"
@@ -480,6 +497,18 @@ class SmemoGui:
         self._record_started = 0.0
         self._paused_total = 0.0
         self._paused_at: float | None = None
+        # Einfach-Modus (Standard an): nur Mikrofon und Systemton stumm schaltbar.
+        self.easy_var = tk.BooleanVar(value=easy_mode_enabled(self._preferences))
+        self.easy_mic_muted = tk.BooleanVar(
+            value=bool(self._preferences.get("mic_muted", False))
+        )
+        # Nur der eigene Schlüssel zählt – ein altes Experimentier-Feld
+        # ("muted_roles" aus einer Zwischenversion) wird bewusst ignoriert, damit
+        # der Systemton nicht ungewollt stumm bleibt.
+        self.easy_system_muted = tk.BooleanVar(
+            value=bool(self._preferences.get("system_muted", False))
+        )
+        self._easy_rows: dict[str, dict[str, Any]] = {}
 
         self._build_ui()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -542,6 +571,13 @@ class SmemoGui:
             foreground=self.colors["muted"],
             font=("Segoe UI Semibold", 9),
         ).pack(side="left")
+        ttk.Checkbutton(
+            title_row,
+            text="Einfacher Modus",
+            variable=self.easy_var,
+            style="Card.TCheckbutton",
+            command=self._apply_mode_layout,
+        ).pack(side="left", padx=(14, 0))
         ttk.Button(title_row, text="Apps ↻", width=8, command=self._refresh_apps).pack(
             side="right"
         )
@@ -549,9 +585,13 @@ class SmemoGui:
             title_row, text="Geräte ↻", width=10, command=self._refresh_devices
         ).pack(side="right", padx=(0, 6))
 
-        self._build_picker(inner, "mic", "Mikrofon")
-        self._build_picker(inner, "system", "Ausgang")
-        self._build_picker(inner, "app", "Programm")
+        self._easy_frame = tk.Frame(inner, background=self.colors["card"])
+        self._build_easy_panel(self._easy_frame)
+
+        self._advanced_frame = tk.Frame(inner, background=self.colors["card"])
+        self._build_picker(self._advanced_frame, "mic", "Mikrofon")
+        self._build_picker(self._advanced_frame, "system", "Ausgang")
+        self._build_picker(self._advanced_frame, "app", "Programm")
 
         self._default_hint = (
             "Ausgang = alles, was ein Ausgabegerät abspielt (Windows-Loopback). "
@@ -559,7 +599,7 @@ class SmemoGui:
             "Mikrofon und System/Programm bleiben getrennte Spuren."
         )
         self.hint_label = tk.Label(
-            inner,
+            self._advanced_frame,
             text=self._default_hint,
             background=self.colors["card"],
             foreground=self.colors["muted"],
@@ -570,9 +610,11 @@ class SmemoGui:
         )
         self.hint_label.pack(fill="x", pady=(10, 0))
 
-        tk.Frame(inner, background=self.colors["edge"], height=1).pack(fill="x", pady=(12, 0))
+        tk.Frame(self._advanced_frame, background=self.colors["edge"], height=1).pack(
+            fill="x", pady=(12, 0)
+        )
 
-        self.source_list = tk.Frame(inner, background=self.colors["card"])
+        self.source_list = tk.Frame(self._advanced_frame, background=self.colors["card"])
         self.source_list.pack(fill="x", pady=(6, 0))
         self.empty_hint = tk.Label(
             self.source_list,
@@ -586,7 +628,7 @@ class SmemoGui:
         self._build_options(wrap)
         self._build_controls(wrap)
         self._build_log(wrap)
-        self._sync_buttons()
+        self._apply_mode_layout()
 
     def _build_picker(self, parent: tk.Widget, kind: str, label: str) -> None:
         row = tk.Frame(parent, background=self.colors["card"])
@@ -611,6 +653,243 @@ class SmemoGui:
         button.pack(side="left")
         self._combos[kind] = combo
         self._add_buttons[kind] = button
+
+    # -- Einfach-Modus -------------------------------------------------------
+    def _build_easy_panel(self, parent: tk.Widget) -> None:
+        """Nur zwei Zeilen: Mikrofon und Systemton – jeweils aufnehmen oder stumm."""
+        colors = self.colors
+        # Kopf (Text + Knopf) in einem EIGENEN Frame: sonst quetscht Tk die
+        # Zeilen darunter nach rechts (side="left"/"right" + "top" im selben Frame).
+        header = tk.Frame(parent, background=colors["card"])
+        header.pack(fill="x", pady=(10, 10))
+        tk.Label(
+            header,
+            text=(
+                "Alles ist vorbereitet: Standard-Mikrofon und Standard-Ausgang sind "
+                "automatisch gewählt. Nur Häkchen setzen, was NICHT aufgenommen werden "
+                "soll – dann „Aufnahme starten“."
+            ),
+            background=colors["card"],
+            foreground=colors["muted"],
+            font=("Segoe UI", 9),
+            justify="left",
+            anchor="w",
+            wraplength=700,
+        ).pack(side="left", fill="x", expand=True)
+        ttk.Button(
+            header,
+            text="Geräte prüfen",
+            width=14,
+            command=self._refresh_devices,
+        ).pack(side="right", padx=(10, 0))
+        for key, title, muted_var in (
+            ("mic", "Mikrofon", self.easy_mic_muted),
+            ("system", "Systemton", self.easy_system_muted),
+        ):
+            row = tk.Frame(parent, background=colors["card"])
+            row.pack(fill="x", pady=4)
+            tk.Label(
+                row,
+                text=title,
+                width=12,
+                anchor="w",
+                background=colors["card"],
+                foreground=colors["fg"],
+                font=("Segoe UI Semibold", 10),
+            ).pack(side="left")
+            label = tk.Label(
+                row,
+                text="wird ermittelt …",
+                anchor="w",
+                background=colors["card"],
+                foreground=colors["muted"],
+                font=("Segoe UI", 10),
+            )
+            label.pack(side="left", fill="x", expand=True)
+            meter = LevelMeter(
+                row,
+                background=colors["card"],
+                track=colors["track"],
+                width=190,
+                height=14,
+            )
+            meter.pack(side="left", padx=(8, 8))
+            level = tk.Label(
+                row,
+                text="—",
+                width=9,
+                anchor="e",
+                background=colors["card"],
+                foreground=colors["muted"],
+                font=("Consolas", 9),
+            )
+            level.pack(side="left")
+            check = ttk.Checkbutton(
+                row,
+                text="nicht aufnehmen",
+                variable=muted_var,
+                style="Card.TCheckbutton",
+                command=self._on_easy_mute_changed,
+            )
+            check.pack(side="left", padx=(10, 0))
+            self._easy_rows[key] = {
+                "label": label,
+                "meter": meter,
+                "level": level,
+                "check": check,
+                "var": muted_var,
+                "key": mic_key(None) if key == "mic" else system_key(None),
+            }
+
+    def _on_easy_mute_changed(self) -> None:
+        self._save_preferences()
+        self._update_mute_labels()
+        self._sync_buttons()
+        self._schedule_preview()
+
+    def _update_mute_labels(self) -> None:
+        """„(stumm)" direkt in der Zeile anzeigen – auch bei gespeicherten Einstellungen."""
+        for role, muted in (("mic", self.easy_mic_muted), ("system", self.easy_system_muted)):
+            row = self._easy_rows.get(role)
+            if row is None:
+                continue
+            base = str(row.get("base") or row["label"].cget("text"))
+            row["label"].configure(
+                text=base + ("   (stumm – wird nicht aufgenommen)" if muted.get() else "")
+            )
+
+    def _apply_mode_layout(self) -> None:
+        """Einfach-Ansicht oder die ausführlichen Gerätelisten anzeigen."""
+        if bool(self.easy_var.get()):
+            self._advanced_frame.pack_forget()
+            self._easy_frame.pack(fill="x", pady=(0, 2))
+        else:
+            self._easy_frame.pack_forget()
+            self._advanced_frame.pack(fill="x")
+        self._save_preferences()
+        self._sync_buttons()
+        self._schedule_preview()
+
+    def _save_preferences(self) -> None:
+        values = {
+            "easy_mode": bool(self.easy_var.get()),
+            "mic_muted": bool(self.easy_mic_muted.get()),
+            "system_muted": bool(self.easy_system_muted.get()),
+        }
+        self._preferences = values
+        save_preferences(self._prefs_path, values)
+
+    def _easy_selection(self) -> EasySelection:
+        """Was der Einfach-Modus aufnehmen würde (leer = alles stumm)."""
+        return build_selection(
+            self._easy_defaults or EasyDefaults(),
+            mic_muted=bool(self.easy_mic_muted.get()),
+            system_muted=bool(self.easy_system_muted.get()),
+        )
+
+    def _set_easy_defaults(self, defaults: EasyDefaults) -> None:
+        """Automatisch ermittelte Standardgeräte anzeigen."""
+        self._easy_defaults = defaults
+        mic_row = self._easy_rows.get("mic")
+        if mic_row is not None:
+            mic_row["base"] = defaults.mic_label
+            mic_row["key"] = mic_key(
+                defaults.microphone.id if defaults.microphone else None
+            )
+        system_row = self._easy_rows.get("system")
+        if system_row is not None:
+            system_row["base"] = defaults.system_label
+            system_row["key"] = system_key(
+                defaults.system.id if defaults.system else None
+            )
+        self._update_mute_labels()
+        for note in defaults.notes:
+            self._log(f"Einfach-Modus: {note}")
+        if self.easy_var.get():
+            self._log(
+                "Einfach-Modus aktiv: Mikrofon "
+                + ("stumm" if self.easy_mic_muted.get() else "an")
+                + ", Systemton "
+                + ("stumm" if self.easy_system_muted.get() else "an")
+            )
+        self._sync_buttons()
+        self._schedule_preview()
+
+    def _loopback_devices(self) -> list[Any]:
+        """Loopback-Geräte (nur für Diagnose/Erweiterungen)."""
+        try:
+            backend = create_backend("soundcard")
+            return [item for item in backend.list_devices() if item.is_loopback]
+        except Exception:  # noqa: BLE001 - Diagnose ist optional
+            return []
+
+    @staticmethod
+    def _easy_signature(defaults: EasyDefaults) -> tuple[Any, ...]:
+        microphone = defaults.microphone.name if defaults.microphone else ""
+        outputs = tuple((item.role, item.name, item.id) for item in defaults.outputs)
+        return (microphone, outputs)
+
+    def _apply_easy_defaults(self, defaults: EasyDefaults) -> bool:
+        """Geräteabfrage übernehmen; meldet, ob sich die Systemvorgabe geändert hat."""
+        previous = self._easy_defaults
+        changed = previous is not None and self._easy_signature(
+            previous
+        ) != self._easy_signature(defaults)
+        self._easy_defaults = defaults
+        self._set_easy_defaults(defaults)
+        if changed:
+            self._log(
+                "Einfach-Modus: Windows-Standard geändert – neue Geräte übernommen."
+            )
+        return changed
+
+    def _refresh_easy_defaults(self) -> bool:
+        """Systemvorgaben **jetzt** neu prüfen (z. B. vor dem Start einer Aufnahme).
+
+        Windows kann die Standardgeräte jederzeit wechseln (Headset anstecken,
+        Ausgabe umstellen). Deshalb wird vor jedem Start und bei „Geräte prüfen"
+        erneut gelesen – nicht nur beim Öffnen des Fensters.
+        """
+        try:
+            fresh = resolve_defaults()
+        except Exception as exc:  # noqa: BLE001 - Anzeige bleibt bestehen
+            self._log(f"Einfach-Modus: Geräteprüfung fehlgeschlagen ({exc})")
+            return False
+        return self._apply_easy_defaults(fresh)
+
+    def _apply_easy_levels(self, levels: dict[str, float]) -> None:
+        """Pegel der Einfach-Zeilen – Balken **und** dB-Wert wie in der Normalansicht."""
+        for row in self._easy_rows.values():
+            rms = levels.get(str(row.get("key") or ""), 0.0)
+            row["meter"].set_level(rms)
+            self._set_level_text(row["level"], rms)
+
+    def _set_level_text(self, label: tk.Label, rms: float) -> None:
+        """dB-Anzeige einer Pegelzeile („—" = kein Signal)."""
+        if rms_to_percent(rms) <= 0.0:
+            label.configure(text="—", foreground=self.colors["muted"])
+        else:
+            label.configure(text=f"{rms_to_db(rms):5.1f} dB", foreground=self.colors["fg"])
+
+    def _preview_sources(self) -> list[MeterSource]:
+        """Quellen für die Pegel-Vorschau.
+
+        Im Einfach-Modus werden **immer** Mikrofon und Systemton angezeigt – auch
+        wenn eine Quelle „stumm“ gestellt ist: so sieht man weiterhin, ob überhaupt
+        Ton ankommt (stumm = nicht aufnehmen, nicht = nicht anzeigen).
+        """
+        if self.easy_var.get():
+            defaults = self._easy_defaults or EasyDefaults()
+            mic_id = defaults.microphone.id if defaults.microphone else None
+            system_id = defaults.system.id if defaults.system else None
+            return [
+                MeterSource("mic", mic_id, "Mikrofon"),
+                MeterSource("system", system_id, "Systemton"),
+            ]
+        return [
+            MeterSource(item.kind, item.device_id, item.name)
+            for item in self._entries.values()
+        ]
 
     def _build_options(self, parent: tk.Widget) -> None:
         card = self._card(parent)
@@ -755,6 +1034,14 @@ class SmemoGui:
             "loopback": [item for item in devices if item.get("loopback")],
         }
         self._post("devices", (groups, str(soundcard.get("detail") or "")))
+        # Einfach-Modus: Standard-Mikrofon und Standardausgang neu lesen.
+        try:
+            defaults = resolve_defaults()
+        except Exception as exc:  # noqa: BLE001 - Einfach-Modus bleibt nutzbar
+            defaults = EasyDefaults(
+                notes=(f"Standardgeräte nicht ermittelbar ({exc}) – Systemvorgabe wird genutzt.",)
+            )
+        self._post("easy-defaults", defaults)
 
     def _apply_devices(self, groups: dict[str, Any], detail: str) -> None:
         self._mic_options = [(None, MIC_DEFAULT_LABEL)] + [
@@ -891,7 +1178,10 @@ class SmemoGui:
             self.stop_button.configure(state="disabled")
             self.pause_button.configure(state="disabled")
             return
-        enabled = self._connected and bool(self._entries)
+        if self.easy_var.get():
+            enabled = self._connected and not self._easy_selection().empty
+        else:
+            enabled = self._connected and bool(self._entries)
         self.start_button.configure(state="normal" if enabled else "disabled")
         self.stop_button.configure(state="disabled")
         self.pause_button.configure(state="disabled")
@@ -914,12 +1204,11 @@ class SmemoGui:
         self._reset_levels()
         if self._recording or self._finishing or self._closing:
             return
-        if not self.preview_var.get() or not self._entries:
+        if not self.preview_var.get():
             return
-        sources = [
-            MeterSource(item.kind, item.device_id, item.name)
-            for item in self._entries.values()
-        ]
+        sources = self._preview_sources()
+        if not sources:
+            return
         monitor = LevelMonitor(sources)
         monitor.start(
             lambda levels: self._post("levels", levels),
@@ -935,6 +1224,9 @@ class SmemoGui:
     def _reset_levels(self) -> None:
         for row in self._rows.values():
             row.set_level(0.0)
+        for row in self._easy_rows.values():
+            row["meter"].set_level(0.0)
+            self._set_level_text(row["level"], 0.0)
 
     # -- Aufnahme -------------------------------------------------------------
     def _start_recording(self) -> None:
@@ -946,13 +1238,40 @@ class SmemoGui:
                 "Das Backend ist nicht erreichbar. Bitte „Neu verbinden“ wählen.",
             )
             return
-        source, mic_devices, system_devices, app_pids = self._selected_sources()
-        if not source:
-            messagebox.showinfo(
-                "Keine Quelle",
-                "Bitte zuerst ein Mikrofon, einen Ausgang oder ein Programm hinzufügen.",
+        if self.easy_var.get():
+            # Windows-Vorgabe kann sich seit dem Öffnen geändert haben (Headset, Ausgabe).
+            self._refresh_easy_defaults()
+            selection = self._easy_selection()
+            source = selection.source
+            mic_devices = selection.mic_devices
+            system_devices = selection.system_devices
+            app_pids: tuple[int, ...] = ()
+            if not source:
+                messagebox.showinfo(
+                    "Alles stumm",
+                    "Mikrofon und Systemton stehen auf „nicht aufnehmen“. "
+                    "Bitte mindestens eines aktivieren.",
+                )
+                return
+            self._log(
+                "Aufnahme-Quellen: "
+                + " + ".join(
+                    label
+                    for label, active in (
+                        ("Mikrofon", bool(mic_devices)),
+                        ("Systemton", bool(system_devices)),
+                    )
+                    if active
+                )
             )
-            return
+        else:
+            source, mic_devices, system_devices, app_pids = self._selected_sources()
+            if not source:
+                messagebox.showinfo(
+                    "Keine Quelle",
+                    "Bitte zuerst ein Mikrofon, einen Ausgang oder ein Programm hinzufügen.",
+                )
+                return
 
         self._stop_preview()
         self._reset_levels()
@@ -1065,6 +1384,22 @@ class SmemoGui:
             self.browser_button.configure(state="normal")
             self._log(f"Ergebnisse: {self.api_url}/sessions/{session_id}")
         errors = [str(item) for item in (summary.get("errors") or [])]
+        total_seconds = sum(
+            float(track.get("seconds") or 0) for track in (summary.get("tracks") or [])
+        )
+        if not errors and total_seconds <= 0.5:
+            self._set_state("Kein Audio aufgenommen", self.colors["warn"])
+            self._log(
+                "Hinweis: Die Aufnahme enthält keinen Ton – Geräte in Windows prüfen "
+                "(stumm geschaltet, falsches Gerät oder keine Wiedergabe)."
+            )
+            messagebox.showwarning(
+                "Kein Audio aufgenommen",
+                "Es wurde kein Ton aufgezeichnet.\n\n"
+                "Bitte prüfen: Ist das Mikrofon/der Ausgang in Windows stumm geschaltet, "
+                "ist das richtige Gerät als Standard gesetzt – und läuft beim "
+                "Systemton überhaupt eine Wiedergabe?",
+            )
         if errors:
             self._set_state("Aufnahme mit Fehlern beendet", self.colors["bad"])
             for message in errors:
@@ -1089,6 +1424,7 @@ class SmemoGui:
         self.pause_button.configure(text="Ⅱ Pause")
         self._set_state("Aufnahme fehlgeschlagen", self.colors["bad"])
         self._log(f"FEHLER: {message}")
+        messagebox.showerror("Aufnahme fehlgeschlagen", message)
         self._sync_buttons()
         self._schedule_preview()
 
@@ -1204,21 +1540,36 @@ class SmemoGui:
         try:
             while True:
                 kind, payload = self._events.get_nowait()
-                self._handle_event(kind, payload)
+                try:
+                    self._handle_event(kind, payload)
+                except Exception:  # noqa: BLE001 - ein Fehler darf die UI nicht einfrieren
+                    self._log(
+                        f"Interner Fehler bei '{kind}': "
+                        + traceback.format_exc(limit=3).strip().splitlines()[-1]
+                    )
         except queue.Empty:
             pass
-        self._update_timer()
-        if not self._closing:
-            self._poll_job = self.root.after(POLL_MS, self._poll)
+        try:
+            self._update_timer()
+        except Exception:  # noqa: BLE001 - Timer darf die Schleife nicht stoppen
+            pass
+        finally:
+            # Immer neu planen: sonst steht die Oberfläche komplett (Timer, Pegel, Log).
+            if not self._closing:
+                self._poll_job = self.root.after(POLL_MS, self._poll)
 
     def _handle_event(self, kind: str, payload: Any) -> None:
         if kind == "log":
             self._log(str(payload))
         elif kind == "levels":
-            for key, rms in dict(payload).items():
+            levels = {str(key): float(value) for key, value in dict(payload).items()}
+            for key, rms in levels.items():
                 row = self._rows.get(key)
                 if row is not None:
-                    row.set_level(float(rms))
+                    row.set_level(rms)
+            self._apply_easy_levels(levels)
+        elif kind == "easy-defaults":
+            self._apply_easy_defaults(payload)
         elif kind == "devices":
             groups, detail = payload
             self._apply_devices(dict(groups), str(detail))
@@ -1250,6 +1601,25 @@ class SmemoGui:
         self.log_widget.insert("end", f"[{time.strftime('%H:%M:%S')}] {message}\n")
         self.log_widget.see("end")
         self.log_widget.configure(state="disabled")
+
+    def _report_callback_error(
+        self, exc_type: type, exc_value: BaseException, exc_tb: object
+    ) -> None:
+        """Tkinter-Fehler sichtbar machen (Log + Datei + stderr).
+
+        Ohne diese Behandlung landen Fehler in Callbacks nur auf stderr – unter
+        ``pythonw`` unsichtbar, und die Oberfläche wirkt „eingefroren".
+        """
+        text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+        try:
+            self._log("FEHLER (intern): " + text.strip().splitlines()[-1])
+        except Exception:  # noqa: BLE001 - Log darf nicht erneut scheitern
+            pass
+        try:
+            (self.project_root / "gui-error.log").write_text(text, encoding="utf-8")
+        except OSError:
+            pass
+        print(text, file=sys.stderr)
 
     def _on_close(self) -> None:
         if self._recording or self._finishing:
