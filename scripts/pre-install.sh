@@ -1,0 +1,170 @@
+#!/usr/bin/env bash
+# Smemo-Vorinstallation (Linux/macOS): Systempakete installieren und danach
+# alles Projektlokale anlegen (siehe scripts/preinstall.py).
+#
+#   ./scripts/pre-install.sh                 # Docker + Tkinter + ffmpeg + Projekt
+#   ./scripts/pre-install.sh --runtime podman
+#   ./scripts/pre-install.sh --skip-system   # nur der Projekt-Teil
+#   ./scripts/pre-install.sh --dry-run       # nur zeigen, nichts ändern
+#   ./scripts/pre-install.sh --check         # nur prüfen
+#
+# Alles, was nicht hier steht (z. B. --skip models), geht an preinstall.py.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+ROOT="$PWD"
+
+ASSUME_YES=0
+SKIP_SYSTEM=0
+DRY_RUN=0
+RUNTIME="auto"       # auto | docker | podman | none
+EXTRA=""             # Weitergabe an preinstall.py
+
+usage() {
+  sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -y|--yes) ASSUME_YES=1; shift ;;
+    --skip-system) SKIP_SYSTEM=1; shift ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    --runtime) RUNTIME="${2:?--runtime braucht einen Wert}"; shift 2 ;;
+    --check) SKIP_SYSTEM=1; EXTRA="$EXTRA --check"; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) EXTRA="$EXTRA $1"; shift ;;
+  esac
+done
+
+say()  { printf '%s\n' "$*"; }
+head() { printf '\n== %s ==\n' "$*"; }
+warn() { printf '[!!]   %s\n' "$*"; }
+die()  { printf '[xx]   %s\n' "$*" >&2; exit 1; }
+
+run() {
+  if [[ "$DRY_RUN" == "1" ]]; then
+    printf '       $ %s\n' "$*"
+    return 0
+  fi
+  printf '       $ %s\n' "$*"
+  "$@"
+}
+
+# --- Python mit venv finden -------------------------------------------------
+find_python() {
+  local candidate version
+  for candidate in ${PYTHON:-} python3 python3.13 python3.12 python3.11 python3.10 python; do
+    command -v "$candidate" >/dev/null 2>&1 || continue
+    version=$("$candidate" -c 'import sys, venv; print("%d.%d" % sys.version_info[:2])' 2>/dev/null) || continue
+    case "$version" in
+      3.1[0-9]|3.[2-9][0-9]) printf '%s' "$candidate"; return 0 ;;
+    esac
+  done
+  return 1
+}
+
+# --- Distribution und Pakete erkennen ---------------------------------------
+detect_pm() {
+  if [[ "$(uname -s)" == "Darwin" ]]; then PM=brew
+  elif command -v apt-get >/dev/null 2>&1; then PM=apt
+  elif command -v dnf >/dev/null 2>&1; then PM=dnf
+  elif command -v yum >/dev/null 2>&1; then PM=yum
+  elif command -v pacman >/dev/null 2>&1; then PM=pacman
+  elif command -v zypper >/dev/null 2>&1; then PM=zypper
+  else PM=""; fi
+}
+
+SUDO=""
+if [[ "$(id -u)" != "0" ]] && command -v sudo >/dev/null 2>&1; then SUDO="sudo"; fi
+
+install_packages() {
+  case "$PM" in
+    apt)
+      run $SUDO apt-get update -y
+      run $SUDO apt-get install -y --no-install-recommends python3 python3-venv python3-pip python3-tk ffmpeg ca-certificates curl
+      ;;
+    dnf)  run $SUDO dnf install -y python3 python3-pip python3-tkinter ffmpeg ca-certificates curl ;;
+    yum)  run $SUDO yum install -y python3 python3-pip python3-tkinter ffmpeg ca-certificates curl ;;
+    pacman) run $SUDO pacman -S --needed --noconfirm python tk ffmpeg ca-certificates curl ;;
+    zypper) run $SUDO zypper --non-interactive install python3 python3-tk ffmpeg ca-certificates curl ;;
+    brew) run brew install python@3.12 ffmpeg ;;
+    *) die "Kein bekannter Paketmanager gefunden. Bitte python3, python3-venv, python3-tk, ffmpeg und Docker manuell installieren." ;;
+  esac
+}
+
+install_runtime() {
+  [[ "$RUNTIME" == "none" ]] && { warn "Container-Laufzeit übersprungen (--runtime none)"; return 0; }
+  say "Container-Laufzeit: $RUNTIME"
+  case "$PM" in
+    apt)
+      run $SUDO apt-get install -y --no-install-recommends docker.io || warn "docker.io nicht installierbar – bitte Docker-Doku nutzen"
+      run $SUDO apt-get install -y --no-install-recommends docker-compose-v2 || \
+        run $SUDO apt-get install -y --no-install-recommends docker-compose-plugin || \
+        warn "Compose-Plugin fehlt – ggf. Docker-Repository einrichten"
+      ;;
+    dnf)   run $SUDO dnf install -y docker docker-compose-plugin || warn "Docker nicht installierbar" ;;
+    yum)   run $SUDO yum install -y docker || warn "Docker nicht installierbar" ;;
+    pacman) run $SUDO pacman -S --needed --noconfirm docker docker-compose || warn "Docker nicht installierbar" ;;
+    zypper) run $SUDO zypper --non-interactive install docker docker-compose || warn "Docker nicht installierbar" ;;
+    brew)  warn "Docker Desktop für macOS bitte manuell installieren: brew install --cask docker" ;;
+  esac
+}
+
+# --- Hauptablauf -------------------------------------------------------------
+head "Systempakete"
+detect_pm
+say "Paketmanager: ${PM:-unbekannt}"
+
+if [[ "$SKIP_SYSTEM" == "1" ]]; then
+  say "übersprungen (--skip-system)"
+elif [[ -z "$PM" ]]; then
+  die "Kein Paketmanager gefunden. Bitte manuell installieren: python3, python3-venv, python3-tk, ffmpeg, Docker."
+else
+  install_packages
+  install_runtime
+fi
+
+# Docker-Dienst starten und Benutzergruppe setzen (best effort, nur Linux).
+if [[ "$(uname -s)" == "Linux" && "$SKIP_SYSTEM" != "1" ]]; then
+  if command -v systemctl >/dev/null 2>&1; then
+    run $SUDO systemctl enable --now docker 2>/dev/null || warn "docker-Dienst konnte nicht gestartet werden"
+  fi
+  if [[ -n "$SUDO" ]] && command -v usermod >/dev/null 2>&1; then
+    run $SUDO usermod -aG docker "$USER" 2>/dev/null || warn "usermod -aG docker fehlgeschlagen"
+  fi
+fi
+
+head "Python und Tkinter prüfen"
+PYTHON_BIN="$(find_python)" || die "Kein Python 3.10+ mit venv-Modul gefunden.
+Hilfe: python3-venv installieren (Debian/Ubuntu) bzw. 'brew install python' (macOS)."
+say "Python: $PYTHON_BIN ($("$PYTHON_BIN" --version 2>&1))"
+
+if "$PYTHON_BIN" -c 'import tkinter' >/dev/null 2>&1; then
+  say "Tkinter: vorhanden"
+else
+  warn "Tkinter fehlt – Paket nachinstallieren:"
+  case "$PM" in
+    apt) warn "  sudo apt-get install -y python3-tk" ;;
+    dnf|yum) warn "  sudo dnf install -y python3-tkinter" ;;
+    pacman) warn "  sudo pacman -S tk" ;;
+    zypper) warn "  sudo zypper install python3-tk" ;;
+    brew) warn "  brew install python-tk@3.12" ;;
+  esac
+fi
+
+if command -v docker >/dev/null 2>&1; then
+  say "Docker: $(docker --version 2>/dev/null || echo 'vorhanden')"
+  if ! docker info >/dev/null 2>&1; then
+    warn "Docker-Daemon nicht erreichbar – evtl. neu anmelden (Gruppe 'docker') oder Dienst starten"
+  fi
+elif command -v podman >/dev/null 2>&1; then
+  say "Podman: $(podman --version 2>/dev/null)"
+else
+  warn "Weder docker noch podman gefunden – Backend kann nur lokal laufen"
+fi
+
+head "Projekt vorbereiten"
+PY_ARGS=""
+[[ "$DRY_RUN" == "1" ]] && PY_ARGS="--dry-run"
+# PY_ARGS/EXTRA sind absichtlich ungequotet: sie enthalten weitere Argumente.
+# shellcheck disable=SC2086
+exec "$PYTHON_BIN" "$ROOT/scripts/preinstall.py" $PY_ARGS $EXTRA

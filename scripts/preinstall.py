@@ -1,0 +1,455 @@
+"""Vorbereitung des Projektordners – Teil der Vorinstallation.
+
+Die **Systempakete** (Docker/Podman, Tkinter, ffmpeg) installiert die Hülle:
+
+    Linux/macOS   ./scripts/pre-install.sh
+    Windows       powershell -ExecutionPolicy Bypass -File scripts\\pre-install.ps1
+
+Dieses Skript erledigt danach alles Projektlokale und lässt sich auch einzeln
+aufrufen (überall, wo Python 3.10+ läuft):
+
+    python3 scripts/preinstall.py              # .env, Ordner, Client-Umgebung, Modelle
+    python3 scripts/preinstall.py --check      # nur prüfen, nichts ändern
+    python3 scripts/preinstall.py --dry-run    # zeigen, was passieren würde
+    python3 scripts/preinstall.py --skip models,whisper
+    python3 scripts/preinstall.py --with-backend --with-docker --with-llm
+
+Schritte (Reihenfolge, jeder einzeln überspringbar):
+
+    env      .env aus .env.example anlegen, Zugangs-Token zufällig, Rechte 0600
+    dirs     data/ und models/… anlegen
+    client   .venv-client anlegen und Aufnahme-Client installieren
+    models   Sprecher-Modelle laden (scripts/fetch_models.py, ~35 MB)
+    whisper  Whisper-Modell laden (scripts/fetch_whisper.py, ~500 MB)
+    backend  .venv mit backend/requirements.txt (nur für lokale Entwicklung)
+    docker   Container-Image bauen (docker/podman)
+    llm      llama3.1:8b in Ollama ziehen (mehrere GB)
+
+Rückgabecode 0 = alles erledigt, 1 = mindestens ein Schritt fehlgeschlagen.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import secrets
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+MIN_PYTHON = (3, 10)
+CLIENT_VENV = ".venv-client"
+BACKEND_VENV = ".venv"
+DIRECTORIES = ("data", "models", "models/sherpa", "models/whisper", "models/hf")
+CLIENT_EXTRAS = "mic,apps"
+LLM_MODEL = "llama3.1:8b"
+API_IMAGE = "localhost/smemo-api:local"
+STEPS = ("env", "dirs", "client", "models", "whisper", "backend", "docker", "llm")
+
+PROBE = """
+import sys
+print('version', '%d.%d' % sys.version_info[:2])
+import venv  # noqa: F401
+print('venv', 'ok')
+try:
+    import tkinter  # noqa: F401
+except Exception as exc:
+    print('tkinter', 'fehlt (%s)' % exc.__class__.__name__)
+else:
+    print('tkinter', 'ok')
+"""
+
+
+class Reporter:
+    """Ausgabe mit Präfixen; sammelt Fehler für den Rückgabecode."""
+
+    def __init__(self, *, dry_run: bool = False) -> None:
+        self.dry_run = dry_run
+        self.failures: list[str] = []
+
+    def head(self, text: str) -> None:
+        print(f"\n== {text} ==")
+
+    def ok(self, text: str) -> None:
+        print(f"[ok]   {text}")
+
+    def skip(self, text: str) -> None:
+        print(f"[--]   {text}")
+
+    def warn(self, text: str) -> None:
+        print(f"[!!]   {text}")
+
+    def fail(self, text: str) -> None:
+        print(f"[xx]   {text}")
+        self.failures.append(text)
+
+    def info(self, text: str) -> None:
+        print(f"       {text}")
+
+
+def repo_root() -> Path:
+    """Projektordner (Elternverzeichnis von ``scripts/``)."""
+    return Path(__file__).resolve().parents[1]
+
+
+def venv_python(root: Path, name: str) -> Path:
+    """Interpreter in einer virtuellen Umgebung (Windows: Scripts, sonst bin)."""
+    if os.name == "nt":
+        return root / name / "Scripts" / "python.exe"
+    return root / name / "bin" / "python"
+
+
+def run(
+    command: list[str],
+    reporter: Reporter,
+    *,
+    cwd: Path | None = None,
+) -> int:
+    """Befehl ausführen (Ausgabe direkt durchreichen)."""
+    shown = " ".join(str(part) for part in command)
+    reporter.info(f"$ {shown}")
+    if reporter.dry_run:
+        return 0
+    try:
+        return subprocess.run(
+            [str(part) for part in command], cwd=str(cwd) if cwd else None, check=False
+        ).returncode
+    except OSError as exc:
+        reporter.fail(f"Befehl nicht ausführbar: {shown} ({exc})")
+        return 127
+
+
+def probe_python(executable: str) -> dict[str, str]:
+    """Version, ``venv``-Modul und Tkinter eines Interpreters prüfen."""
+    result = subprocess.run(
+        [executable, "-c", PROBE], capture_output=True, text=True, check=False
+    )
+    values: dict[str, str] = {}
+    for line in (result.stdout or "").splitlines():
+        key, _, value = line.partition(" ")
+        if key and value:
+            values[key] = value.strip()
+    return values
+
+
+def detect_runtime() -> tuple[str, str]:
+    """Container-Laufzeit ermitteln: ``("docker"|"podman"|"", Compose-Status)``."""
+    docker = shutil.which("docker")
+    if docker:
+        compose = subprocess.run(
+            [docker, "compose", "version"], capture_output=True, text=True, check=False
+        )
+        if compose.returncode == 0:
+            first = (compose.stdout or "").strip().splitlines()
+            return "docker", first[0] if first else "docker compose"
+        return "docker", "docker compose fehlt"
+    podman = shutil.which("podman")
+    if podman:
+        version = subprocess.run(
+            [podman, "--version"], capture_output=True, text=True, check=False
+        )
+        return "podman", (version.stdout or "").strip()
+    return "", ""
+
+
+# -- Schritte ---------------------------------------------------------------
+def ensure_env(root: Path, reporter: Reporter) -> None:
+    """``.env`` anlegen bzw. einen fehlenden Zugangs-Token ergänzen."""
+    example = root / ".env.example"
+    target = root / ".env"
+    if not example.is_file():
+        reporter.fail(f".env.example fehlt in {root}")
+        return
+    token = secrets.token_urlsafe(32)
+
+    def fill(text: str) -> tuple[str, bool]:
+        lines = text.splitlines()
+        changed = False
+        for index, line in enumerate(lines):
+            if line.startswith("SMEMO_API_TOKEN=") and not line.split("=", 1)[1].strip():
+                lines[index] = f"SMEMO_API_TOKEN={token}"
+                changed = True
+                break
+        return "\n".join(lines) + "\n", changed
+
+    if target.is_file():
+        text, changed = fill(target.read_text(encoding="utf-8-sig"))
+        if not changed:
+            reporter.skip(".env ist vorhanden (Zugangs-Token gesetzt)")
+            return
+        if reporter.dry_run:
+            reporter.info("würde SMEMO_API_TOKEN in .env eintragen")
+            return
+        target.write_text(text, encoding="utf-8")
+        reporter.ok("SMEMO_API_TOKEN in vorhandener .env ergänzt")
+        return
+
+    text, _ = fill(example.read_text(encoding="utf-8-sig"))
+    if reporter.dry_run:
+        reporter.info(f"würde {target} mit zufälligem Zugangs-Token anlegen")
+        return
+    target.write_text(text, encoding="utf-8")
+    if os.name != "nt":
+        try:
+            target.chmod(0o600)
+        except OSError:
+            pass
+    reporter.ok(f".env angelegt (Zugangs-Token zufällig, Rechte 0600): {target}")
+
+
+def ensure_dirs(root: Path, reporter: Reporter) -> None:
+    """Daten- und Modellordner anlegen."""
+    created: list[str] = []
+    for name in DIRECTORIES:
+        path = root / name
+        if path.is_dir():
+            continue
+        if not reporter.dry_run:
+            path.mkdir(parents=True, exist_ok=True)
+        created.append(name)
+    if created:
+        reporter.ok("Ordner angelegt: " + ", ".join(created))
+    else:
+        reporter.skip("Ordner sind vorhanden (" + ", ".join(DIRECTORIES) + ")")
+
+
+def ensure_client(root: Path, reporter: Reporter, *, extras: str = CLIENT_EXTRAS) -> None:
+    """Aufnahme-Client in ``.venv-client`` installieren."""
+    source = root / "client"
+    if not (source / "pyproject.toml").is_file():
+        reporter.fail(f"Client-Quelle fehlt: {source}")
+        return
+    python = venv_python(root, CLIENT_VENV)
+    if not python.is_file():
+        reporter.info(f"lege {CLIENT_VENV} an (einmalig) …")
+        if run([sys.executable, "-m", "venv", str(root / CLIENT_VENV)], reporter) != 0:
+            reporter.fail(f"{CLIENT_VENV} konnte nicht angelegt werden")
+            return
+    if run([str(python), "-m", "pip", "install", "--upgrade", "--quiet", "pip"], reporter):
+        reporter.warn("pip konnte nicht aktualisiert werden – fahre fort")
+    spec = f"{source}[{extras}]" if extras else str(source)
+    code = run(
+        [
+            str(python),
+            "-m",
+            "pip",
+            "install",
+            "--upgrade",
+            "--disable-pip-version-check",
+            "-e",
+            spec,
+        ],
+        reporter,
+    )
+    if code != 0:
+        reporter.fail("Aufnahme-Client konnte nicht installiert werden")
+        return
+    reporter.ok(f"Aufnahme-Client bereit: {python}")
+
+
+def ensure_backend(root: Path, reporter: Reporter) -> None:
+    """Backend-Abhängigkeiten in ``.venv`` (nur für lokale Entwicklung)."""
+    requirements = root / "backend" / "requirements.txt"
+    if not requirements.is_file():
+        reporter.fail(f"backend/requirements.txt fehlt in {root}")
+        return
+    python = venv_python(root, BACKEND_VENV)
+    if not python.is_file():
+        reporter.info(f"lege {BACKEND_VENV} an (kann einige Minuten dauern) …")
+        if run([sys.executable, "-m", "venv", str(root / BACKEND_VENV)], reporter) != 0:
+            reporter.fail(f"{BACKEND_VENV} konnte nicht angelegt werden")
+            return
+    if run([str(python), "-m", "pip", "install", "--upgrade", "--quiet", "pip"], reporter):
+        reporter.warn("pip konnte nicht aktualisiert werden – fahre fort")
+    if run([str(python), "-m", "pip", "install", "-r", str(requirements)], reporter):
+        reporter.fail("Backend-Abhängigkeiten konnten nicht installiert werden")
+        return
+    reporter.ok(f"Backend-Umgebung bereit: {python}")
+
+
+def fetch_speaker_models(root: Path, reporter: Reporter) -> None:
+    """Sprecher-Modelle (Segmentierung + Embedding) laden."""
+    script = root / "scripts" / "fetch_models.py"
+    if not script.is_file():
+        reporter.fail(f"fetch_models.py fehlt: {script}")
+        return
+    reporter.info("Sprecher-Modelle (ca. 35 MB, kein Login nötig) …")
+    if run([sys.executable, str(script)], reporter, cwd=root):
+        reporter.fail("Sprecher-Modelle konnten nicht geladen werden")
+        return
+    reporter.ok("Sprecher-Modelle liegen in models/sherpa")
+
+
+def fetch_whisper(root: Path, reporter: Reporter) -> None:
+    """Whisper-Modell (faster-whisper small) laden."""
+    script = root / "scripts" / "fetch_whisper.py"
+    if not script.is_file():
+        reporter.fail(f"fetch_whisper.py fehlt: {script}")
+        return
+    reporter.info("Whisper small (ca. 500 MB, wird geprüft) …")
+    if run([sys.executable, str(script)], reporter, cwd=root):
+        reporter.fail("Whisper-Modell konnte nicht geladen werden")
+        return
+    reporter.ok("Whisper-Modell liegt in models/whisper/small")
+
+
+def build_images(root: Path, reporter: Reporter, runtime: str) -> None:
+    """Container-Image bauen (``docker compose build api`` bzw. podman)."""
+    if not runtime:
+        reporter.skip("keine Container-Laufzeit gefunden – Image wird nicht gebaut")
+        return
+    if runtime == "podman":
+        command = [
+            "podman",
+            "build",
+            "--format",
+            "docker",
+            "-t",
+            API_IMAGE,
+            "-f",
+            "backend/Dockerfile",
+            "backend",
+        ]
+    else:
+        command = ["docker", "compose", "build", "api"]
+    if run(command, reporter, cwd=root):
+        reporter.fail("Container-Image konnte nicht gebaut werden (Läuft der Daemon?)")
+        return
+    reporter.ok("Container-Image gebaut")
+
+
+def pull_llm(root: Path, reporter: Reporter, runtime: str) -> None:
+    """LLM-Modell in Ollama ziehen (mehrere GB)."""
+    if not runtime:
+        reporter.skip("keine Container-Laufzeit gefunden – LLM wird nicht geladen")
+        return
+    if runtime == "podman":
+        command = ["podman", "exec", "smemo-ollama", "ollama", "pull", LLM_MODEL]
+    else:
+        command = ["docker", "compose", "exec", "-T", "ollama", "ollama", "pull", LLM_MODEL]
+    if run(command, reporter, cwd=root):
+        reporter.fail(
+            f"{LLM_MODEL} nicht geladen – Container muss laufen "
+            "(docker compose up -d ollama)"
+        )
+        return
+    reporter.ok(f"{LLM_MODEL} liegt in Ollama")
+
+
+# -- Prüfung und Start -------------------------------------------------------
+def report_environment(root: Path, reporter: Reporter) -> bool:
+    """Voraussetzungen prüfen (Python, Tkinter, ffmpeg, Container, Dateien)."""
+    reporter.head(f"Prüfung: {root}")
+    healthy = True
+    info = probe_python(sys.executable)
+    version = info.get("version", "?")
+    meets = tuple(int(part) for part in version.split(".")) >= MIN_PYTHON if version != "?" else False
+    if meets:
+        reporter.ok(f"Python {version} ({sys.executable})")
+    else:
+        reporter.fail(f"Python {version} – benötigt werden {MIN_PYTHON[0]}.{MIN_PYTHON[1]}+")
+        healthy = False
+    if info.get("venv") == "ok":
+        reporter.ok("Modul venv vorhanden")
+    else:
+        reporter.fail("Modul venv fehlt (Linux: python3-venv installieren)")
+        healthy = False
+    tkinter = info.get("tkinter", "fehlt")
+    if tkinter == "ok":
+        reporter.ok("Tkinter vorhanden (Aufnahme-Fenster)")
+    else:
+        reporter.fail(
+            f"Tkinter fehlt ({tkinter}) – Linux: python3-tk / Fedora: python3-tkinter"
+        )
+        healthy = False
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg:
+        reporter.ok(f"ffmpeg: {ffmpeg}")
+    else:
+        reporter.warn("ffmpeg fehlt (nur nötig, wenn das Backend lokal statt im Container läuft)")
+    runtime, detail = detect_runtime()
+    if runtime:
+        reporter.ok(f"Container: {runtime} ({detail})")
+    else:
+        reporter.warn("weder docker noch podman gefunden – Backend läuft dann nur lokal")
+    for name, label in ((".env", "Zugangs-Token"), (".venv-client", "Aufnahme-Client")):
+        if (root / name).exists():
+            reporter.ok(f"{name} vorhanden")
+        else:
+            reporter.warn(f"{name} fehlt ({label}) – wird beim Ausführen angelegt")
+    if (root / "models" / "sherpa").is_dir() and any((root / "models" / "sherpa").glob("*/*.onnx")):
+        reporter.ok("Sprecher-Modelle vorhanden")
+    else:
+        reporter.warn("Sprecher-Modelle fehlen – Schritt models ausführen")
+    return healthy
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Smemo-Vorbereitung: .env, Ordner, Client-Umgebung und Modelle anlegen.",
+    )
+    parser.add_argument("--root", default=None, help="Projektordner (Standard: dieses Repo)")
+    parser.add_argument("--check", action="store_true", help="nur prüfen, nichts ändern")
+    parser.add_argument("--dry-run", action="store_true", help="nur zeigen, was passieren würde")
+    parser.add_argument(
+        "--skip",
+        default="",
+        help=f"Schritte überspringen (Komma): {', '.join(STEPS)}",
+    )
+    parser.add_argument("--with-backend", action="store_true", help=".venv mit Backend-Abhängigkeiten")
+    parser.add_argument("--with-docker", action="store_true", help="Container-Image bauen")
+    parser.add_argument("--with-llm", action="store_true", help=f"{LLM_MODEL} nach Ollama laden")
+    parser.add_argument("--client-extras", default=CLIENT_EXTRAS, help="Extras des Clients")
+    args = parser.parse_args(argv)
+
+    root = Path(args.root).expanduser().resolve() if args.root else repo_root()
+    reporter = Reporter(dry_run=args.dry_run)
+    skip = {name.strip() for name in args.skip.split(",") if name.strip()}
+    unknown = skip - set(STEPS)
+    if unknown:
+        parser.error(f"Unbekannte Schritte: {', '.join(sorted(unknown))}")
+    if args.check:
+        return 0 if report_environment(root, reporter) else 1
+
+    runtime, detail = detect_runtime()
+    reporter.head(f"Smemo vorbereiten: {root}")
+    if runtime:
+        reporter.info(f"Container-Laufzeit: {runtime} ({detail})")
+    if "env" not in skip:
+        ensure_env(root, reporter)
+    if "dirs" not in skip:
+        ensure_dirs(root, reporter)
+    if "client" not in skip:
+        ensure_client(root, reporter, extras=args.client_extras)
+    if "models" not in skip:
+        fetch_speaker_models(root, reporter)
+    if "whisper" not in skip:
+        fetch_whisper(root, reporter)
+    if args.with_backend and "backend" not in skip:
+        ensure_backend(root, reporter)
+    if args.with_docker and "docker" not in skip:
+        build_images(root, reporter, runtime)
+    if args.with_llm and "llm" not in skip:
+        pull_llm(root, reporter, runtime)
+
+    reporter.head("Ergebnis")
+    if reporter.failures:
+        for message in reporter.failures:
+            reporter.fail(message)
+        reporter.info("Einzelne Schritte lassen sich wiederholen: --skip …")
+        return 1
+    reporter.ok(
+        "Alles vorbereitet"
+        + (" (Trockenlauf – nichts geändert)" if reporter.dry_run else "")
+    )
+    reporter.info("Backend starten: ./smemo.sh   (oder docker compose up -d / ./scripts/podman.sh start)")
+    if os.name == "nt":
+        reporter.info("Aufnahme-Fenster: .venv-client\\Scripts\\python.exe -m smemo_client gui")
+    else:
+        reporter.info("Aufnahme-Fenster: .venv-client/bin/python -m smemo_client gui")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

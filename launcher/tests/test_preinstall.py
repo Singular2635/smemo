@@ -1,0 +1,178 @@
+"""Tests für die Vorinstallation (``scripts/preinstall.py``).
+
+Der Systemteil (apt/dnf/winget) lässt sich nicht testen – der projektlokale Teil
+schon: ``.env``, Ordner, Client-Umgebung und das Laden der Sprecher-Modelle.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = REPO_ROOT / "scripts" / "preinstall.py"
+
+EXAMPLE = """\
+# Testdatei
+SMEMO_HOST=127.0.0.1
+SMEMO_API_TOKEN=
+SMEMO_PORT=8080
+"""
+
+
+def load_module():
+    spec = importlib.util.spec_from_file_location("smemo_preinstall", SCRIPT)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+preinstall = load_module()
+
+
+@pytest.fixture()
+def project(tmp_path: Path) -> Path:
+    """Minimaler Projektordner."""
+    (tmp_path / ".env.example").write_text(EXAMPLE, encoding="utf-8")
+    (tmp_path / "client").mkdir()
+    (tmp_path / "client" / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+    (tmp_path / "backend").mkdir()
+    (tmp_path / "backend" / "requirements.txt").write_text("", encoding="utf-8")
+    for name in ("fetch_models.py", "fetch_whisper.py"):
+        (tmp_path / "scripts").mkdir(exist_ok=True)
+        (tmp_path / "scripts" / name).write_text("", encoding="utf-8")
+    return tmp_path
+
+
+def test_env_is_created_with_random_token(project: Path) -> None:
+    reporter = preinstall.Reporter()
+    preinstall.ensure_env(project, reporter)
+    text = (project / ".env").read_text(encoding="utf-8")
+    token = [line for line in text.splitlines() if line.startswith("SMEMO_API_TOKEN=")][0]
+    value = token.split("=", 1)[1].strip()
+    assert len(value) >= 20
+    if os.name != "nt":
+        assert (project / ".env").stat().st_mode & 0o777 == 0o600
+    assert not reporter.failures
+
+
+def test_env_is_not_overwritten_on_second_run(project: Path) -> None:
+    preinstall.ensure_env(project, preinstall.Reporter())
+    first = (project / ".env").read_text(encoding="utf-8")
+    preinstall.ensure_env(project, preinstall.Reporter())
+    assert (project / ".env").read_text(encoding="utf-8") == first
+
+
+def test_env_fills_missing_token_in_existing_file(project: Path) -> None:
+    (project / ".env").write_text("SMEMO_API_TOKEN=\nSMEMO_PORT=9000\n", encoding="utf-8")
+    reporter = preinstall.Reporter()
+    preinstall.ensure_env(project, reporter)
+    text = (project / ".env").read_text(encoding="utf-8")
+    assert "SMEMO_PORT=9000" in text  # Rest bleibt erhalten
+    assert "SMEMO_API_TOKEN=\n" not in text
+    assert not reporter.failures
+
+
+def test_directories_are_created(project: Path) -> None:
+    reporter = preinstall.Reporter()
+    preinstall.ensure_dirs(project, reporter)
+    for name in preinstall.DIRECTORIES:
+        assert (project / name).is_dir(), name
+
+
+def test_dry_run_changes_nothing(project: Path) -> None:
+    reporter = preinstall.Reporter(dry_run=True)
+    preinstall.ensure_env(project, reporter)
+    preinstall.ensure_dirs(project, reporter)
+    assert not (project / ".env").exists()
+    assert not (project / "data").exists()
+
+
+def test_client_install_uses_venv_and_extras(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    commands: list[list[str]] = []
+    monkeypatch.setattr(
+        preinstall, "run", lambda command, reporter, cwd=None: commands.append(list(command)) or 0
+    )
+    reporter = preinstall.Reporter()
+    preinstall.ensure_client(project, reporter)
+    assert not reporter.failures
+    joined = [" ".join(command) for command in commands]
+    assert any("-m venv" in text and ".venv-client" in text for text in joined)
+    assert any(f"client[mic,apps]" in text and "-e" in text for text in joined)
+
+
+def test_speaker_models_and_whisper_are_fetched(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``fetch-model`` muss aus der Vorinstallation heraus laufen."""
+    commands: list[list[str]] = []
+    monkeypatch.setattr(
+        preinstall, "run", lambda command, reporter, cwd=None: commands.append(list(command)) or 0
+    )
+    reporter = preinstall.Reporter()
+    preinstall.fetch_speaker_models(project, reporter)
+    preinstall.fetch_whisper(project, reporter)
+    assert not reporter.failures
+    assert any("fetch_models.py" in command[-1] for command in commands)
+    assert any("fetch_whisper.py" in command[-1] for command in commands)
+
+
+def test_missing_fetch_script_is_reported(project: Path) -> None:
+    (project / "scripts" / "fetch_models.py").unlink()
+    reporter = preinstall.Reporter()
+    preinstall.fetch_speaker_models(project, reporter)
+    assert reporter.failures
+
+
+def test_main_runs_env_and_dirs_only(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(preinstall, "run", lambda command, reporter, cwd=None: 0)
+    monkeypatch.setattr(preinstall, "detect_runtime", lambda: ("", ""))
+    code = preinstall.main(
+        ["--root", str(project), "--skip", "client,models,whisper"]
+    )
+    assert code == 0
+    assert (project / ".env").is_file()
+    assert (project / "data").is_dir()
+
+
+def test_unknown_skip_step_is_rejected(project: Path) -> None:
+    with pytest.raises(SystemExit):
+        preinstall.main(["--root", str(project), "--skip", "quatsch"])
+
+
+def test_detect_runtime_without_container(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(preinstall.shutil, "which", lambda name: None)
+    assert preinstall.detect_runtime() == ("", "")
+
+
+def test_venv_python_paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(preinstall.os, "name", "nt")
+    assert preinstall.venv_python(tmp_path, ".venv-client").name == "python.exe"
+    monkeypatch.setattr(preinstall.os, "name", "posix")
+    assert preinstall.venv_python(tmp_path, ".venv-client").parent.name == "bin"
+
+
+def test_linux_wrapper_installs_system_packages() -> None:
+    wrapper = REPO_ROOT / "scripts" / "pre-install.sh"
+    assert wrapper.is_file()
+    raw = wrapper.read_bytes()
+    assert raw.startswith(b"#!/usr/bin/env bash")
+    assert b"\r\n" not in raw  # CRLF bricht bash ("syntax error near $'\\r'")
+    assert not raw.startswith(b"\xef\xbb\xbf")  # BOM zerstört den Shebang
+    text = raw.decode("utf-8")
+    for needle in ("python3-venv", "python3-tk", "ffmpeg", "docker", "preinstall.py"):
+        assert needle in text, needle
+
+
+def test_windows_wrapper_uses_winget_and_core() -> None:
+    wrapper = REPO_ROOT / "scripts" / "pre-install.ps1"
+    assert wrapper.is_file()
+    raw = wrapper.read_bytes()
+    assert raw.startswith(b"\xef\xbb\xbf")  # PowerShell 5.1 liest sonst ANSI
+    text = raw.decode("utf-8-sig")
+    for needle in ("winget", "Python.Python.3.12", "Docker.DockerDesktop", "preinstall.py"):
+        assert needle in text, needle

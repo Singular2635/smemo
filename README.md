@@ -41,6 +41,7 @@ mit `.pyw` verknüpft ist. Alle Start-/Aufnahmeskripte liegen sortiert in `scrip
 smemo.pyw             Launcher-Fenster – eine Datei, Doppelklick (Win/Linux/macOS)
 smemo.cmd / smemo.sh  Fallback-Wrapper (Python nicht gefunden / Terminal)
 scripts/start.cmd|ps1 Ein-Klick-Start (Docker, .env, Modelle, Browser, -Record/-Gui)
+scripts/pre-install.sh|ps1 Vorinstallation: Docker/Tkinter/ffmpeg + .env, Client, Modelle
 scripts/record.cmd|ps1 Aufnahme mit einem Klick (startet Backend + Client selbst)
 scripts/gui.cmd|ps1   Aufnahme-Fenster: Quellen wählen, Pegel, Start/Pause/Stopp
 scripts/              weitere Helfer (fetch_models.py, show-token.ps1, smoke_test.py …)
@@ -282,6 +283,43 @@ Zahl automatisch.
 Automatisch beim Anmelden starten (optional, bewusst nicht voreingestellt):
 Verknüpfung von `scripts\record.cmd` in `shell:startup` legen – Smemo nimmt dann nach jedem
 Login auf, bis du das Fenster schließt.
+
+### Frische Installation (ein Skript)
+
+**Linux/macOS** – installiert Docker, Tkinter, ffmpeg und richtet danach alles ein:
+
+```bash
+./scripts/pre-install.sh              # Systempakete + Projekt (.env, Client, Modelle)
+./scripts/pre-install.sh --check      # nur prüfen (ändert nichts)
+./scripts/pre-install.sh --dry-run    # zeigen, was passieren würde
+./scripts/pre-install.sh --runtime podman
+./scripts/pre-install.sh --skip-system --skip whisper
+```
+
+**Windows** – dasselbe über winget (Python 3.12 inkl. Tkinter, ffmpeg, Docker Desktop):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\pre-install.ps1
+powershell -ExecutionPolicy Bypass -File scripts\pre-install.ps1 -CheckOnly
+powershell -ExecutionPolicy Bypass -File scripts\pre-install.ps1 -SkipSystem -Skip "whisper"
+```
+
+Beide rufen denselben Kern auf (`scripts/preinstall.py`, läuft überall mit Python 3.10+):
+
+| Schritt | Ergebnis |
+|---|---|
+| `env` | `.env` aus `.env.example`, **Zugangs-Token wird zufällig erzeugt** (Rechte 0600); fehlt der Token in einer vorhandenen `.env`, wird er ergänzt |
+| `dirs` | `data/`, `models/sherpa`, `models/whisper`, `models/hf` |
+| `client` | `.venv-client` + Aufnahme-Client (`pip install -e client[mic,apps]`) |
+| `models` | **Sprecher-Modelle** über `scripts/fetch_models.py` (~35 MB) |
+| `whisper` | Whisper-Modell über `scripts/fetch_whisper.py` (~500 MB, geprüft) |
+| `backend` | `.venv` + `backend/requirements.txt` – nur mit `--with-backend` |
+| `docker` | Image bauen (`docker compose build api`) – nur mit `--with-docker` |
+| `llm` | `llama3.1:8b` nach Ollama – nur mit `--with-llm` (mehrere GB) |
+
+Einzeln wiederholbar: `python3 scripts/preinstall.py --skip models` usw.
+Nach der Docker-Installation einmal **neu anmelden** (Gruppe `docker`) oder
+`sudo docker …` verwenden.
 
 ### Manuell (Schritt für Schritt)
 
