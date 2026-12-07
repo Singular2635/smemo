@@ -227,7 +227,7 @@ def test_health_and_pages(client) -> None:
     assert health.status_code == 200
     assert health.json()["status"] == "ok"
 
-    for path in ("/", "/capture", "/settings", "/login"):
+    for path in ("/", "/settings", "/login"):
         response = client.get(path)
         assert response.status_code == 200, path
         assert "text/html" in response.headers["content-type"]

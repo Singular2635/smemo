@@ -46,11 +46,6 @@ async def index(request: Request) -> HTMLResponse:
     return _render(request, "index.html", "index")
 
 
-@router.get("/capture", response_class=HTMLResponse)
-async def capture_page(request: Request) -> HTMLResponse:
-    return _render(request, "capture.html", "capture")
-
-
 @router.get("/settings", response_class=HTMLResponse)
 async def settings_page(request: Request) -> HTMLResponse:
     return _render(request, "settings.html", "settings")
