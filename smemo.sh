@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Smemo-Launcher (Backend, Frontend, Aufnahme, Einrichtung) für Linux/macOS.
+# Doppelklick: smemo.pyw (einmalig `chmod +x smemo.pyw`).
 set -e
 cd "$(dirname "$0")"
 
@@ -12,4 +13,4 @@ else
   exit 1
 fi
 
-exec "$PYTHON" smemo.py "$@"
+exec "$PYTHON" smemo.pyw "$@"

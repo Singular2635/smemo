@@ -1,6 +1,7 @@
 @echo off
-rem Doppelklick: Smemo-Launcher (Backend, Frontend, Aufnahme, Einrichtung).
-rem Ohne Konsolenfenster (pythonw); Fehler landen in launcher-error.log.
+rem Doppelklick-Fallback: Smemo-Launcher (Backend, Frontend, Aufnahme, Einrichtung).
+rem Die eigentliche Doppelklick-Datei ist smemo.pyw (ohne Konsolenfenster).
+rem Dieser Wrapper hilft nur, wenn Python nicht mit .pyw verknuepft ist.
 rem Mit SMEMO_LAUNCHER_CONSOLE=1 oder --check bleibt die Konsole sichtbar.
 setlocal
 cd /d "%~dp0"
@@ -16,6 +17,7 @@ if not defined PY (
 if not defined PY (
   echo Python 3.10+ wurde nicht gefunden.
   echo Bitte installieren: https://www.python.org/downloads/
+  echo Danach genuegt ein Doppelklick auf smemo.pyw.
   pause
   exit /b 1
 )
@@ -25,11 +27,11 @@ if /I not "%SMEMO_LAUNCHER_CONSOLE%"=="1" (
   where pythonw >nul 2>nul && set "PYW=pythonw"
 )
 if defined PYW (
-  start "" %PYW% "%~dp0smemo.py" %*
+  start "" %PYW% "%~dp0smemo.pyw" %*
   exit /b 0
 )
 
-%PY% "%~dp0smemo.py" %*
+%PY% "%~dp0smemo.pyw" %*
 set "EXITCODE=%ERRORLEVEL%"
 echo.
 if not "%EXITCODE%"=="0" (

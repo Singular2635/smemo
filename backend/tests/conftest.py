@@ -66,6 +66,8 @@ def settings(tmp_path: Path) -> Settings:
         # Altbetrieb (Shared-Token) für die bestehende Suite; die
         # Mehrbenutzer-Tests bringen ihre eigenen Fixtures mit.
         multi_user=False,
+        # Ohne Pre-Secret nur mit ausdrücklicher Freigabe (Tests).
+        allow_insecure=True,
     )
 
 

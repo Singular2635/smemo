@@ -1,4 +1,8 @@
-"""DB-Repository: alle SQL-Zugriffe an einer Stelle (sync, im Threadpool genutzt)."""
+"""DB-Repository: alle SQL-Zugriffe an einer Stelle (sync, im Threadpool genutzt).
+
+Inhaltliche Textspalten werden über ``db.codec`` versiegelt (AES-256-GCM,
+Stufe 3): Schreiben versiegelt, Lesen entsiegelt – Aufrufer sehen Klartext.
+"""
 
 from __future__ import annotations
 
@@ -6,7 +10,35 @@ import uuid
 from typing import Any
 
 from .db import Database
+from .db_crypto import sealed_columns
 from .utils import utcnow_iso
+
+
+def _seal(db: Database, table: str, column: str, value: Any) -> Any:
+    return db.codec.seal(table, column, value)
+
+
+def _seal_fields(db: Database, table: str, fields: dict[str, Any]) -> dict[str, Any]:
+    sealed = sealed_columns(table)
+    return {
+        key: _seal(db, table, key, value) if key in sealed else value
+        for key, value in fields.items()
+    }
+
+
+def _open_row(db: Database, table: str, row: dict[str, Any] | None) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    for column in sealed_columns(table):
+        if column in row:
+            row[column] = db.codec.open(table, column, row[column])
+    return row
+
+
+def _open_rows(db: Database, table: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    for row in rows:
+        _open_row(db, table, row)
+    return rows
 
 SESSION_FIELDS = {
     "title",
@@ -59,7 +91,7 @@ def create_session(
         """,
         (
             identifier,
-            title,
+            _seal(db, "sessions", "title", title),
             status,
             language,
             source,
@@ -76,12 +108,13 @@ def create_session(
 
 
 def get_session(db: Database, session_id: str) -> dict[str, Any] | None:
-    return db.query_one("SELECT * FROM sessions WHERE id = ?", (session_id,))
+    return _open_row(db, "sessions", db.query_one("SELECT * FROM sessions WHERE id = ?", (session_id,)))
 
 
 SESSION_SORT_COLUMNS = {
     "created_at": "s.created_at",
-    "title": "lower(s.title)",
+    # Titel sind versiegelt (Stufe 3) – Sortierung nach Titel läuft entschlüsselt
+    # im Router (routes_sessions.list_sessions), nicht in SQL.
     "duration": "s.duration_ms",
     "status": "s.status",
     "user": "lower(COALESCE(u.username, ''))",
@@ -100,10 +133,14 @@ def list_sessions(
     sort: str = "created_at",
     direction: str = "desc",
 ) -> list[dict[str, Any]]:
-    """Sessions auflisten – mit Titel-Suche, Datumsbereich, Benutzer und Sortierung.
+    """Sessions auflisten – mit Datumsbereich, Benutzer und Sortierung.
 
     ``user_id`` erzwingt die Mandantentrennung (Benutzer sieht nur eigene),
     ``owner`` filtert zusätzlich nach Benutzername (Admin-Ansicht).
+
+    ``search`` wird hier **nicht** ausgewertet: Titel sind versiegelt und lassen
+    sich nicht per SQL durchsuchen. Der Router filtert die bereits autorisierten
+    (eigenen) Zeilen nach dem Entschlüsseln.
     """
     clauses: list[str] = []
     params: list[Any] = []
@@ -114,10 +151,6 @@ def list_sessions(
     if owner_name:
         clauses.append("lower(u.username) = lower(?)")
         params.append(owner_name)
-    needle = (search or "").strip()
-    if needle:
-        clauses.append("lower(s.title) LIKE ?")
-        params.append(f"%{needle.lower()}%")
     date_from = (created_from or "").strip()[:10]
     if date_from:
         clauses.append("s.created_at >= ?")
@@ -130,7 +163,7 @@ def list_sessions(
     order_dir = "ASC" if str(direction).lower() == "asc" else "DESC"
     where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
     params.append(max(1, min(int(limit), 1000)))
-    return db.query(
+    rows = db.query(
         f"""
         SELECT s.*, u.username AS owner_name,
                (SELECT COUNT(*) FROM segments g WHERE g.session_id = s.id AND g.is_partial = 0) AS segment_count,
@@ -143,12 +176,14 @@ def list_sessions(
         """,
         tuple(params),
     )
+    return _open_rows(db, "sessions", rows)
 
 
 def update_session(db: Database, session_id: str, **fields: Any) -> None:
     updates = {key: value for key, value in fields.items() if key in SESSION_FIELDS}
     if not updates:
         return
+    updates = _seal_fields(db, "sessions", updates)
     updates["updated_at"] = utcnow_iso()
     assignments = ", ".join(f"{key} = ?" for key in updates)
     db.execute(
@@ -241,9 +276,9 @@ def insert_segments(db: Database, session_id: str, rows: list[dict[str, Any]]) -
                 row["track_id"],
                 int(row["start_ms"]),
                 int(row["end_ms"]),
-                row["text"],
+                _seal(db, "segments", "text", row["text"]),
                 row.get("speaker_key", ""),
-                row.get("speaker_label", ""),
+                _seal(db, "segments", "speaker_label", row.get("speaker_label", "")),
                 int(bool(row.get("is_partial", False))),
             )
             for row in rows
@@ -258,13 +293,32 @@ def list_segments(
     include_partial: bool = False,
 ) -> list[dict[str, Any]]:
     condition = "" if include_partial else " AND is_partial = 0"
-    return db.query(
+    rows = db.query(
         f"SELECT * FROM segments WHERE session_id = ?{condition} ORDER BY start_ms, end_ms",
         (session_id,),
     )
+    return _open_rows(db, "segments", rows)
 
 
 # --- Sprecher-Cluster -------------------------------------------------------
+def set_segment_labels(
+    db: Database, session_id: str, speaker_key: str, label: str
+) -> None:
+    """Setzt ``speaker_label`` für alle Segmente eines Sprechers (versiegelt).
+
+    Ein einzelnes ``UPDATE … WHERE speaker_key = ?`` ist nicht möglich, weil jeder
+    Wert seinen eigenen Nonce bekommt – daher je Zeile ein Update mit demselben
+    versiegelten Envelope.
+    """
+    sealed = _seal(db, "segments", "speaker_label", label)
+    rows = db.query(
+        "SELECT id FROM segments WHERE session_id = ? AND speaker_key = ?",
+        (session_id, speaker_key),
+    )
+    for row in rows:
+        db.execute("UPDATE segments SET speaker_label = ? WHERE id = ?", (sealed, row["id"]))
+
+
 def upsert_cluster(
     db: Database,
     *,
@@ -289,7 +343,14 @@ def upsert_cluster(
                    segment_count = ?, duration_ms = ?
              WHERE id = ?
             """,
-            (label, profile_id, embedding_path, segment_count, duration_ms, existing["id"]),
+            (
+                _seal(db, "speaker_clusters", "label", label),
+                profile_id,
+                embedding_path,
+                segment_count,
+                duration_ms,
+                existing["id"],
+            ),
         )
         return str(existing["id"])
     identifier = new_id()
@@ -304,7 +365,7 @@ def upsert_cluster(
             session_id,
             track_id,
             cluster_key,
-            label,
+            _seal(db, "speaker_clusters", "label", label),
             profile_id,
             embedding_path,
             segment_count,
@@ -315,14 +376,19 @@ def upsert_cluster(
 
 
 def list_clusters(db: Database, session_id: str) -> list[dict[str, Any]]:
-    return db.query(
+    rows = db.query(
         "SELECT * FROM speaker_clusters WHERE session_id = ? ORDER BY track_id, cluster_key",
         (session_id,),
     )
+    return _open_rows(db, "speaker_clusters", rows)
 
 
 def get_cluster(db: Database, cluster_id: str) -> dict[str, Any] | None:
-    return db.query_one("SELECT * FROM speaker_clusters WHERE id = ?", (cluster_id,))
+    return _open_row(
+        db,
+        "speaker_clusters",
+        db.query_one("SELECT * FROM speaker_clusters WHERE id = ?", (cluster_id,)),
+    )
 
 
 def update_cluster(
@@ -344,11 +410,15 @@ def update_cluster(
     new_profile = cluster["profile_id"] if profile_id is None else profile_id
     db.execute(
         "UPDATE speaker_clusters SET label = ?, profile_id = ? WHERE session_id = ? AND cluster_key = ?",
-        (new_label, new_profile, cluster["session_id"], cluster["cluster_key"]),
+        (
+            _seal(db, "speaker_clusters", "label", new_label),
+            new_profile,
+            cluster["session_id"],
+            cluster["cluster_key"],
+        ),
     )
-    db.execute(
-        "UPDATE segments SET speaker_label = ? WHERE session_id = ? AND speaker_key = ?",
-        (new_label, cluster["session_id"], cluster["cluster_key"]),
+    set_segment_labels(
+        db, str(cluster["session_id"]), str(cluster["cluster_key"]), str(new_label)
     )
 
 
@@ -366,10 +436,10 @@ def merge_clusters(
     target_label: str,
 ) -> None:
     """Führt zwei Personen zusammen: Segmente umhängen, Quell-Cluster löschen."""
+    set_segment_labels(db, session_id, source_key, target_label)
     db.execute(
-        "UPDATE segments SET speaker_key = ?, speaker_label = ? "
-        "WHERE session_id = ? AND speaker_key = ?",
-        (target_key, target_label, session_id, source_key),
+        "UPDATE segments SET speaker_key = ? WHERE session_id = ? AND speaker_key = ?",
+        (target_key, session_id, source_key),
     )
     db.execute(
         "DELETE FROM speaker_clusters WHERE session_id = ? AND cluster_key = ?",
@@ -390,7 +460,9 @@ def merge_clusters(
 
 # --- Segmente: Sprecher pro Abschnitt korrigieren ---------------------------
 def get_segment(db: Database, segment_id: int) -> dict[str, Any] | None:
-    return db.query_one("SELECT * FROM segments WHERE id = ?", (segment_id,))
+    return _open_row(
+        db, "segments", db.query_one("SELECT * FROM segments WHERE id = ?", (segment_id,))
+    )
 
 
 def update_segment_speaker(
@@ -406,7 +478,7 @@ def update_segment_speaker(
         return False
     db.execute(
         "UPDATE segments SET speaker_key = ?, speaker_label = ? WHERE id = ?",
-        (speaker_key, speaker_label, segment_id),
+        (speaker_key, _seal(db, "segments", "speaker_label", speaker_label), segment_id),
     )
     db.execute(
         "UPDATE speaker_clusters SET segment_count = ("
@@ -433,36 +505,49 @@ def add_profile(
         INSERT INTO voice_profiles (id, user_id, name, embedding_path, sample_seconds, created_at)
         VALUES (?, ?, ?, ?, ?, ?)
         """,
-        (identifier, user_id, name, embedding_path, float(sample_seconds), utcnow_iso()),
+        (
+            identifier,
+            user_id,
+            _seal(db, "voice_profiles", "name", name),
+            embedding_path,
+            float(sample_seconds),
+            utcnow_iso(),
+        ),
     )
-    return db.query_one("SELECT * FROM voice_profiles WHERE id = ?", (identifier,)) or {}
+    return get_profile(db, identifier) or {}
 
 
 def list_profiles(db: Database, *, user_id: str | None = None) -> list[dict[str, Any]]:
     if user_id is None:
-        return db.query("SELECT * FROM voice_profiles ORDER BY created_at DESC")
-    return db.query(
-        "SELECT * FROM voice_profiles WHERE user_id = ? ORDER BY created_at DESC", (user_id,)
-    )
+        rows = db.query("SELECT * FROM voice_profiles ORDER BY created_at DESC")
+    else:
+        rows = db.query(
+            "SELECT * FROM voice_profiles WHERE user_id = ? ORDER BY created_at DESC",
+            (user_id,),
+        )
+    return _open_rows(db, "voice_profiles", rows)
 
 
 def get_profile(db: Database, profile_id: str) -> dict[str, Any] | None:
-    return db.query_one("SELECT * FROM voice_profiles WHERE id = ?", (profile_id,))
+    return _open_row(
+        db,
+        "voice_profiles",
+        db.query_one("SELECT * FROM voice_profiles WHERE id = ?", (profile_id,)),
+    )
 
 
 def find_profile_by_name(
     db: Database, name: str, *, user_id: str | None = None
 ) -> dict[str, Any] | None:
-    if user_id is None:
-        return db.query_one(
-            "SELECT * FROM voice_profiles WHERE lower(name) = lower(?) ORDER BY created_at LIMIT 1",
-            (name.strip(),),
-        )
-    return db.query_one(
-        "SELECT * FROM voice_profiles WHERE lower(name) = lower(?) AND user_id = ? "
-        "ORDER BY created_at LIMIT 1",
-        (name.strip(), user_id),
-    )
+    """Profil nach Namen suchen (Namen sind versiegelt – Vergleich in Python)."""
+    needle = (name or "").strip().lower()
+    if not needle:
+        return None
+    candidates = list_profiles(db, user_id=user_id)
+    for row in sorted(candidates, key=lambda item: str(item.get("created_at") or "")):
+        if str(row.get("name") or "").strip().lower() == needle:
+            return row
+    return None
 
 
 def update_profile_embedding(
@@ -513,14 +598,17 @@ def create_analysis(
 
 
 def get_analysis(db: Database, analysis_id: str) -> dict[str, Any] | None:
-    return db.query_one("SELECT * FROM analyses WHERE id = ?", (analysis_id,))
+    return _open_row(
+        db, "analyses", db.query_one("SELECT * FROM analyses WHERE id = ?", (analysis_id,))
+    )
 
 
 def list_analyses(db: Database, session_id: str) -> list[dict[str, Any]]:
-    return db.query(
+    rows = db.query(
         "SELECT * FROM analyses WHERE session_id = ? ORDER BY created_at",
         (session_id,),
     )
+    return _open_rows(db, "analyses", rows)
 
 
 def finish_analysis(
@@ -534,7 +622,13 @@ def finish_analysis(
 ) -> None:
     db.execute(
         "UPDATE analyses SET status = ?, content = ?, error = ?, duration_ms = ? WHERE id = ?",
-        (status, content, error, int(duration_ms), analysis_id),
+        (
+            status,
+            _seal(db, "analyses", "content", content),
+            error,
+            int(duration_ms),
+            analysis_id,
+        ),
     )
 
 
@@ -546,15 +640,21 @@ def delete_analysis(db: Database, analysis_id: str) -> None:
 def add_event(db: Database, session_id: str, message: str, level: str = "info") -> None:
     db.execute(
         "INSERT INTO events (session_id, level, message, created_at) VALUES (?, ?, ?, ?)",
-        (session_id, level, message[:2000], utcnow_iso()),
+        (
+            session_id,
+            level,
+            _seal(db, "events", "message", message[:2000]),
+            utcnow_iso(),
+        ),
     )
 
 
 def list_events(db: Database, session_id: str, limit: int = 100) -> list[dict[str, Any]]:
-    return db.query(
+    rows = db.query(
         "SELECT * FROM events WHERE session_id = ? ORDER BY id DESC LIMIT ?",
         (session_id, limit),
     )
+    return _open_rows(db, "events", rows)
 
 
 # --- Benutzerdefinierte Prompt-Templates ------------------------------------
@@ -582,12 +682,22 @@ def create_custom_prompt(
             model = excluded.model,
             categories = excluded.categories
         """,
-        (key, title, description, body, provider, model, categories, utcnow_iso()),
+        (
+            key,
+            _seal(db, "custom_prompts", "title", title),
+            _seal(db, "custom_prompts", "description", description),
+            _seal(db, "custom_prompts", "body", body),
+            provider,
+            model,
+            categories,
+            utcnow_iso(),
+        ),
     )
 
 
 def list_custom_prompts(db: Database) -> list[dict[str, Any]]:
-    return db.query("SELECT * FROM custom_prompts ORDER BY key")
+    rows = db.query("SELECT * FROM custom_prompts ORDER BY key")
+    return _open_rows(db, "custom_prompts", rows)
 
 
 def delete_custom_prompt(db: Database, key: str) -> None:

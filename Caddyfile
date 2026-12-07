@@ -1,0 +1,36 @@
+# Smemo – TLS-Terminierung für den LAN-Betrieb.
+#
+# Das Zertifikat wird vom Setup-Assistenten erzeugt (backend/app/certificates.py)
+# und liegt unter ./certs (Root-CA + Server-Zertifikat + PFX-Export).
+# Alternativ lässt sich Caddy eine eigene CA ausstellen: `tls internal`.
+#
+# Root-CA exportieren (für Windows/Linux/macOS/Android/iOS):
+#   certs/smemo-ca.crt   (PEM)      certs/smemo-ca.cer   (DER)
+#   certs/smemo-server.pfx (PKCS#12, Passwort aus dem Setup)
+#   Anleitung: certs/INSTALL.txt
+{
+	# Kein HTTP-Port nötig: 80 wird nicht veröffentlicht.
+	auto_https disable_redirects
+	# Keine Admin-API nach außen.
+	admin off
+}
+
+https://{$SMEMO_PUBLIC_HOST:smemo.lan}:443, https://localhost:443, https://127.0.0.1:443 {
+	tls /certs/server.crt /certs/server.key
+
+	encode zstd gzip
+
+	reverse_proxy api:8080 {
+		header_up X-Forwarded-Proto https
+		header_up X-Forwarded-Host {host}
+	}
+
+	header {
+		-Server
+	}
+
+	log {
+		output stdout
+		format console
+	}
+}

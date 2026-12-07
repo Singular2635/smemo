@@ -7,7 +7,7 @@ import sys
 import threading
 import tkinter as tk
 from collections.abc import Callable
-from tkinter import ttk
+from tkinter import messagebox, ttk
 from typing import Any
 
 from . import __version__
@@ -16,6 +16,7 @@ from .paths import platform_label
 from .settings import read_raw
 from .settings_dialog import SettingsDialog
 from .theme import configure_theme
+from .wizard_dialog import SetupWizardDialog
 
 POLL_MS = 120
 STATUS_MS = 8000
@@ -274,6 +275,14 @@ class LauncherApp:
         self._button(header, "refresh", "Aktualisieren", self._refresh_status, side="right")
         self._button(
             header,
+            "wizard",
+            "Setup-Assistent",
+            self._cmd_open_wizard,
+            side="right",
+            padx=(8, 0),
+        )
+        self._button(
+            header,
             "settings",
             "Einstellungen",
             self._cmd_open_settings,
@@ -492,6 +501,30 @@ class LauncherApp:
             parent=self.root,
         ):
             self._run("Backend neu starten", self.actions.restart_backend)
+
+    def _cmd_open_wizard(self) -> None:
+        """Setup-Assistent: Voraussetzungen, LAN/TLS und Zertifikate."""
+        dialog = SetupWizardDialog(
+            self.root,
+            colors=self.colors,
+            actions=self.actions,
+            run_action=lambda label, func: self._run(label, func),
+            on_saved=self._on_wizard_saved,
+        )
+        self.root.wait_window(dialog)
+
+    def _on_wizard_saved(self, result: Any) -> None:
+        """Rückmeldung des Assistenten ins Protokoll schreiben."""
+        for message in getattr(result, "messages", []) or []:
+            self._log("  " + str(message))
+        instructions = getattr(result, "instructions_path", None)
+        if instructions:
+            self._log(f"Anleitung zur CA-Installation: {instructions}")
+        self._set_state("Einrichtung gespeichert – Backend neu starten", self.colors["ok"])
+        try:
+            self.actions.refresh()
+        except Exception:  # noqa: BLE001 - Anzeige darf nicht scheitern
+            pass
 
     def _cmd_install(self) -> None:
         rebuild = bool(self.rebuild_var.get())

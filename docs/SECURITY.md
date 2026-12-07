@@ -11,9 +11,36 @@ Telemetrie und keine externen API-Aufrufe zur Laufzeit.
 | Container-intern | `0.0.0.0` **nur** innerhalb des Compose-Netzes; nach außen begrenzt das Port-Mapping auf Loopback |
 | CORS | nicht aktiviert (keine `Access-Control-Allow-*`-Header) – Browser-Zugriff nur same-origin |
 | API-Docs | standardmäßig aus (`SMEMO_ENABLE_DOCS=false`) |
-| Remote-Zugriff | nur durch bewusstes Ändern der Bindings; dann zusätzlich Token setzen |
+| Remote-Zugriff | nur über den **TLS-Proxy** (`caddy`, `SMEMO_LAN_BIND=0.0.0.0` + Zertifikat). Die API selbst bleibt auf Loopback gebunden. |
+| Host-Prüfung | `TrustedHostMiddleware` erlaubt nur Loopback und `SMEMO_PUBLIC_ORIGIN`/`SMEMO_ALLOWED_HOSTS` |
+| Cross-Origin | schreibende Requests mit fremdem `Origin` werden mit `403` abgelehnt (CORS bleibt aus) |
+
+### 1a. LAN-Betrieb mit TLS
+
+1. Launcher → **Setup-Assistent** → „LAN mit TLS“ wählen, Hostname (z. B. `smemo.lan`),
+   optional IP-Adressen, Port (Standard `8443`).
+2. Der Assistent schreibt `SMEMO_LAN_BIND=0.0.0.0`, `SMEMO_PUBLIC_ORIGIN`,
+   `SMEMO_ALLOWED_HOSTS`, `SMEMO_COOKIE_SECURE=always` und `SMEMO_HSTS_SECONDS` in
+   die `.env` und erzeugt **lokale CA + Server-Zertifikat** (`certs/`):
+   `smemo-ca.crt` (PEM), `smemo-ca.cer` (DER), `server.crt`/`server.key` (für Caddy),
+   `smemo-server.pfx` (PKCS#12) sowie `certs/INSTALL.txt` mit Anleitung für
+   Windows, Linux, macOS, Android und iOS.
+3. Backend neu starten. Caddy terminiert TLS (`./certs` read-only eingebunden) und
+   reicht `X-Forwarded-Proto: https` weiter; uvicorn läuft mit `--proxy-headers`,
+   damit `Secure`-Cookies und HSTS korrekt greifen.
+4. **Die CA muss auf den Geräten installiert werden** – sonst zeigt der Browser eine
+   Zertifikatswarnung. Ohne TLS niemals `SMEMO_LAN_BIND=0.0.0.0` setzen.
 
 ## 2. Authentifizierung
+
+**Pre-Secret (Pflicht).** `SMEMO_API_TOKEN` ist ein Vorschalt-Geheimnis: **ohne
+diesen Wert startet der Server nicht** (Fail-closed, `validate_settings()` in
+`main.py`). Nur für Tests/Entwicklung lässt sich das bewusst mit
+`SMEMO_ALLOW_INSECURE=true` umgehen – der Start protokolliert dann eine Warnung.
+`SMEMO_GATE_MODE` steuert das Verhalten ohne gültiges Pre-Secret:
+`explain` (Standard: `303` auf `/gate`, `403`/`401` mit Begründung) oder
+`drop` (leeres `404` für jede Anfrage; nur `/gate`, `/static/*` und
+`/api/auth/gate|status` bleiben erreichbar).
 
 **Zwei Betriebsarten** (`SMEMO_MULTI_USER`):
 
@@ -34,8 +61,10 @@ Telemetrie und keine externen API-Aufrufe zur Laufzeit.
     vor dem ersten Start. Das Standard-Passwort nach dem ersten Login ändern
     (`/users`) oder per `scripts/set_password.py`.
 * **Shared-Token (`SMEMO_MULTI_USER=false`):** wie bisher ein Token für alles
-  (Altbetrieb/Tests). Der Token bleibt im Benutzermodus als **Break-Glass-Zugang**
-  (Admin) gültig.
+  (Altbetrieb/Tests). Im Benutzermodus gilt der Token zusätzlich als
+  **Break-Glass-Zugang** (Admin) – abschaltbar über `SMEMO_BREAK_GLASS=false`
+  (empfohlen, sobald Benutzerkonten genutzt werden). Im Cookie `smemo_token`
+  liegt nur der **SHA-256-Digest**, nie der Token selbst.
 
 **2a-2. Zugangs-Token (Gate) im Mehrbenutzer-Betrieb**
 
@@ -79,9 +108,19 @@ Implementiert (`backend/app/crypto/`, `backend/app/vault.py`):
 * Passwort-Reset verändert nur den Passwort-Hash – der DEK bleibt nutzbar
   (Admin kann Daten weiterhin lesen; bewusste „Escrow“-Variante).
 
-**Noch im Klartext** (Stufe 3, vorbereitet): sensible DB-Felder (Transkript-Texte,
-Analysen, Sprecher-Labels) – der Code dafür existiert (`sealing.py`), ist aber
-noch nicht an die Repository-Schreibpfade angeschlossen.
+**DB-Felder (Stufe 3, umgesetzt):** Transkripte, Analysen, Titel, Sprecher-Labels,
+Profilnamen, Prompt-Texte und Ereignis-Meldungen liegen als **Envelope** in SQLite
+(`backend/app/db_crypto.py`, AES-256-GCM, AAD `db:<tabelle>:<spalte>`, Schlüssel
+`Master-Key → HKDF(info="smemo/db/v1")`). Technische Spalten (IDs, Status,
+Zeitstempel, Pfade) bleiben Klartext, sonst wären Queries und Diagnose unmöglich.
+Abschaltbar über `encrypt_fields=false` (config.json/`SMEMO_ENCRYPT_FIELDS`);
+Klartext-Altbestand bleibt lesbar. Bestand migrieren:
+`python scripts/seal_db.py --data-dir data` (idempotent, Dienst vorher stoppen).
+
+Bewusste Grenze: die AAD bindet an Tabelle und Spalte, **nicht** an die Zeile –
+wer die SQLite-Datei schreiben darf, hat ohnehin Vollzugriff. Suche/Sortierung
+nach Titel läuft entschlüsselt im Speicher (keine Klartext-Indizes); die
+Mandantentrennung bleibt davon unberührt.
 
 **Wenn der Master-Key fehlt/verloren geht**
 
@@ -176,9 +215,14 @@ noch nicht an die Repository-Schreibpfade angeschlossen.
 
 ## 8. Bewusste Grenzen (Prototyp)
 
-* **Verschlüsselung erst Stufe 1:** Benutzer-Schlüssel (DEK) sind verpackt, aber
-  Audio-Dateien, Transkripte und Analysen liegen noch im Klartext (Stufe 2/3 folgt).
-  Bis dahin Festplattenverschlüsselung (BitLocker/FileVault/LUKS) voraussetzen.
+* **Verschlüsselung:** Stufe 2 (Dateien) und Stufe 3 (DB-Felder) sind umgesetzt.
+  Offen: zeilenweise AAD-Bindung, Rotation des Master-Keys und Krypto-Löschung je
+  Benutzer (DEK ist vorhanden, wird aber noch nicht pro Zeile verwendet). Ohne
+  Master-Key sind verschlüsselte Daten verloren – Key getrennt sichern.
+  Ergänzend bleibt Festplattenverschlüsselung (BitLocker/FileVault/LUKS) sinnvoll.
+* **Lokale CA:** Das Setup erzeugt eine eigene CA; sie muss auf jedem Gerät
+  installiert werden (Anleitung in `certs/INSTALL.txt`). Android/iOS vertrauen
+  Nutzer-CAs nur mit passender Netzwerk-Konfiguration.
 * Ein Benutzer pro Konto; Rollen `admin`/`user`. Feingranulare Rechte (z. B.
   Freigaben zwischen Benutzern, TOTP/WebAuthn) folgen.
 * SQLite ohne Mehrbenutzer-Transaktionen; ein Worker-Prozess. Weitere DBs

@@ -31,12 +31,15 @@ gleichwertig möglich – die Schnittstelle ist nur `POST /api/capture/sessions/
 
 ## 2. Projektstruktur
 
-Im Hauptordner liegt nur der Launcher (`smemo.cmd`/`smemo.py`/`smemo.sh`) plus
-Konfiguration (`docker-compose.yml`, `.env`, `config.json`, `README.md`,
-`pytest.ini`). Alle Start-/Aufnahmeskripte liegen sortiert in `scripts/`.
+Im Hauptordner liegt nur der Launcher plus Konfiguration (`docker-compose.yml`,
+`.env`, `config.json`, `README.md`, `pytest.ini`). **Doppelklick-Datei ist
+`smemo.pyw`** – eine Datei für Windows, Linux und macOS (unter Windows ohne
+Konsolenfenster). `smemo.cmd`/`smemo.sh` bleiben als Fallback, wenn Python nicht
+mit `.pyw` verknüpft ist. Alle Start-/Aufnahmeskripte liegen sortiert in `scripts/`.
 
 ```
-smemo.cmd / smemo.sh  Launcher-Fenster (Backend, Frontend, Aufnahme, Einrichtung)
+smemo.pyw             Launcher-Fenster – eine Datei, Doppelklick (Win/Linux/macOS)
+smemo.cmd / smemo.sh  Fallback-Wrapper (Python nicht gefunden / Terminal)
 scripts/start.cmd|ps1 Ein-Klick-Start (Docker, .env, Modelle, Browser, -Record/-Gui)
 scripts/record.cmd|ps1 Aufnahme mit einem Klick (startet Backend + Client selbst)
 scripts/gui.cmd|ps1   Aufnahme-Fenster: Quellen wählen, Pegel, Start/Pause/Stopp
@@ -46,14 +49,14 @@ launcher/             Launcher-Logik (Pfade, .env, Befehle, Aktionen, UI, Theme)
 backend/app/          FastAPI-App (API, UI, Pipeline, Engines, Exporte)
 backend/tests/        pytest-Suite mit Mock-Engines (ohne Modelle lauffähig)
 backend/Dockerfile    isoliertes Server-Image; Build-Context nur backend/
-backend/compose.yaml  eigenständiger Server-Stack mit persistenten Volumes
+docker-compose.server.yml  Override: Named Volumes, Modell-Setup-Job (Appliance)
 client/smemo_client/  nativer Aufnahme-Client (soundcard/WASAPI-Loopback)
 scripts/              Modell-Download, lokaler Start, Verifikation
 docs/                 ARCHITECTURE.md, SECURITY.md
 data/                 Laufzeitdaten (nicht im Git): raw/, work/, exports/, smemo.sqlite3
 models/               lokale Modelle (sherpa-onnx, whisper, HF-Cache) – nicht im Git
 app/                  iOS-/Android-App (React Native, Expo, TypeScript)
-docker-compose.yml    api + ollama
+docker-compose.yml    api + ollama + caddy (TLS); kanonische Compose-Datei
 ```
 
 ## 3. Schnellstart
@@ -69,10 +72,24 @@ App, Aufnahme-Client und Launcher müssen dafür nicht mitinstalliert werden.
 
 ### Launcher-Fenster (alles per Klick)
 
-```powershell
-.\smemo.cmd            # Windows (Doppelklick)
-./smemo.sh             # Linux/macOS
+```text
+smemo.pyw              # Doppelklick: Windows, Linux, macOS (eine Datei)
+.\smemo.cmd            # Windows-Fallback, wenn .pyw nicht verknüpft ist
+./smemo.sh             # Linux/macOS-Fallback (Terminal)
 ```
+
+Doppelklick je Plattform:
+
+| Plattform | Vorgehen |
+|---|---|
+| Windows | `smemo.pyw` doppelklicken (python.org-Installer verknüpft `.pyw` mit `pythonw.exe` → kein Konsolenfenster). |
+| Linux | einmalig `chmod +x smemo.pyw`, danach im Dateimanager doppelklicken. |
+| macOS | einmalig `chmod +x smemo.pyw`; Doppelklick startet über den »Python Launcher«, sonst `open smemo.pyw`. |
+
+> Warum nicht **eine** Endung für alles? Doppelklick wird vom Betriebssystem über
+> die Endung entschieden (Windows `.pyw`/`.cmd`, macOS `.command`, Linux
+> „ausführbar + Shebang“). `smemo.pyw` ist der gemeinsame Nenner; die beiden
+> Wrapper bleiben deshalb als Fallback.
 
 Der Launcher erkennt die Plattform und bündelt alle Startwege in einem Fenster:
 
@@ -89,7 +106,7 @@ Der Launcher erkennt die Plattform und bündelt alle Startwege in einem Fenster:
   (`$env:SMEMO_GUI_THEME="light"` vor dem Start setzen).
 
 Das Protokoll im Fenster zeigt jeden Befehl mit Ausgabe. Für Skripte/Diagnose ohne
-GUI: `python smemo.py --check`.
+GUI: `python smemo.pyw --check` (oder `python smemo.py --check` – gleicher Code).
 
 ### Konfiguration: `.env` (Umgebung/Secrets) und `config.json` (Einstellungen)
 
@@ -478,17 +495,29 @@ docker compose start api
 python scripts/set_password.py --user admin --password "MeinSicheresPasswort123"
 ```
 
-> Stand: Verschlüsselung ist als **Stufe 2** aktiv. Stufe 1 = Master-Key, KEK,
+> Stand: Verschlüsselung ist **Stufe 2 + 3** aktiv. Stufe 1 = Master-Key, KEK,
 > Benutzer-DEK und Feld-Sealing; Stufe 2 = **Audio-Dateien und Sprecher-Embeddings
 > liegen verschlüsselt auf der Platte** (AES-256-GCM, Schlüssel aus dem Master-Key,
-> abschaltbar mit `encrypt_files=false`). Bestand nachträglich versiegeln:
-> `docker compose stop api` → `python scripts/encrypt_files.py` →
-> `docker compose start api`. Transkript-Texte in der DB folgen als Stufe 3;
-> bis dahin `data/` zusätzlich mit BitLocker/FileVault/LUKS schützen.
+> abschaltbar mit `encrypt_files=false`); Stufe 3 = **Transkripte, Analysen, Titel,
+> Sprecher-Labels und Prompt-Texte in SQLite versiegelt** (`encrypt_fields=false`
+> schaltet ab). Bestand nachträglich versiegeln:
+> `docker compose stop api` → `python scripts/encrypt_files.py` und
+> `python scripts/seal_db.py --data-dir data` → `docker compose start api`.
+> Zusätzlich `data/` mit BitLocker/FileVault/LUKS schützen.
 
 ## 6. Sicherheit & Datenschutz
 
-* Bindings: `127.0.0.1` (Host-Port-Mapping) – kein LAN-Zugriff ohne explizite Änderung.
+* **Pre-Secret ist Pflicht:** `SMEMO_API_TOKEN` muss gesetzt sein – ohne ihn startet
+  das Backend nicht (Fail-closed). `SMEMO_GATE_MODE=drop` lässt den Server ohne
+  gültigen Token mit leerem `404` antworten; `SMEMO_BREAK_GLASS=false` nimmt dem
+  Token die Adminrechte (nur noch Benutzeranmeldung).
+* **LAN nur mit TLS:** Setup-Assistent → „LAN mit TLS“ erzeugt lokale CA +
+  Server-Zertifikat (`certs/`, inkl. PFX-Export und Anleitung in `certs/INSTALL.txt`)
+  und schaltet Caddy als TLS-Proxy frei (`https://<host>:8443`).
+* Bindings: API nur `127.0.0.1:8080` (Host-Port-Mapping); Caddy standardmäßig
+  `127.0.0.1:8443` – LAN bewusst über `SMEMO_LAN_BIND=0.0.0.0`.
+* Host-/Origin-Prüfung: fremde `Host`-Header → `400`, fremde `Origin` bei
+  schreibenden Requests → `403`.
 * Kein Secret im Code: Token/URLs/Modelle ausschließlich über `.env`/Umgebungsvariablen.
 * Upload-Validierung: Endungs-Allowlist **und** Magic-Byte-Sniffing, Größenlimit,
   Dateinamen werden nie als Pfad verwendet (UUID-Dateien, Pfadauflösung gegen `data/` geprüft).

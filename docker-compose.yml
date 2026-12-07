@@ -38,8 +38,13 @@ services:
       context: ./backend
       dockerfile: Dockerfile
     container_name: smemo-api
-    restart: unless-stopped
+    # Startet der Container nicht (z. B. fehlendes Pre-Secret), bleibt er sichtbar
+    # gestoppt statt in einer Neustart-Schleife zu hängen.
+    restart: on-failure:3
+    init: true
     ports:
+      # Ausschließlich Loopback: Launcher, Healthcheck und lokaler Browser.
+      # LAN-Zugriff läuft über den TLS-Proxy (caddy).
       - "127.0.0.1:${SMEMO_PORT:-8080}:8080"
     environment:
       # Nur Umgebung/Secrets. Einstellungen (Modelle, Schwellen, LLM, Limits)
@@ -52,7 +57,7 @@ services:
       SMEMO_DIARIZATION_MODEL_DIR: /models/sherpa
       SMEMO_OLLAMA_URL: http://ollama:11434
       SMEMO_CONFIG_FILE: /app/config.json
-      SMEMO_API_TOKEN: ${SMEMO_API_TOKEN:-}
+      SMEMO_API_TOKEN: ${SMEMO_API_TOKEN:?Set SMEMO_API_TOKEN in the .env file (pre-secret)}
       SMEMO_ENABLE_DOCS: ${SMEMO_ENABLE_DOCS:-false}
       SMEMO_LOG_LEVEL: ${SMEMO_LOG_LEVEL:-INFO}
       # Benutzerkonten & Verschlüsselung (siehe README 5b / docs/SECURITY.md)
@@ -61,7 +66,20 @@ services:
       SMEMO_ADMIN_INITIAL_PASSWORD: ${SMEMO_ADMIN_INITIAL_PASSWORD:-}
       SMEMO_MASTER_KEY_FILE: ${SMEMO_MASTER_KEY_FILE:-}
       SMEMO_REMOTE_LLM_API_KEY: ${SMEMO_REMOTE_LLM_API_KEY:-}
+      # Pre-Secret ist Pflicht (siehe oben); das hier ist nur der Notausgang für Tests.
+      SMEMO_ALLOW_INSECURE: ${SMEMO_ALLOW_INSECURE:-false}
+      # explain = Hinweise/Redirects (UI-freundlich), drop = leeres 404 ohne Inhalt
+      SMEMO_GATE_MODE: ${SMEMO_GATE_MODE:-explain}
+      # Pre-Secret als Admin-Break-Glass (für CLI/Recorder/App). Mit Benutzerkonten
+      # bewusst auf "false" setzen.
+      SMEMO_BREAK_GLASS: ${SMEMO_BREAK_GLASS:-true}
+      # TLS/LAN: Caddy terminiert TLS, die API bleibt intern auf HTTP.
+      SMEMO_PUBLIC_ORIGIN: ${SMEMO_PUBLIC_ORIGIN:-}
+      SMEMO_ALLOWED_HOSTS: ${SMEMO_ALLOWED_HOSTS:-}
+      SMEMO_COOKIE_SECURE: ${SMEMO_COOKIE_SECURE:-auto}
+      SMEMO_HSTS_SECONDS: ${SMEMO_HSTS_SECONDS:-0}
       HF_HOME: /models/hf
+      HF_HUB_DISABLE_TELEMETRY: "1"
       XDG_CACHE_HOME: /tmp/cache
       TMPDIR: /tmp
     volumes:
@@ -71,25 +89,54 @@ services:
       # Einstellungen (Launcher -> „Einstellungen“); nur lesend im Container
       - ./config.json:/app/config.json:ro
     tmpfs:
-      - /tmp
+      - /tmp:rw,size=2g,mode=1777
     read_only: true
+    cap_drop: [ALL]
     depends_on:
       ollama:
         condition: service_started
     security_opt:
       - no-new-privileges:true
     healthcheck:
+      # Das Pre-Secret ist Pflicht – auch der Healthcheck muss es mitsenden.
       test:
         [
           "CMD",
           "python",
           "-c",
-          "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=4)",
+          "import os,urllib.request;r=urllib.request.Request('http://127.0.0.1:8080/api/health',headers={'X-API-Token':os.environ.get('SMEMO_API_TOKEN','')});urllib.request.urlopen(r,timeout=4)",
         ]
       interval: 30s
       timeout: 6s
       retries: 3
       start_period: 20s
 
+  # TLS-Terminierung für den LAN-Betrieb. Standardmäßig nur auf 127.0.0.1
+  # gebunden – LAN wird über SMEMO_LAN_BIND=0.0.0.0 (+ Zertifikat) freigeschaltet.
+  caddy:
+    image: caddy:2-alpine
+    container_name: smemo-caddy
+    restart: on-failure:3
+    ports:
+      - "${SMEMO_LAN_BIND:-127.0.0.1}:${SMEMO_TLS_PORT:-8443}:443"
+    environment:
+      # Hostname/Adresse, unter der Smemo im LAN erreichbar ist.
+      SMEMO_PUBLIC_HOST: ${SMEMO_PUBLIC_HOST:-smemo.lan}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      # Vom Setup-Assistenten erzeugtes Zertifikat (Root-CA + Server-Zertifikat).
+      - ./certs:/certs:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      api:
+        condition: service_started
+
 volumes:
   ollama-models:
+  caddy-data:
+  caddy-config:

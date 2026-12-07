@@ -19,6 +19,7 @@ MASTER_KEY_BYTES = 32
 DEK_BYTES = 32
 KEK_INFO = b"smemo/kek/v1"
 FILE_KEY_INFO = b"smemo/files/v1"
+DB_KEY_INFO = b"smemo/db/v1"
 ENVELOPE_VERSION = 1
 
 
@@ -47,6 +48,7 @@ class Keyring:
         self._master: bytes | None = None
         self._kek: bytes | None = None
         self._file_key: bytes | None = None
+        self._db_key: bytes | None = None
         # True, wenn beim Laden ein NEUER Master-Key angelegt wurde. Dann sind
         # bereits verschlüsselte Dateien (Stufe 2) nicht mehr lesbar.
         self._created: bool = False
@@ -126,6 +128,15 @@ class Keyring:
                 algorithm=hashes.SHA256(), length=32, salt=None, info=FILE_KEY_INFO
             ).derive(self.master)
         return self._file_key
+
+    @property
+    def db_key(self) -> bytes:
+        """Schlüssel für die Feld-Verschlüsselung in SQLite (Stufe 3)."""
+        if self._db_key is None:
+            self._db_key = HKDF(
+                algorithm=hashes.SHA256(), length=32, salt=None, info=DB_KEY_INFO
+            ).derive(self.master)
+        return self._db_key
 
     def new_dek(self) -> bytes:
         return secrets.token_bytes(DEK_BYTES)

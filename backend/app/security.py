@@ -158,14 +158,19 @@ async def store_upload(
 
 
 def extract_token(request: Request) -> str:
-    """Token aus Header, Bearer oder Cookie lesen."""
+    """Pre-Secret aus Header oder ``Authorization: Bearer`` lesen.
+
+    Cookies werden hier **nicht** gelesen: im Cookie liegt nur der SHA-256-Digest
+    (``smemo_token``), der separat geprüft wird – so steht der Token nie im
+    Browser-Profil.
+    """
     header_value = request.headers.get(TOKEN_HEADER, "").strip()
     if header_value:
         return header_value
     authorization = request.headers.get("Authorization", "").strip()
     if authorization.lower().startswith("bearer "):
         return authorization[7:].strip()
-    return request.cookies.get(TOKEN_COOKIE, "").strip()
+    return ""
 
 
 def extract_session_token(request: Request) -> str:
@@ -201,6 +206,23 @@ def gate_token_ok(request: Request, settings: Settings) -> bool:
     return bool(provided) and secrets.compare_digest(provided, settings.api_token)
 
 
+def shared_token_ok(request: Request, settings: Settings) -> bool:
+    """Pre-Secret gültig? Header/Bearer im Klartext, Cookie nur als Digest.
+
+    Der Digest-Cookie (``smemo_token``) entsteht beim Login mit dem gemeinsamen
+    Token (Altbetrieb/Browser). Damit liegt der Token nie im Browser-Profil.
+    """
+    if not settings.token_required:
+        return False
+    provided = extract_token(request)
+    if provided and secrets.compare_digest(provided, settings.api_token):
+        return True
+    cookie = request.cookies.get(TOKEN_COOKIE, "").strip()
+    if cookie and secrets.compare_digest(cookie, gate_digest(settings.api_token)):
+        return True
+    return False
+
+
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 
 
@@ -215,20 +237,17 @@ async def require_token(request: Request) -> None:
     if not settings.multi_user:
         if not settings.token_required:
             return
-        provided = extract_token(request)
-        if not provided or not secrets.compare_digest(provided, settings.api_token):
+        if not shared_token_ok(request, settings):
             raise HTTPException(
                 status.HTTP_401_UNAUTHORIZED,
-                detail="Ungültiger oder fehlender API-Token.",
+                detail="Ungültiges oder fehlendes Pre-Secret (SMEMO_API_TOKEN).",
                 headers={"WWW-Authenticate": "Bearer"},
             )
         return
 
-    # Break-Glass: gültiger API-Token gilt als Admin.
-    provided_api = extract_token(request)
-    if settings.token_required and provided_api and secrets.compare_digest(
-        provided_api, settings.api_token
-    ):
+    # Break-Glass: gültiges Pre-Secret gilt als Admin – abschaltbar über
+    # ``SMEMO_BREAK_GLASS=false`` (empfohlen, sobald Benutzerkonten genutzt werden).
+    if settings.break_glass and shared_token_ok(request, settings):
         request.state.user = {
             "id": None,
             "username": "(api-token)",

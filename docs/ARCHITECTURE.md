@@ -31,11 +31,25 @@
   spricht intern `http://ollama:11434` (Compose-Netz), nach außen ist nur localhost offen.
 
 Das eigenständige Server-Paket liegt vollständig in `backend/` mit eigenem
-Dockerfile, Compose-Datei, Konfiguration und Modell-Setup-Werkzeugen. Sein
-Compose-Stack veröffentlicht nur die API; Ollama ist ausschließlich intern
-erreichbar. Daten und Modelle liegen in benannten Volumes. Die Root-Compose-Datei
-bleibt für bestehende Launcher-/Bind-Mount-Installationen erhalten und verwendet
-dasselbe Dockerfile mit Build-Context `backend/`.
+Dockerfile, Konfiguration und Modell-Setup-Werkzeugen.
+
+**Compose-Dateien (eine Basis, ein Override):**
+
+| Datei | Zweck |
+|---|---|
+| `docker-compose.yml` | **Kanonisch** (Launcher + lokale Installation): Bind-Mounts `./data`, `./models`, API nur auf `127.0.0.1:8080`, TLS-Proxy `caddy` auf `127.0.0.1:8443` (LAN über `SMEMO_LAN_BIND=0.0.0.0`) |
+| `docker-compose.server.yml` | **Override** für die Appliance-Variante: Named Volumes, Modell-Setup-Job (`--profile setup`), Ollama ohne Host-Port |
+
+```bash
+# lokal / Launcher
+docker compose up -d --build
+# Server-/Appliance-Variante
+docker compose -f docker-compose.yml -f docker-compose.server.yml up -d --wait
+```
+
+Die frühere zweite Datei `backend/compose.yaml` ist entfallen – ihre Härtung
+(`cap_drop: [ALL]`, `init`, `tmpfs`-Limit, `models:ro`, `HF_HUB_*`) ist in die
+Basisdatei übernommen, die Appliance-Besonderheiten in den Override.
 
 ## 2. Komponenten
 

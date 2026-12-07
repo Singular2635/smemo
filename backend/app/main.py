@@ -11,8 +11,11 @@ import logging
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
+from urllib.parse import urlparse
 
 from fastapi import Depends, FastAPI, Request
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
+from fastapi.responses import PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
@@ -30,10 +33,11 @@ from .auth import AuthService
 from .config import Settings, __version__ as app_version, get_settings
 from .crypto import Keyring
 from .db import Database
+from .db_crypto import FieldCodec
 from .engines import build_engines
 from .llm import build_llm_router
 from .pipeline import AnalysisService, LiveTranscriber, PipelineRunner, PipelineWorker
-from .security import require_token
+from .security import gate_token_ok, require_token
 from .storage import Storage
 from .utils import utcnow
 from .vault import FileVault
@@ -79,6 +83,47 @@ def _configure_logging(level: str) -> None:
         level=getattr(logging, level.upper(), logging.INFO),
         format="%(asctime)s %(levelname)-8s %(name)s: %(message)s",
     )
+
+
+# Pfade, die ohne Pre-Secret erreichbar bleiben müssen (Zugangsseite selbst).
+GATE_EXEMPT_PATHS = frozenset({"/gate", "/api/auth/gate", "/api/auth/status"})
+GATE_EXEMPT_PREFIXES = ("/static/",)
+
+
+def validate_settings(settings: Settings) -> None:
+    """Fail-closed: ohne Pre-Secret startet der Server nicht.
+
+    ``SMEMO_ALLOW_INSECURE=1`` ist die einzige Ausnahme (Tests/Entwicklung) und
+    wird laut geloggt – so entsteht kein stiller Offen-Betrieb.
+    """
+    if settings.token_required:
+        return
+    if settings.allow_insecure:
+        logger.warning(
+            "SMEMO_ALLOW_INSECURE=1: kein Pre-Secret (SMEMO_API_TOKEN) gesetzt – "
+            "der Server läuft OHNE Zugangs-Token. Nur für Tests/Entwicklung."
+        )
+        return
+    raise RuntimeError(
+        "SMEMO_API_TOKEN (Pre-Secret) fehlt – der Server startet ohne Zugangs-Token "
+        "nicht. Token setzen, z. B.: python -c \"import secrets;print(secrets.token_urlsafe(32))\" "
+        "Für Tests/Entwicklung bewusst SMEMO_ALLOW_INSECURE=1 setzen."
+    )
+
+
+def _gate_exempt(path: str) -> bool:
+    return path in GATE_EXEMPT_PATHS or any(
+        path.startswith(prefix) for prefix in GATE_EXEMPT_PREFIXES
+    )
+
+
+def _origin_matches(request: Request, origin: str) -> bool:
+    """Origin-Host muss zum Host der Anfrage passen (Same-Origin-Policy)."""
+    parsed = urlparse(origin)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        return False
+    hostname = (request.url.hostname or "").lower()
+    return bool(hostname) and parsed.hostname.lower() == hostname
 
 
 def _recover_interrupted_sessions(db: Database) -> None:
@@ -183,16 +228,22 @@ def _warn_orphaned_files(storage: Storage) -> None:
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or get_settings()
     _configure_logging(settings.log_level)
+    # Fail-closed: ohne Pre-Secret (oder bewusstes allow_insecure) kein Start.
+    validate_settings(settings)
     settings.ensure_directories()
-    if settings.multi_user and not settings.token_required:
+    if settings.multi_user and settings.break_glass:
         logger.warning(
-            "Kein Zugangs-Token gesetzt (SMEMO_API_TOKEN leer): Die Oberfläche ist "
-            "ohne Gate erreichbar (/gate entfällt), es gilt nur die Benutzer-Anmeldung."
+            "Break-Glass aktiv: Der Pre-Secret (SMEMO_API_TOKEN) gilt als Admin-Zugang. "
+            "Für Installationen mit Benutzerkonten SMEMO_BREAK_GLASS=false setzen."
         )
 
     database = Database(settings.db_path)
     database.init_schema()
     keyring = Keyring(settings.keyring_path)
+    # Stufe 3: inhaltliche DB-Texte versiegeln (Transkripte, Analysen, Titel …).
+    database.codec = FieldCodec(
+        keyring.db_key, key_id=keyring.key_id, enabled=settings.encrypt_fields
+    )
     storage = Storage(settings)
     storage.attach_vault(
         FileVault(
@@ -271,11 +322,33 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     templates.env.globals["asset_version"] = _asset_version()
     app.state.templates = templates
 
+    # Host-Header prüfen (DNS-Rebinding) – Loopback und public_origin sind erlaubt.
+    app.add_middleware(
+        TrustedHostMiddleware, allowed_hosts=list(settings.allowed_host_list)
+    )
+
     @app.middleware("http")
-    async def add_security_headers(request: Request, call_next):
+    async def guard(request: Request, call_next):
+        # 1) Pre-Secret: im Modus „drop" verrät der Server ohne gültigen Token nichts.
+        if (
+            settings.token_required
+            and settings.gate_mode == "drop"
+            and not _gate_exempt(request.url.path)
+            and not gate_token_ok(request, settings)
+        ):
+            return PlainTextResponse("", status_code=404)
+        # 2) Cross-Origin-Schreibzugriffe ablehnen (auch ohne CORS-Konfiguration).
+        if request.method not in {"GET", "HEAD", "OPTIONS"}:
+            origin = (request.headers.get("origin") or "").strip()
+            if origin and not _origin_matches(request, origin):
+                return PlainTextResponse("Cross-Origin nicht erlaubt.", status_code=403)
         response = await call_next(request)
         for header, value in SECURITY_HEADERS.items():
             response.headers.setdefault(header, value)
+        if settings.https_enabled and settings.hsts_seconds > 0:
+            response.headers.setdefault(
+                "Strict-Transport-Security", f"max-age={int(settings.hsts_seconds)}"
+            )
         return response
 
     protected = [Depends(require_token)]

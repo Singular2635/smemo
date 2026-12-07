@@ -29,9 +29,9 @@ from ..security import (
     GATE_COOKIE,
     TOKEN_COOKIE,
     extract_session_token,
-    extract_token,
     gate_digest,
     gate_token_ok,
+    shared_token_ok,
 )
 from ..utils import utcnow_iso
 from .deps import (
@@ -85,7 +85,9 @@ class PasswordChange(BaseModel):
 
 
 def _cookie_secure(request: Request) -> bool:
-    return request.url.scheme == "https"
+    """``Secure``-Flag: hinter TLS immer, sonst abhängig vom Schema."""
+    settings = context(request).settings
+    return settings.cookie_secure_always or request.url.scheme == "https"
 
 
 def _set_auth_cookies(response: Response, request: Request, token: str, csrf: str) -> None:
@@ -140,6 +142,12 @@ async def auth_status(request: Request) -> dict:
         # Gate: Zugangs-Token muss im Mehrbenutzer-Betrieb vor dem Login kommen.
         "gate_required": bool(settings.multi_user and settings.token_required),
         "gate_ok": gate_token_ok(request, settings),
+        # Diagnose für UI/Launcher (keine Geheimnisse):
+        "gate_mode": settings.gate_mode,
+        "allow_insecure": settings.allow_insecure,
+        "break_glass": settings.break_glass,
+        "public_origin": settings.public_origin_url,
+        "https": settings.https_enabled or request.url.scheme == "https",
     }
 
 
@@ -173,8 +181,7 @@ async def auth_me(request: Request) -> dict:
     """Aktueller Anmeldezustand (immer 200; ``authenticated`` entscheidet)."""
     settings = context(request).settings
     if not settings.multi_user:
-        token = extract_token(request)
-        authenticated = bool(token) or not settings.token_required
+        authenticated = shared_token_ok(request, settings) or not settings.token_required
         return {
             "multi_user": False,
             "authenticated": authenticated,
@@ -237,8 +244,9 @@ async def login(request: Request, payload: LoginRequest) -> Response:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail="Ungültiger Token.")
     response = JSONResponse({"ok": True, "token_required": True})
     response.set_cookie(
+        # Nur der Digest liegt im Cookie – der Token selbst nie im Browserprofil.
         TOKEN_COOKIE,
-        settings.api_token,
+        gate_digest(settings.api_token),
         httponly=True,
         samesite="strict",
         secure=_cookie_secure(request),

@@ -27,6 +27,7 @@ def filter_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             llm_backend="mock",
             api_token="",
             multi_user=True,
+            allow_insecure=True,
             max_upload_mb=8,
             max_chunk_mb=4,
         )

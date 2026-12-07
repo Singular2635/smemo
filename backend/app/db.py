@@ -13,6 +13,8 @@ from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import Any, TypeVar
 
+from .db_crypto import FieldCodec
+
 T = TypeVar("T")
 
 SCHEMA = """
@@ -158,6 +160,8 @@ class Database:
     def __init__(self, path: Path | str) -> None:
         self.path = Path(path)
         self._local = threading.local()
+        # Wird beim Start gesetzt (main.create_app) – Standard: keine Verschlüsselung.
+        self.codec = FieldCodec.disabled()
 
     # -- Verbindung ----------------------------------------------------------
     def connection(self) -> sqlite3.Connection:

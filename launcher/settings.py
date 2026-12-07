@@ -291,7 +291,7 @@ FIELDS: tuple[SettingField, ...] = (
         "Erlaubte Endungen",
         "Limits",
         "text",
-        "wav,mp3,m4a,flac,ogg,oga,opus,webm,aac,wma,mp4",
+        "wav,mp3,m4a,flac,ogg,oga,opus,webm,aac,wma,mp4,aiff",
         help="Kommagetrennt, ohne Punkt.",
     ),
     SettingField(
@@ -311,6 +311,17 @@ FIELDS: tuple[SettingField, ...] = (
         60,
         minimum=1,
         maximum=10080,
+    ),
+    SettingField(
+        "encrypt_fields",
+        "DB-Texte verschlüsseln",
+        "Limits",
+        "bool",
+        True,
+        help=(
+            "Transkripte, Analysen, Titel und Sprecher-Labels in SQLite versiegeln "
+            "(Stufe 3). Altbestand bleibt lesbar."
+        ),
     ),
     SettingField(
         "mock_pipeline",

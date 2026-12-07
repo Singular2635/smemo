@@ -27,6 +27,7 @@ def _settings(tmp_path: Path, *, multi_user: bool = True) -> Settings:
         llm_backend="mock",
         api_token="",
         multi_user=multi_user,
+        allow_insecure=True,
         max_upload_mb=8,
         max_chunk_mb=4,
     )

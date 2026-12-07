@@ -31,9 +31,10 @@
 
   "max_upload_mb": 500,
   "max_chunk_mb": 8,
-  "allowed_audio_extensions": "wav,mp3,m4a,flac,ogg,oga,opus,webm,aac,wma,mp4",
+  "allowed_audio_extensions": "wav,mp3,m4a,flac,ogg,oga,opus,webm,aac,wma,mp4,aiff",
   "capture_session_ttl_minutes": 180,
   "temp_ttl_minutes": 60,
+  "encrypt_fields": true,
 
   "pipeline_cpu_cores_reserved": 1,
   "pipeline_low_priority": true,

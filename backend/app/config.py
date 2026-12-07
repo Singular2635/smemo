@@ -12,6 +12,7 @@ import os
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from pydantic import field_validator
 from pydantic_settings import (
@@ -114,8 +115,35 @@ class Settings(BaseSettings):
     # --- Netzwerk -----------------------------------------------------------
     host: str = "127.0.0.1"
     port: int = 8080
+    # **Pre-Secret** (Gate): ohne diesen Wert startet der Server nicht (siehe
+    # ``allow_insecure``). Er ist der gemeinsame Zugangs-Token für die
+    # Oberfläche, den nativen Client und die App – nie im Code.
     api_token: str = ""
     enable_docs: bool = False
+    # Start ohne Pre-Secret erlauben – **nur** für Tests und lokale Entwicklung.
+    # Ohne diese Option bricht der Start mit einer klaren Fehlermeldung ab
+    # (Fail-closed statt stillem Offen-Betrieb).
+    allow_insecure: bool = False
+    # Verhalten, wenn das Pre-Secret fehlt oder falsch ist:
+    # * ``explain`` – 303 auf /gate, 403/401 mit Begründung (Standard, UI-freundlich)
+    # * ``drop``    – leeres 404 ohne jeden Inhalt (Server verrät nichts)
+    gate_mode: str = "explain"
+    # Der Pre-Secret gilt zusätzlich als Admin-Break-Glass (CLI, Aufnahme-Client,
+    # App). Für Installationen mit Benutzerkonten bewusst abschalten
+    # (``SMEMO_BREAK_GLASS=false``) – dann zählt nur noch die Anmeldung.
+    break_glass: bool = True
+
+    # --- Netzwerk/TLS (LAN-Betrieb) -----------------------------------------
+    # Öffentliche Adresse hinter TLS, z. B. ``https://smemo.lan:8443``.
+    # Leer = reiner Loopback-Betrieb (http://127.0.0.1:8080).
+    public_origin: str = ""
+    # Zusätzlich erlaubte ``Host``-Header (kommagetrennt), z. B.
+    # ``smemo.lan,192.168.1.20``. Der Host aus ``public_origin`` gilt immer.
+    allowed_hosts: str = ""
+    # Cookies immer mit ``Secure``-Flag (''auto'' = nur bei HTTPS).
+    cookie_secure: str = "auto"  # auto | always
+    # HSTS in Sekunden (0 = aus). Nur mit TLS sinnvoll.
+    hsts_seconds: int = 0
 
     # --- Storage ------------------------------------------------------------
     data_dir: Path = Path("data")
@@ -192,6 +220,9 @@ class Settings(BaseSettings):
     # Stufe 2: Audio-Dateien, Embeddings und Sprecherprofile auf der Platte
     # verschlüsseln (AES-256-GCM, Schlüssel aus dem Master-Key abgeleitet).
     encrypt_files: bool = True
+    # Stufe 3: inhaltliche DB-Texte (Transkripte, Analysen, Titel, Labels …)
+    # verschlüsseln. Altbestand bleibt lesbar.
+    encrypt_fields: bool = True
     # Lebensdauer einer Anmeldung (absolut / Untätigkeit).
     session_ttl_hours: int = 12
     session_idle_minutes: int = 60
@@ -228,6 +259,37 @@ class Settings(BaseSettings):
     @classmethod
     def _normalize_engine_name(cls, value: str) -> str:
         return value.strip().lower()
+
+    @field_validator("gate_mode")
+    @classmethod
+    def _validate_gate_mode(cls, value: str) -> str:
+        mode = (value or "").strip().lower()
+        if mode not in {"explain", "drop"}:
+            raise ValueError("gate_mode muss 'explain' oder 'drop' sein.")
+        return mode
+
+    @field_validator("cookie_secure")
+    @classmethod
+    def _validate_cookie_secure(cls, value: str) -> str:
+        mode = (value or "").strip().lower()
+        if mode not in {"auto", "always"}:
+            raise ValueError("cookie_secure muss 'auto' oder 'always' sein.")
+        return mode
+
+    @field_validator("public_origin")
+    @classmethod
+    def _validate_public_origin(cls, value: str) -> str:
+        origin = (value or "").strip().rstrip("/")
+        if not origin:
+            return ""
+        parsed = urlparse(origin)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise ValueError(
+                "public_origin muss eine vollständige URL sein, z. B. https://smemo.lan:8443"
+            )
+        if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
+            raise ValueError("public_origin darf keinen Pfad enthalten.")
+        return origin
 
     # --- Abgeleitete Pfade --------------------------------------------------
     @property
@@ -312,6 +374,33 @@ class Settings(BaseSettings):
     @property
     def token_required(self) -> bool:
         return bool(self.api_token.strip())
+
+    @property
+    def public_origin_url(self) -> str:
+        """Öffentliche Basis-URL (ohne abschließenden Schrägstrich)."""
+        return self.public_origin.rstrip("/")
+
+    @property
+    def https_enabled(self) -> bool:
+        return self.public_origin_url.lower().startswith("https://")
+
+    @property
+    def cookie_secure_always(self) -> bool:
+        return self.cookie_secure == "always"
+
+    @property
+    def allowed_host_list(self) -> tuple[str, ...]:
+        """Erlaubte ``Host``-Header (Loopback, public_origin und Extras)."""
+        hosts = {"localhost", "127.0.0.1", "::1", "testserver"}
+        for item in (self.allowed_hosts or "").split(","):
+            name = item.strip().lower()
+            if name:
+                hosts.add(name)
+        if self.public_origin:
+            hostname = urlparse(self.public_origin_url).hostname
+            if hostname:
+                hosts.add(hostname.lower())
+        return tuple(sorted(hosts))
 
     @property
     def config_file(self) -> Path | None:

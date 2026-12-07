@@ -1,0 +1,62 @@
+# Smemo – Server-/Appliance-Variante (ohne Launcher).
+#
+#   docker compose -f docker-compose.yml -f docker-compose.server.yml up -d --wait
+#   docker compose -f docker-compose.yml -f docker-compose.server.yml --profile setup run --rm models
+#
+# Unterschiede zur Standarddatei:
+#   * benannte Volumes (``data``, ``models``) statt Bind-Mounts,
+#   * Modelle werden einmalig im Container geladen (Service ``models``, Profil ``setup``),
+#   * Ollama bleibt ausschließlich im Compose-Netz (kein Host-Port).
+#
+# Hinweis: ``volumes`` werden über den Zielpfad zusammengeführt/überschrieben.
+# Vor dem ersten Start prüfen:
+#   docker compose -f docker-compose.yml -f docker-compose.server.yml config
+name: smemo-server
+
+services:
+  api:
+    volumes:
+      - data:/data
+      - models:/models
+      - ./config.json:/app/config.json:ro
+
+  ollama:
+    # Kein Port-Mapping: nur die API (und der Setup-Job) erreichen Ollama.
+    ports: []
+
+  # Einmalige Modell-Einrichtung im Container – normale Starts laden nichts nach.
+  models:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    profiles: [setup]
+    command: [python, -m, app.tools.prepare_models]
+    environment:
+      SMEMO_CONFIG_FILE: /app/config.json
+      SMEMO_DATA_DIR: /data
+      SMEMO_MODELS_DIR: /models
+      SMEMO_WHISPER_DOWNLOAD_ROOT: /models/whisper
+      SMEMO_DIARIZATION_MODEL_DIR: /models/sherpa
+      SMEMO_OLLAMA_URL: http://ollama:11434
+      # Kein Pre-Secret nötig: der Job startet keine API (nur CLI-Aufruf).
+      SMEMO_ALLOW_INSECURE: "true"
+      HF_HOME: /models/hf
+      HF_HUB_DISABLE_TELEMETRY: "1"
+    volumes:
+      - models:/models
+      - ./config.json:/app/config.json:ro
+    read_only: true
+    tmpfs:
+      - /tmp:rw,size=1g,mode=1777
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      ollama:
+        condition: service_started
+    healthcheck:
+      disable: true
+
+volumes:
+  data:
+  models:

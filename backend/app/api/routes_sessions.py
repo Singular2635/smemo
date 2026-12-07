@@ -151,16 +151,29 @@ async def list_sessions(
     current = current_user(request)
     # Benutzer sehen nur eigene Aufnahmen; Admins (und der Altbetrieb) alles.
     scope = None if (current is None or is_admin(current)) else str(current.get("id") or "")
+    sort_key = sort if (sort in repo.SESSION_SORT_COLUMNS or sort == "title") else "created_at"
     sessions = repo.list_sessions(
         ctx.db,
         user_id=scope,
-        search=q,
         created_from=_clean_date(created_from),
         created_to=_clean_date(created_to),
         owner=user if scope is None else "",
-        sort=sort if sort in repo.SESSION_SORT_COLUMNS else "created_at",
+        # Titel sind versiegelt – SQL-Sortierung nach Titel gibt es nicht mehr.
+        sort="created_at" if sort_key == "title" else sort_key,
         direction=direction,
     )
+    # Titelsuche läuft auf den bereits autorisierten (eigenen) Zeilen – entschlüsselt
+    # im Arbeitsspeicher, nicht per SQL. So bleibt die Suche ohne Klartext-Index.
+    needle = (q or "").strip().lower()
+    if needle:
+        sessions = [
+            item for item in sessions if needle in str(item.get("title") or "").lower()
+        ]
+    if sort_key == "title":
+        sessions.sort(
+            key=lambda item: str(item.get("title") or "").lower(),
+            reverse=str(direction).lower() != "asc",
+        )
     return {"sessions": sessions, "admin": is_admin(current)}
 
 
