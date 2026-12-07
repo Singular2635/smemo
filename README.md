@@ -1052,3 +1052,13 @@ Kategorien: `Kernaussagen`, `Beschlüsse`, `Risiken`, `Nächste Schritte`
 | Client findet kein Loopback | `python -m smemo_client devices` – auf Windows muss ein Wiedergabegerät aktiv sein (WASAPI-Loopback); sonst `--source mic`. |
 | 401 nach dem Setzen von `SMEMO_API_TOKEN` | Neu anmelden (`/login`) oder Client mit `--token`/`SMEMO_TOKEN` starten; Container neu starten, damit die Env greift. |
 
+
+## Lizenz
+
+**Proprietär – alle Rechte vorbehalten.** Dieses Projekt darf ohne vorherige
+schriftliche Zustimmung des Rechteinhabers weder genutzt noch kopiert,
+verändert, verbreitet oder weitergegeben werden. Einzelheiten:
+[`LICENSE`](LICENSE).
+
+Anfragen für eine Nutzung oder Lizenzierung: Steven Zehnder – admin@smztech.ch
+
