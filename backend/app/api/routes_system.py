@@ -10,7 +10,7 @@ import asyncio
 import logging
 import secrets
 
-from fastapi import APIRouter, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -25,9 +25,22 @@ from ..auth import (
 from ..config import __version__ as app_version
 from ..exporters import FORMATS
 from ..llm import is_local_llm_url
-from ..security import TOKEN_COOKIE, extract_session_token, extract_token
+from ..security import (
+    GATE_COOKIE,
+    TOKEN_COOKIE,
+    extract_session_token,
+    extract_token,
+    gate_digest,
+    gate_token_ok,
+)
 from ..utils import utcnow_iso
-from .deps import AppContext, context, current_user, is_admin
+from .deps import (
+    AppContext,
+    context,
+    current_user,
+    is_admin,
+    require_admin_in_multi_user,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +71,12 @@ class LoginRequest(BaseModel):
     token: str | None = Field(default=None, max_length=256)
     username: str | None = Field(default=None, max_length=64)
     password: str | None = Field(default=None, max_length=256)
+
+
+class GateRequest(BaseModel):
+    """Zugangs-Token (Gate) vor der Anmeldung."""
+
+    token: str = Field(min_length=1, max_length=256)
 
 
 class PasswordChange(BaseModel):
@@ -118,7 +137,35 @@ async def auth_status(request: Request) -> dict:
     return {
         "multi_user": settings.multi_user,
         "token_required": settings.token_required,
+        # Gate: Zugangs-Token muss im Mehrbenutzer-Betrieb vor dem Login kommen.
+        "gate_required": bool(settings.multi_user and settings.token_required),
+        "gate_ok": gate_token_ok(request, settings),
     }
+
+
+@public_router.post("/auth/gate")
+async def auth_gate(request: Request, payload: GateRequest) -> Response:
+    """Zugangs-Token prüfen und (als Digest) in einem HttpOnly-Cookie merken."""
+    settings = context(request).settings
+    if not settings.token_required:
+        return JSONResponse({"ok": True, "gate_required": False})
+    provided = (payload.token or "").strip()
+    if not provided or not secrets.compare_digest(provided, settings.api_token):
+        await asyncio.sleep(0.2)  # bremst Rate-Versuche
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED, detail="Ungültiger Zugangs-Token."
+        )
+    response = JSONResponse({"ok": True, "gate_required": True})
+    response.set_cookie(
+        GATE_COOKIE,
+        gate_digest(settings.api_token),
+        httponly=True,
+        samesite="strict",
+        secure=_cookie_secure(request),
+        max_age=max(60, settings.session_ttl_hours * 3600),
+        path="/",
+    )
+    return response
 
 
 @public_router.get("/auth/me")
@@ -150,6 +197,17 @@ async def login(request: Request, payload: LoginRequest) -> Response:
     """Anmeldung per Benutzerkonto (Mehrbenutzer) oder per API-Token."""
     ctx = context(request)
     settings = ctx.settings
+
+    # Zugangs-Token (Gate): ohne gültigen Token ist keine Anmeldung möglich.
+    if settings.multi_user and settings.token_required and not gate_token_ok(request, settings):
+        await asyncio.sleep(0.2)
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            detail=(
+                "Zugangs-Token erforderlich – bitte zuerst den gemeinsamen Token "
+                "auf der Zugangsseite eingeben."
+            ),
+        )
 
     if payload.username or payload.password:
         if not settings.multi_user:
@@ -225,7 +283,10 @@ async def change_password(request: Request, payload: PasswordChange) -> dict:
 
 
 @router.get("/system/info")
-async def system_info(request: Request) -> dict:
+async def system_info(
+    request: Request, _admin: None = Depends(require_admin_in_multi_user)
+) -> dict:
+    """Systemstatus/-diagnose. Im Mehrbenutzer-Betrieb nur für Admins."""
     ctx = context(request)
     settings = ctx.settings
     statuses = ctx.engines.statuses()
@@ -289,6 +350,12 @@ async def system_info(request: Request) -> dict:
         "ffmpeg_available": ffmpeg_available(settings),
         "profile_count": _profile_count(request, ctx),
         "multi_user": settings.multi_user,
+        # Verschlüsselung: Dateien (Stufe 2) und Master-Key-Status.
+        "encryption": {
+            "files": bool(settings.encrypt_files),
+            "key_id": ctx.keyring.key_id,
+            "master_key_created_now": bool(getattr(ctx.keyring, "created", False)),
+        },
         "user": {key: value for key, value in (current_user(request) or {}).items()
                  if key != "csrf_token"},
         "formats": [

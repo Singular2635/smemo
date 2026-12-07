@@ -283,7 +283,17 @@
         userLabel.textContent = name && name !== "(token)" ? name : "";
         userLabel.classList.toggle("hidden", !userLabel.textContent);
       }
-      if (usersLink) usersLink.classList.remove("hidden");
+      if (usersLink) {
+        usersLink.classList.remove("hidden");
+        // Admins landen direkt in der Benutzerverwaltung, alle anderen im Konto.
+        usersLink.textContent = user.role === "admin" ? "Benutzer" : "Konto";
+      }
+      // Einstellungen/Systemstatus nur für Admins (im Token-Betrieb ohne Rollen: alle).
+      const isAdmin = user.role === "admin" || status.multi_user === false;
+      [document.getElementById("settings-link"), document.getElementById("settings-footer-link")]
+        .forEach(function (element) {
+          if (element) element.classList.toggle("hidden", !isAdmin);
+        });
       if (logoutButton) logoutButton.classList.remove("hidden");
     } catch (error) {
       /* Statusanzeige ist optional */

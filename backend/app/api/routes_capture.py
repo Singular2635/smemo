@@ -168,6 +168,11 @@ async def finish_capture(request: Request, session_id: str) -> dict:
         repo.delete_session(ctx.db, session_id)
         ctx.storage.delete_session(session_id)
         raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="Aufnahme enthält kein Audio.")
+    # Stufe 2: Roh-PCM nach Aufnahmeende versiegeln (keine weiteren Chunks).
+    for track in tracks:
+        pcm_relative = track.get("pcm_path")
+        if pcm_relative:
+            ctx.storage.seal_in_place(ctx.storage.resolve(pcm_relative))
     repo.update_session(
         ctx.db,
         session_id,

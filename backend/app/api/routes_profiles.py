@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 from .. import repository as repo
 from ..audio import SAMPLE_RATE, decode_to_wav16k, load_mono_16k
 from ..audio.decode import DecodeError
+from ..crypto import CryptoError
 from ..security import store_upload, validate_upload_name
 from .deps import context, current_user, is_admin
 from .routes_sessions import _require_session
@@ -80,7 +81,7 @@ async def create_profile(
             )
         profile_id = repo.new_id()
         target = ctx.storage.profile_path(profile_id)
-        np.save(target, vector)
+        ctx.storage.save_npy(target, vector)
         profile = repo.add_profile(
             ctx.db,
             name=name.strip()[:80],
@@ -122,10 +123,23 @@ async def enroll_cluster(
             status.HTTP_400_BAD_REQUEST,
             detail="Für diesen Sprecher liegt kein Embedding vor (Sprechererkennung inaktiv?).",
         )
-    vector = np.load(ctx.storage.resolve(embedding_path))
+    try:
+        vector = ctx.storage.load_npy(embedding_path)
+    except CryptoError as exc:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            detail=(
+                "Sprecher-Embedding kann nicht entschlüsselt werden (Master-Key fehlt "
+                "oder passt nicht)."
+            ),
+        ) from exc
+    if vector is None:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST, detail="Sprecher-Embedding ist nicht lesbar."
+        )
     profile_id = repo.new_id()
     target = ctx.storage.profile_path(profile_id)
-    np.save(target, vector)
+    ctx.storage.save_npy(target, vector)
     profile = repo.add_profile(
         ctx.db,
         name=payload.name.strip()[:80],

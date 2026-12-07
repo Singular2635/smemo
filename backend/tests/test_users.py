@@ -120,6 +120,32 @@ def test_weak_password_is_rejected_for_new_users(users_client: TestClient) -> No
     assert response.status_code == 400, response.text
 
 
+def test_settings_page_and_system_info_are_admin_only(users_client: TestClient) -> None:
+    """Einstellungen/Systemstatus: nur Admins (Mehrbenutzer-Betrieb)."""
+
+    # Nicht angemeldet -> Weiterleitung auf den Login.
+    anonymous = users_client.get("/settings", follow_redirects=False)
+    assert anonymous.status_code == 303
+    assert "/login" in anonymous.headers["location"]
+
+    _login(users_client, "admin", ADMIN_PASSWORD)
+    _create_user(users_client, "eve", USER_PASSWORD)
+    users_client.post("/api/auth/logout")
+
+    _login(users_client, "eve", USER_PASSWORD)
+    assert users_client.get("/settings", follow_redirects=False).status_code == 303
+    assert users_client.get("/api/system/info").status_code == 403
+    users_client.post("/api/auth/logout")
+
+    _login(users_client, "admin", ADMIN_PASSWORD)
+    page = users_client.get("/settings", follow_redirects=False)
+    assert page.status_code == 200
+    # Navigationslinks sind standardmäßig versteckt und werden per JS für Admins gezeigt.
+    assert 'id="settings-link"' in page.text
+    assert 'class="nav-link hidden" id="settings-link"' in page.text
+    assert users_client.get("/api/system/info").status_code == 200
+
+
 def test_api_requires_login(users_client: TestClient) -> None:
     users_client.cookies.clear()
     assert users_client.get("/api/sessions").status_code == 401

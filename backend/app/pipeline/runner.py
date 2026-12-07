@@ -23,6 +23,7 @@ import numpy as np
 from .. import repository as repo
 from ..audio import SAMPLE_RATE, build_wav_from_pcm, load_mono_16k, pcm16_duration_ms
 from ..config import Settings
+from ..crypto import CryptoError
 from ..db import Database
 from ..engines import DiarizationTurn, EngineError, Engines, TranscriptSegment
 from ..languages import build_report, describe_report, normalize_language
@@ -110,6 +111,16 @@ class PipelineRunner:
                     self.db, session_id, status="failed", stage_message="", error=str(exc)
                 )
                 repo.add_event(self.db, session_id, str(exc), "error")
+            except CryptoError as exc:
+                message = (
+                    "Audio kann nicht entschlüsselt werden: fehlt data/keys/master.key "
+                    f"oder passt er nicht? ({exc})"
+                )
+                logger.error("Pipeline %s: %s", session_id, message)
+                repo.update_session(
+                    self.db, session_id, status="failed", stage_message="", error=message
+                )
+                repo.add_event(self.db, session_id, message, "error")
             except Exception as exc:  # noqa: BLE001 - Job darf den Server nicht killen
                 logger.exception("Unerwarteter Pipeline-Fehler bei %s", session_id)
                 repo.update_session(
@@ -297,7 +308,10 @@ class PipelineRunner:
             if wav_relative:
                 wav = self.storage.resolve(wav_relative)
                 if wav.is_file() and wav.stat().st_size > 44:
-                    prepared.append(PreparedTrack(track=track, wav=wav))
+                    # Engines/ffmpeg brauchen Klartext – transparent entschlüsseln.
+                    prepared.append(
+                        PreparedTrack(track=track, wav=self.storage.plain_path(wav))
+                    )
                     continue
             pcm_relative = track.get("pcm_path")
             if not pcm_relative:
@@ -305,15 +319,22 @@ class PipelineRunner:
             pcm = self.storage.resolve(pcm_relative)
             if not pcm.is_file() or pcm.stat().st_size == 0:
                 continue
+            plain_pcm = self.storage.plain_path(pcm)
             sample_rate = int(track.get("sample_rate") or SAMPLE_RATE)
             wav = self.storage.wav_path(session_id, track["id"])
-            build_wav_from_pcm(pcm, wav, sample_rate)
-            duration_ms = pcm16_duration_ms(pcm.stat().st_size, sample_rate)
+            temp_wav = self.storage.tmp_dir / f"build_{track['id']}.wav"
+            try:
+                build_wav_from_pcm(plain_pcm, temp_wav, sample_rate)
+                self.storage.seal_from(temp_wav, wav)
+            finally:
+                temp_wav.unlink(missing_ok=True)
+            duration_ms = pcm16_duration_ms(plain_pcm.stat().st_size, sample_rate)
             relative = self.storage.relative(wav)
             repo.update_track(self.db, track["id"], wav_path=relative, duration_ms=duration_ms)
             prepared.append(
                 PreparedTrack(
-                    track={**track, "wav_path": relative, "duration_ms": duration_ms}, wav=wav
+                    track={**track, "wav_path": relative, "duration_ms": duration_ms},
+                    wav=self.storage.plain_path(wav),
                 )
             )
         return prepared
@@ -326,8 +347,13 @@ class PipelineRunner:
         profiles: list[dict[str, Any]] = []
         for row in repo.list_profiles(self.db, user_id=scope):
             try:
-                embedding = np.load(self.storage.resolve(row["embedding_path"]))
-            except (OSError, ValueError):
+                embedding = self.storage.load_npy(row["embedding_path"])
+            except (OSError, ValueError, CryptoError) as exc:
+                # Verschlüsselte Datei mit fremdem/fehlendem Master-Key: Profil
+                # überspringen, statt die ganze Session scheitern zu lassen.
+                logger.warning("Voice-Profil %s nicht lesbar: %s", row["id"], exc)
+                continue
+            if embedding is None:
                 continue
             profiles.append(
                 {
@@ -459,9 +485,9 @@ class PipelineRunner:
             if group.embedding is not None:
                 target = self.storage.cluster_embedding_path(session_id, group.key)
                 try:
-                    np.save(target, group.embedding)
+                    self.storage.save_npy(target, group.embedding)
                     embedding_path = self.storage.relative(target)
-                except OSError as exc:
+                except (OSError, ValueError) as exc:
                     logger.warning("Embedding konnte nicht gespeichert werden: %s", exc)
 
             for draft in group.drafts:
