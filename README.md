@@ -144,6 +144,29 @@ Optionen: `-NoBuild`, `-SkipModelPull`, `-SkipModelDownload`, `-NoBrowser`,
 `-Record` (startet direkt eine Aufnahme), `-Gui` (öffnet das Aufnahme-Fenster),
 `-Source mic|system|split|mixed`.
 
+### Setup-Assistent (Einrichtung in vier Schritten)
+
+`smemo.pyw` → **„Setup-Assistent“** (oder `smemo.cmd` → Knopf oben rechts):
+
+1. **Voraussetzungen** – Docker/Compose, Client-Umgebung, Modelle prüfen/installieren
+   (läuft im Hauptfenster, Protokoll dort).
+2. **Netzwerk & TLS** – nur lokal oder LAN mit TLS; erzeugt lokale CA +
+   Server-Zertifikat inkl. Export/Anleitung (`certs/INSTALL.txt`).
+3. **Modelle (Hardware)** – liest CPU-Kerne, RAM und Grafikkarte und **empfiehlt ein
+   Whisper-Modell**: schwache Hardware → `tiny`/`base`, mittlere → `small`, viel
+   RAM/GPU → `medium`/`large-v3` (mit `cuda`/`float16`, wenn eine NVIDIA-GPU mit
+   genug VRAM gefunden wird). Alternativen (schneller/genauer) sind wählbar; das
+   passende Ollama-LLM wird mitgesetzt. „Modell übernehmen“ schreibt
+   `whisper_model`, `whisper_device`, `whisper_compute_type`, `ollama_model`
+   in `config.json`.
+4. **Datenbank** – SQLite (Standard, aktiv) oder PostgreSQL / MariaDB / SQL Server.
+   **„Verbindung testen“** prüft die Angaben; **„Treiber installieren“** holt einen
+   fehlenden Python-Treiber per `pip` (Ziel wählbar: dieses Python zum Testen/Anlegen
+   oder die Backend-Umgebung `.venv`); **„Datenbank anlegen“** führt ein geprüftes
+   `CREATE DATABASE` aus (SQLite legt die Datei an). Die Werte landen als
+   `SMEMO_DB_*` in der `.env`. Server-Datenbanken sind **vorbereitet** –
+   das Backend nutzt weiterhin SQLite, Details in [`docs/DATABASE.md`](docs/DATABASE.md).
+
 ### Aufnahme-Fenster (GUI)
 
 ```powershell

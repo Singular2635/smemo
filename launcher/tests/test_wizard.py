@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
 
 from launcher.config import read_env
+from launcher.database import DatabaseSettings
 from launcher.wizard import (
     LanSettings,
+    apply_database_settings,
     apply_lan_settings,
+    apply_model_values,
     build_env_values,
     certificate_arguments,
     normalize_hostname,
@@ -85,3 +89,48 @@ def test_apply_lan_settings_writes_env(tmp_path: Path) -> None:
     assert values["SMEMO_PUBLIC_ORIGIN"] == "https://smemo.lan:8443"
     assert values["SMEMO_LAN_BIND"] == "0.0.0.0"
     assert values["SMEMO_PORT"] == "8080"
+
+
+def test_apply_model_values_writes_config_json(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    path = apply_model_values(
+        {
+            "whisper_model": "small",
+            "ollama_model": "llama3.2:3b",
+            "unbekannt": "ignoriert",
+        },
+        root=root,
+    )
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["whisper_model"] == "small"
+    assert data["ollama_model"] == "llama3.2:3b"
+    # Unbekannte Schlüssel werden nicht übernommen …
+    assert "unbekannt" not in data
+    # … bekannte Felder (Defaults) bleiben vollständig vorhanden.
+    assert "speaker_match_threshold" in data
+    assert "whisper_device" in data
+
+
+def test_apply_database_settings_writes_env(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / ".env").write_text("SMEMO_API_TOKEN=test-token\n", encoding="utf-8")
+    path = apply_database_settings(
+        DatabaseSettings(
+            engine="mariadb",
+            host="db.local",
+            port=3307,
+            name="smemo",
+            user="smemo",
+            password="geheim",
+        ),
+        root=root,
+    )
+    values = read_env(path)
+    assert values["SMEMO_DB_ENGINE"] == "mariadb"
+    assert values["SMEMO_DB_HOST"] == "db.local"
+    assert values["SMEMO_DB_PORT"] == "3307"
+    assert values["SMEMO_DB_PASSWORD"] == "geheim"
+    # Bestehende Werte bleiben erhalten.
+    assert values["SMEMO_API_TOKEN"] == "test-token"

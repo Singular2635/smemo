@@ -25,7 +25,9 @@ from pathlib import Path
 
 from .commands import CommandResult, run_capture
 from .config import ensure_env, read_env, write_env
+from .database import DatabaseSettings, env_values as database_env_values
 from .paths import project_root
+from .settings import DEFAULTS, load_config, save_config
 
 HOST_RE = re.compile(r"^(?!-)[a-zA-Z0-9.-]{1,253}(?<!-)$")
 DEFAULT_LAN_HOST = "smemo.lan"
@@ -216,13 +218,43 @@ def apply_lan_settings(
     return result
 
 
+def apply_model_values(
+    values: dict[str, object], *, root: Path | None = None
+) -> Path:
+    """Modell-Empfehlung (Hardware) in ``config.json`` schreiben.
+
+    Nur bekannte Einstellungen werden übernommen – so kann die Empfehlung nichts
+    kaputt machen, was der Launcher nicht kennt.
+    """
+    base = Path(root) if root is not None else project_root()
+    current = load_config(base)
+    for key, value in values.items():
+        if key in DEFAULTS:
+            current[key] = value
+    return save_config(current, base)
+
+
+def apply_database_settings(
+    settings: DatabaseSettings, *, root: Path | None = None
+) -> Path:
+    """Datenbank-Auswahl in die ``.env`` schreiben (Passwort nur dort)."""
+    base = Path(root) if root is not None else project_root()
+    env_path = base / ".env"
+    ensure_env(env_path)
+    merged = {**read_env(env_path), **database_env_values(settings)}
+    write_env(merged, env_path)
+    return env_path
+
+
 __all__ = [
     "DEFAULT_LAN_HOST",
     "DEFAULT_PFX_PASSWORD",
     "DEFAULT_TLS_PORT",
     "LanSettings",
     "WizardResult",
+    "apply_database_settings",
     "apply_lan_settings",
+    "apply_model_values",
     "backend_python",
     "build_env_values",
     "certificate_arguments",

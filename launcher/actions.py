@@ -17,6 +17,7 @@ from typing import Any
 
 from .commands import CommandRunner, OutputSink, run_capture
 from .config import base_url, ensure_env, read_env
+from .database import install_command, verify_command
 from .paths import (
     WINDOWS,
     docker_desktop_path,
@@ -379,6 +380,52 @@ class LauncherActions:
                     "Hinweis: Programm-Audio (proc-tap) fehlt – die App-Auswahl bleibt aus."
                 )
         return True
+
+    # -- Datenbank-Treiber ---------------------------------------------------
+    def backend_python(self) -> Path:
+        """Python der Backend-Umgebung (``.venv``) – dort gehört der DB-Treiber hin."""
+        for candidate in (
+            self.root / ".venv" / "Scripts" / "python.exe",
+            self.root / ".venv" / "bin" / "python",
+        ):
+            if candidate.is_file():
+                return candidate
+        return Path(sys.executable)
+
+    def install_database_driver(self, engine: str, *, target: str = "backend") -> bool:
+        """DB-Treiber per ``pip`` installieren (Ausgabe im Launcher-Protokoll).
+
+        ``target="backend"`` nutzt die Backend-Umgebung (``.venv``), ``"this"``
+        das laufende Python (nur für den Verbindungstest im Assistenten).
+        """
+        python = self.backend_python() if target == "backend" else Path(sys.executable)
+        try:
+            command = install_command(python, engine)
+            verify = verify_command(python, engine)
+        except ValueError as exc:
+            self.on_output(str(exc))
+            return False
+        self.on_output(f"Installiere Datenbank-Treiber für {engine} in {python} …")
+        try:
+            has_pip = self.runner.run([str(python), "-m", "pip", "--version"]).ok
+        except Exception:  # noqa: BLE001 - fehlendes pip wird unten nachgeholt
+            has_pip = False
+        if not has_pip:
+            self.on_output("pip fehlt in dieser Umgebung – versuche ensurepip …")
+            self.runner.run([str(python), "-m", "ensurepip", "--upgrade"])
+        if not self.runner.run(command).ok:
+            self.on_output("Installation fehlgeschlagen. Manuell: " + " ".join(command))
+            return False
+        try:
+            verified = self.runner.run(verify).ok
+        except Exception:  # noqa: BLE001 - Prüfung ist optional
+            verified = False
+        self.on_output(
+            "Treiber installiert und importierbar."
+            if verified
+            else "pip meldet Erfolg, der Import schlägt aber fehl – bitte Umgebung prüfen."
+        )
+        return verified
 
     # -- Installation --------------------------------------------------------
     def install(self, *, rebuild: bool = True, with_client: bool = True) -> bool:
