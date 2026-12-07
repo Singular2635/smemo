@@ -36,6 +36,7 @@ class LauncherApp:
         self.buttons: dict[str, ttk.Button] = {}
         self._busy = False
         self._closing = False
+        self._docker_ok = True
         self._status_job: str | None = None
         self._poll_job: str | None = None
 
@@ -149,14 +150,28 @@ class LauncherApp:
         docker = "Docker bereit" if status.get("docker") else "Docker nicht bereit"
         client = "Client bereit" if status.get("client") else "Client fehlt"
         self.hint_meta.configure(text=f"{docker} · {client} · {status.get('url')}")
+        self._docker_ok = bool(status.get("docker"))
+        if self._docker_ok:
+            self.docker_label.configure(text="", foreground=self.colors["bad"])
+        else:
+            reason = str(status.get("docker_problem") or "Docker läuft nicht.").strip()
+            self.docker_label.configure(
+                text=(
+                    "Backend kann nicht gestartet werden, weil Docker nicht "
+                    f"gestartet werden kann: {reason}"
+                ),
+                foreground=self.colors["bad"],
+            )
+        self._sync_buttons()
 
     def _set_state(self, text: str, color: str) -> None:
         self.state_label.configure(text=text, foreground=color)
 
     def _sync_buttons(self) -> None:
-        state = "disabled" if self._busy else "normal"
-        for button in self.buttons.values():
-            button.configure(state=state)
+        for key, button in self.buttons.items():
+            # Backend-Start ist ohne Docker nicht möglich (sonst nur Fehlermeldung).
+            disabled = self._busy or (key == "backend" and not self._docker_ok)
+            button.configure(state="disabled" if disabled else "normal")
 
     def _log(self, message: str) -> None:
         if self._closing:
@@ -290,10 +305,20 @@ class LauncherApp:
             font=("Segoe UI", 9),
         )
         self.state_label.pack(fill="x", pady=(4, 0))
+        self.docker_label = tk.Label(
+            wrap,
+            text="",
+            background=self.colors["bg"],
+            foreground=self.colors["bad"],
+            font=("Segoe UI", 9),
+            wraplength=880,
+            justify="left",
+            anchor="w",
+        )
+        self.docker_label.pack(fill="x", pady=(2, 0))
 
         self._build_server_card(wrap)
         self._build_record_card(wrap)
-        self._build_all_card(wrap)
         self._build_setup_card(wrap)
         self._build_log_card(wrap)
         self._sync_buttons()
@@ -337,34 +362,6 @@ class LauncherApp:
             "Mikrofon, Ausgänge und Programme (z. B. Teams) wählen, Pegel prüfen, "
             "Aufnahme starten/pausieren/stoppen.",
         )
-
-    def _build_all_card(self, parent: tk.Widget) -> None:
-        inner = self._card(parent)
-        self._title(inner, "ALLES IN EINEM")
-        row = tk.Frame(inner, background=self.colors["card"])
-        row.pack(fill="x", pady=(8, 0))
-        self._button(
-            row,
-            "all",
-            "Alles starten",
-            self._cmd_start_all,
-            style="Accent.TButton",
-            padx=(0, 14),
-        )
-        self.browser_var = tk.BooleanVar(value=True)
-        self.recorder_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(
-            row,
-            text="Browser öffnen",
-            variable=self.browser_var,
-            style="Card.TCheckbutton",
-        ).pack(side="left", padx=(0, 10))
-        ttk.Checkbutton(
-            row,
-            text="Aufnahme-Fenster öffnen",
-            variable=self.recorder_var,
-            style="Card.TCheckbutton",
-        ).pack(side="left")
 
     def _build_setup_card(self, parent: tk.Widget) -> None:
         inner = self._card(parent)
@@ -501,17 +498,6 @@ class LauncherApp:
         self._run(
             "Fehlendes installieren",
             lambda: self.actions.install(rebuild=rebuild),
-        )
-
-    def _cmd_start_all(self) -> None:
-        browser = bool(self.browser_var.get())
-        recorder = bool(self.recorder_var.get())
-        rebuild = bool(self.rebuild_var.get())
-        self._run(
-            "Alles starten",
-            lambda: self.actions.start_everything(
-                open_browser=browser, open_recorder=recorder, rebuild=rebuild
-            ),
         )
 
     def _on_close(self) -> None:

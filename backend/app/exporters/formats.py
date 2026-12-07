@@ -1,4 +1,4 @@
-"""Export-Formate: Markdown, TXT, JSON, SRT.
+"""Export-Formate: Markdown, TXT, JSON, SRT und PDF.
 
 Erweiterbar: neue Builder-Funktion schreiben und in ``EXPORTERS`` eintragen;
 API/UI zeigen das Format automatisch an (``GET /api/exports/formats``).
@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..utils import human_duration, ms_to_srt_timestamp, ms_to_timestamp
+from .documents import transcript_pdf
 
 
 @dataclass(slots=True, frozen=True)
@@ -25,6 +26,7 @@ class ExportFormat:
 FORMATS: dict[str, ExportFormat] = {
     "markdown": ExportFormat("markdown", "Markdown", "md", "text/markdown; charset=utf-8"),
     "text": ExportFormat("text", "Klartext", "txt", "text/plain; charset=utf-8"),
+    "pdf": ExportFormat("pdf", "PDF", "pdf", "application/pdf"),
     "json": ExportFormat("json", "JSON", "json", "application/json; charset=utf-8"),
     "srt": ExportFormat("srt", "Untertitel (SRT)", "srt", "application/x-subrip; charset=utf-8"),
 }
@@ -172,11 +174,22 @@ def build_srt(
     return "\n".join(blocks)
 
 
-EXPORTERS: dict[str, Callable[..., str]] = {
+def build_pdf(
+    session: dict[str, Any],
+    segments: list[dict[str, Any]],
+    clusters: list[dict[str, Any]],
+    analyses: list[dict[str, Any]],
+) -> bytes:
+    """Aufnahme inkl. Transkript und Auswertungen als PDF (ohne Zusatzbibliothek)."""
+    return transcript_pdf(session, segments, analyses)
+
+
+EXPORTERS: dict[str, Callable[..., str | bytes]] = {
     "markdown": build_markdown,
     "text": build_text,
     "json": build_json,
     "srt": build_srt,
+    "pdf": build_pdf,
 }
 
 
@@ -193,5 +206,6 @@ def export_session(
     if exporter is None or export_format is None:
         raise KeyError(f"Unbekanntes Exportformat '{format_key}'.")
     content = exporter(session, segments, clusters, analyses)
-    return content.encode("utf-8"), export_format
+    payload = content if isinstance(content, bytes) else content.encode("utf-8")
+    return payload, export_format
 

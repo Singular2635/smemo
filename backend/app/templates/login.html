@@ -1,26 +1,33 @@
 {% extends "base.html" %}
 {% block title %}Anmelden – Smemo{% endblock %}
-{% block scripts %}<script src="/static/page-login.js" defer></script>{% endblock %}
+{% block scripts %}<script src="/static/page-login.js?v={{ asset_version }}" defer></script>{% endblock %}
 
 {% block content %}
 <section class="panel narrow">
   <h1>Anmelden</h1>
-  <p class="muted">
-    Diese Instanz verlangt einen API-Token. Er steht in der Datei <code>.env</code>
-    im Smemo-Ordner, Zeile <code>SMEMO_API_TOKEN=…</code> – das Startskript hat ihn
-    beim ersten Lauf automatisch erzeugt.
-  </p>
-  <p class="muted">
-    Anzeigen: <code>.\scripts\show-token.ps1</code> &nbsp;·&nbsp; der Token gilt als
-    HttpOnly-Cookie 12 Stunden.
-  </p>
+  <p class="muted" id="login-hint">Bitte mit Benutzername und Passwort anmelden.</p>
+
   <form id="login-form" class="form">
-    <label>Token
-      <input type="password" id="token-input" autocomplete="current-password" required
-             placeholder="z. B. pHlMeCn3fBd3…" />
+    <label id="username-field">Benutzername
+      <input type="text" id="username-input" autocomplete="username" minlength="3" />
+    </label>
+    <label id="password-field">Passwort
+      <input type="password" id="password-input" autocomplete="current-password" />
     </label>
     <button type="submit" class="button primary">Anmelden</button>
   </form>
+
+  <hr class="login-separator hidden" id="login-separator" />
+  <p class="muted hidden" id="token-hint">
+    Alternativ der gemeinsame API-Token aus <code>.env</code> (Break-Glass-Zugang).
+  </p>
+  <form id="token-form" class="form hidden">
+    <label>API-Token
+      <input type="password" id="token-input" autocomplete="current-password" />
+    </label>
+    <button type="submit" class="button ghost">Mit Token anmelden</button>
+  </form>
+
   <p class="error-line hidden" id="login-error"></p>
 </section>
 {% endblock %}

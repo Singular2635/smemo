@@ -63,6 +63,9 @@ def settings(tmp_path: Path) -> Settings:
         mock_pipeline=False,
         max_upload_mb=8,
         max_chunk_mb=4,
+        # Altbetrieb (Shared-Token) für die bestehende Suite; die
+        # Mehrbenutzer-Tests bringen ihre eigenen Fixtures mit.
+        multi_user=False,
     )
 
 
@@ -75,6 +78,7 @@ def token_settings(tmp_path: Path) -> Settings:
         diarization_engine="mock",
         llm_backend="mock",
         api_token="test-token-123",
+        multi_user=False,
     )
 
 

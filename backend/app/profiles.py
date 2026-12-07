@@ -22,18 +22,20 @@ def remember_voice(
     name: str,
     vector: np.ndarray,
     sample_seconds: float = 0.0,
+    user_id: str | None = None,
 ) -> dict | None:
     """Speichert/aktualisiert ein Stimmprofil unter ``name``.
 
-    Existiert bereits ein Profil gleichen Namens, wird das Embedding gemittelt –
-    so verbessert jede Korrektur die Wiedererkennung in späteren Aufnahmen.
+    Existiert bereits ein Profil gleichen Namens (desselben Benutzers), wird das
+    Embedding gemittelt – so verbessert jede Korrektur die Wiedererkennung in
+    späteren Aufnahmen.
     """
     clean_name = (name or "").strip()[:80]
     normalized = _normalize(vector)
     if not clean_name or normalized is None:
         return None
 
-    existing = repo.find_profile_by_name(db, clean_name)
+    existing = repo.find_profile_by_name(db, clean_name, user_id=user_id)
     profile_id = str(existing["id"]) if existing else repo.new_id()
     target = storage.profile_path(profile_id)
 
@@ -59,6 +61,7 @@ def remember_voice(
         name=clean_name,
         embedding_path=storage.relative(target),
         sample_seconds=float(sample_seconds),
+        user_id=user_id,
     )
 
 

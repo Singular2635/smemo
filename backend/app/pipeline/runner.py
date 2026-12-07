@@ -318,9 +318,13 @@ class PipelineRunner:
             )
         return prepared
 
-    def _load_profiles(self) -> list[dict[str, Any]]:
+    def _load_profiles(self, session_id: str) -> list[dict[str, Any]]:
+        """Voice-Profile des Session-Besitzers (Mandantentrennung)."""
+        session = repo.get_session(self.db, session_id) or {}
+        owner = session.get("user_id")
+        scope = str(owner) if owner else None
         profiles: list[dict[str, Any]] = []
-        for row in repo.list_profiles(self.db):
+        for row in repo.list_profiles(self.db, user_id=scope):
             try:
                 embedding = np.load(self.storage.resolve(row["embedding_path"]))
             except (OSError, ValueError):
@@ -354,7 +358,7 @@ class PipelineRunner:
         rows: list[dict[str, Any]] = []
         drafts: list[ClusterDraft] = []
         diarization_used = False
-        profiles = self._load_profiles()
+        profiles = self._load_profiles(session_id)
         embedding_ready = self.engines.embedding.status().available
         diarization_ready = self.engines.diarization.status().available
         track_hint = self._track_speaker_hint(speaker_hint, transcribed)

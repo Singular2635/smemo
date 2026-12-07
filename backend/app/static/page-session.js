@@ -17,7 +17,14 @@
   let sourceOk = false;
   let lastData = null;
   let transcriptQuery = "";
+  // Ein-/Ausklappen bleibt auch nach einem Neuladen erhalten (pro Aufnahme).
+  const COLLAPSE_KEY = "smemo:transcript-collapsed:" + sessionId;
   let transcriptCollapsed = false;
+  try {
+    transcriptCollapsed = window.localStorage.getItem(COLLAPSE_KEY) === "1";
+  } catch (error) {
+    /* Privatmodus/blockierter Speicher – Zustand bleibt nur im Speicher */
+  }
 
   const ROLE_LABELS = {
     microphone: "Mikrofon (ich)",
@@ -211,12 +218,23 @@
   });
 
   // Transkript: Suche und Ein-/Ausklappen (Zustand bleibt beim Polling erhalten).
+  function persistCollapsed() {
+    try {
+      window.localStorage.setItem(COLLAPSE_KEY, transcriptCollapsed ? "1" : "0");
+    } catch (error) {
+      /* Privatmodus/blockierter Speicher – kein Fehler für die Seite */
+    }
+  }
+
   const transcriptSearch = document.getElementById("transcript-search");
   if (transcriptSearch) {
     transcriptSearch.addEventListener("input", function () {
       transcriptQuery = transcriptSearch.value.trim();
       // Beim Suchen automatisch ausklappen – sonst sieht man keine Treffer.
-      if (transcriptQuery) transcriptCollapsed = false;
+      if (transcriptQuery && transcriptCollapsed) {
+        transcriptCollapsed = false;
+        persistCollapsed();
+      }
       if (lastData) renderTranscript(lastData);
       else updateTranscriptUi(0, 0);
     });
@@ -226,6 +244,7 @@
   if (transcriptToggle) {
     transcriptToggle.addEventListener("click", function () {
       transcriptCollapsed = !transcriptCollapsed;
+      persistCollapsed();
       if (lastData) renderTranscript(lastData);
       else updateTranscriptUi(0, 0);
     });
@@ -282,7 +301,7 @@
     renderProgress(data);
     renderTrackSelect(data);
 
-    document.querySelectorAll("#export-bar a").forEach(function (link) {
+    document.querySelectorAll("a.export-link").forEach(function (link) {
       link.href = "/api/sessions/" + sessionId + "/export?format=" + link.dataset.format;
     });
     document.getElementById("segment-count").textContent = (data.segments || []).length + " Segmente";

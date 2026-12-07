@@ -33,6 +33,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     original_filename TEXT NOT NULL DEFAULT '',
     diarization_used INTEGER NOT NULL DEFAULT 0,
     speaker_count    INTEGER NOT NULL DEFAULT 0,
+    user_id          TEXT,
     created_at       TEXT NOT NULL,
     updated_at       TEXT NOT NULL,
     completed_at     TEXT
@@ -81,11 +82,36 @@ CREATE TABLE IF NOT EXISTS speaker_clusters (
 
 CREATE TABLE IF NOT EXISTS voice_profiles (
     id             TEXT PRIMARY KEY,
+    user_id        TEXT,
     name           TEXT NOT NULL,
     embedding_path TEXT NOT NULL,
     sample_seconds REAL NOT NULL DEFAULT 0,
     created_at     TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS users (
+    id             TEXT PRIMARY KEY,
+    username       TEXT NOT NULL UNIQUE,
+    password_hash  TEXT NOT NULL,
+    role           TEXT NOT NULL DEFAULT 'user',
+    dek_wrapped    TEXT NOT NULL,
+    is_active      INTEGER NOT NULL DEFAULT 1,
+    must_change_password INTEGER NOT NULL DEFAULT 0,
+    failed_attempts INTEGER NOT NULL DEFAULT 0,
+    locked_until   TEXT,
+    created_at     TEXT NOT NULL,
+    last_login     TEXT
+);
+
+CREATE TABLE IF NOT EXISTS auth_sessions (
+    token_hash     TEXT PRIMARY KEY,
+    user_id        TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    csrf_token     TEXT NOT NULL,
+    created_at     TEXT NOT NULL,
+    expires_at     TEXT NOT NULL,
+    idle_expires_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_auth_sessions_user ON auth_sessions(user_id);
 
 CREATE TABLE IF NOT EXISTS analyses (
     id            TEXT PRIMARY KEY,
@@ -198,6 +224,10 @@ class Database:
             self.execute(
                 "ALTER TABLE sessions ADD COLUMN language_report TEXT NOT NULL DEFAULT '{}'"
             )
+        # Benutzer-Zuordnung (Mehrbenutzer-Betrieb); Bestand wird beim
+        # Admin-Bootstrap übernommen.
+        if "user_id" not in session_columns:
+            self.execute("ALTER TABLE sessions ADD COLUMN user_id TEXT")
         # Bestehende, abgeschlossene Sessions gelten als vollständig.
         self.execute("UPDATE sessions SET progress = 100 WHERE status = 'completed' AND progress = 0")
 
@@ -211,6 +241,16 @@ class Database:
                 self.execute(
                     f"ALTER TABLE custom_prompts ADD COLUMN {column} TEXT NOT NULL DEFAULT ''"
                 )
+
+        profile_columns = {row["name"] for row in self.query("PRAGMA table_info(voice_profiles)")}
+        if "user_id" not in profile_columns:
+            self.execute("ALTER TABLE voice_profiles ADD COLUMN user_id TEXT")
+
+        # Indizes auf Migrations-Spalten erst hier anlegen: ältere Datenbanken
+        # kennen ``user_id`` noch nicht, ``CREATE INDEX`` würde sonst mit
+        # "no such column: user_id" abbrechen (Serverstart fehlgeschlagen).
+        self.execute("CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id)")
+        self.execute("CREATE INDEX IF NOT EXISTS idx_profiles_user ON voice_profiles(user_id)")
 
     # -- Async-Brücke --------------------------------------------------------
     async def run(self, func: Callable[..., T], *args: Any, **kwargs: Any) -> T:

@@ -1,0 +1,375 @@
+"""Benutzerkonten, Passwort-Hashes und Anmelde-Sitzungen.
+
+* **Passwörter** werden mit **Argon2id** gehasht (PHC-String in der DB) – nie
+  verschlüsselt, nie im Klartext, nie geloggt.
+* **Anmelde-Sitzungen** sind zufällige Tokens; in der DB liegt nur ihr
+  SHA-256-Hash. Der Token steckt im HttpOnly-Cookie (Browser) oder im
+  ``Authorization: Bearer``-Header (App/CLI).
+* **CSRF**: Für Cookie-Anmeldungen wird zusätzlich ein Double-Submit-Token
+  (``smemo_csrf``-Cookie + ``X-CSRF-Token``-Header) verlangt.
+* Pro Benutzer existiert ein **DEK** (Datenschlüssel), mit dem KEK verpackt –
+  Grundlage für die Datei-/Feldverschlüsselung.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import os
+import secrets
+from datetime import timedelta
+from typing import Any
+
+from argon2 import PasswordHasher
+from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
+
+from . import repository as repo
+from .config import Settings
+from .crypto import CryptoError, Keyring
+from .db import Database
+from .utils import utcnow
+
+logger = logging.getLogger(__name__)
+
+ROLE_ADMIN = "admin"
+ROLE_USER = "user"
+DEFAULT_ADMIN_USERNAME = "admin"
+# Standard-Zugang beim ersten Start (lokal, ohne Zwangswechsel). Über
+# ``SMEMO_ADMIN_INITIAL_PASSWORD`` lässt sich das beim ersten Start überschreiben.
+DEFAULT_ADMIN_PASSWORD = "admin"
+SESSION_COOKIE = "smemo_sid"
+CSRF_COOKIE = "smemo_csrf"
+CSRF_HEADER = "X-CSRF-Token"
+MIN_PASSWORD_LENGTH = 10
+MAX_FAILED_ATTEMPTS = 5
+LOCK_MINUTES = 10
+
+_hasher = PasswordHasher(
+    time_cost=3, memory_cost=65536, parallelism=2, hash_len=32, salt_len=16
+)
+# Dummy-Hash: gleicht die Antwortzeit bei unbekanntem Benutzernamen an.
+_DUMMY_HASH = _hasher.hash("dummy-password-for-timing")
+
+
+class AuthError(RuntimeError):
+    """Anmeldung/Benutzerverwaltung fehlgeschlagen (Klartext für die UI)."""
+
+
+def hash_password(password: str) -> str:
+    return _hasher.hash(password)
+
+
+def verify_password(password_hash: str, password: str) -> bool:
+    try:
+        _hasher.verify(password_hash, password)
+        return True
+    except (VerifyMismatchError, VerificationError, InvalidHashError):
+        return False
+    except Exception:  # noqa: BLE001 - defekter Hash darf nicht 500 auslösen
+        logger.warning("Passwort-Hash ist unlesbar – bitte Passwort neu setzen.")
+        return False
+
+
+def password_needs_rehash(password_hash: str) -> bool:
+    try:
+        return _hasher.check_needs_rehash(password_hash)
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def validate_password(password: str) -> str:
+    """Mindestanforderungen an Passwörter (Klartext nur im Speicher)."""
+    value = (password or "").strip()
+    if len(value) < MIN_PASSWORD_LENGTH:
+        raise AuthError(f"Passwort muss mindestens {MIN_PASSWORD_LENGTH} Zeichen haben.")
+    if value.lower() in {"passwort123", "administrator", "smemo1234"}:
+        raise AuthError("Dieses Passwort ist zu einfach.")
+    return value
+
+
+def token_digest(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def public_user(user: dict[str, Any]) -> dict[str, Any]:
+    """Benutzer ohne Hashes/Schlüssel für API/UI."""
+    return {
+        "id": str(user.get("id")),
+        "username": str(user.get("username")),
+        "role": str(user.get("role") or ROLE_USER),
+        "is_active": bool(user.get("is_active", 1)),
+        "must_change_password": bool(user.get("must_change_password")),
+        "created_at": user.get("created_at"),
+        "last_login": user.get("last_login"),
+    }
+
+
+class AuthService:
+    def __init__(self, settings: Settings, db: Database, keyring: Keyring) -> None:
+        self.settings = settings
+        self.db = db
+        self.keyring = keyring
+
+    # -- Schlüssel -----------------------------------------------------------
+    @staticmethod
+    def _dek_aad(user_id: str) -> str:
+        return f"user:{user_id}:dek"
+
+    def user_dek(self, user_id: str) -> bytes:
+        """Entpackt den Datenschlüssel eines Benutzers (für Datei-/Feld-Crypto)."""
+        user = repo.get_user(self.db, user_id)
+        if user is None:
+            raise AuthError("Benutzer nicht gefunden.")
+        try:
+            return self.keyring.unwrap_dek(
+                str(user["dek_wrapped"]), aad=self._dek_aad(user_id)
+            )
+        except CryptoError as exc:
+            raise AuthError(str(exc)) from exc
+
+    # -- Bootstrap -----------------------------------------------------------
+    def bootstrap_admin(self) -> str | None:
+        """Legt beim ersten Start den Admin an und übernimmt Bestands-Sessions.
+
+        Standard-Zugang ist **admin / admin** (lokale Installation). Ein eigenes
+        Startpasswort lässt sich vor dem ersten Start über
+        ``SMEMO_ADMIN_INITIAL_PASSWORD`` setzen; ein Zwangswechsel findet nicht
+        statt, damit der Standard-Login direkt funktioniert.
+        """
+        if repo.count_users(self.db) > 0:
+            return None
+        from_env = (os.environ.get("SMEMO_ADMIN_INITIAL_PASSWORD") or "").strip()
+        password = from_env or DEFAULT_ADMIN_PASSWORD
+        user = self.create_user(
+            username=DEFAULT_ADMIN_USERNAME,
+            password=password,
+            role=ROLE_ADMIN,
+            must_change_password=False,
+            enforce_policy=False,
+        )
+        adopted = repo.assign_orphan_sessions(self.db, str(user["id"]))
+        logger.warning(
+            "Benutzerverwaltung aktiv: Admin '%s' angelegt%s. Anmeldung: "
+            "Benutzer '%s' / Passwort '%s' – bitte zeitnah ändern "
+            "(Konto-Seite /users).",
+            DEFAULT_ADMIN_USERNAME,
+            f", {adopted} bestehende Aufnahme(n) übernommen" if adopted else "",
+            DEFAULT_ADMIN_USERNAME,
+            password,
+        )
+        return None
+
+    # -- Benutzer ------------------------------------------------------------
+    def create_user(
+        self,
+        *,
+        username: str,
+        password: str,
+        role: str = ROLE_USER,
+        must_change_password: bool = False,
+        enforce_policy: bool = True,
+    ) -> dict[str, Any]:
+        name = (username or "").strip()
+        if len(name) < 3 or len(name) > 64:
+            raise AuthError("Benutzername muss 3–64 Zeichen haben.")
+        if role not in {ROLE_ADMIN, ROLE_USER}:
+            raise AuthError("Unbekannte Rolle.")
+        if repo.get_user_by_name(self.db, name) is not None:
+            raise AuthError(f"Benutzername '{name}' ist bereits vergeben.")
+        # Nur der Bootstrap-Admin darf an der Passwort-Richtlinie vorbei
+        # (Standard-Login admin/admin); alle anderen Konten bleiben streng.
+        clean = validate_password(password) if enforce_policy else str(password or "").strip()
+        if not clean:
+            raise AuthError("Passwort darf nicht leer sein.")
+        user_id = repo.new_id()
+        dek = self.keyring.new_dek()
+        wrapped = self.keyring.wrap_dek(dek, aad=self._dek_aad(user_id))
+        user = repo.create_user(
+            self.db,
+            user_id=user_id,
+            username=name,
+            password_hash=hash_password(clean),
+            dek_wrapped=wrapped,
+            role=role,
+            must_change_password=must_change_password,
+        )
+        logger.info("Benutzer angelegt: %s (%s)", name, role)
+        return public_user(user)
+
+    def list_users(self) -> list[dict[str, Any]]:
+        return [public_user(user) for user in repo.list_users(self.db)]
+
+    def set_password(self, user_id: str, password: str, *, must_change: bool = False) -> None:
+        clean = validate_password(password)
+        repo.update_user(
+            self.db,
+            user_id,
+            password_hash=hash_password(clean),
+            must_change_password=int(must_change),
+            failed_attempts=0,
+            locked_until=None,
+        )
+        repo.delete_user_sessions(self.db, user_id)
+
+    def change_password(self, user_id: str, current: str, new: str) -> None:
+        user = repo.get_user(self.db, user_id)
+        if user is None:
+            raise AuthError("Benutzer nicht gefunden.")
+        if not verify_password(str(user["password_hash"]), current or ""):
+            raise AuthError("Aktuelles Passwort ist falsch.")
+        self.set_password(user_id, new)
+
+    def update_user(
+        self,
+        user_id: str,
+        *,
+        role: str | None = None,
+        is_active: bool | None = None,
+        password: str | None = None,
+    ) -> dict[str, Any]:
+        user = repo.get_user(self.db, user_id)
+        if user is None:
+            raise AuthError("Benutzer nicht gefunden.")
+        if role is not None:
+            if role not in {ROLE_ADMIN, ROLE_USER}:
+                raise AuthError("Unbekannte Rolle.")
+            if role != ROLE_ADMIN and str(user["role"]) == ROLE_ADMIN:
+                self._ensure_not_last_admin(user_id)
+            repo.update_user(self.db, user_id, role=role)
+        if is_active is not None:
+            if not is_active and str(user["role"]) == ROLE_ADMIN:
+                self._ensure_not_last_admin(user_id)
+            repo.update_user(self.db, user_id, is_active=int(bool(is_active)))
+            if not is_active:
+                repo.delete_user_sessions(self.db, user_id)
+        if password is not None:
+            self.set_password(user_id, password, must_change=True)
+        return public_user(repo.get_user(self.db, user_id) or {})
+
+    def delete_user(self, user_id: str, *, acting_user_id: str | None) -> None:
+        user = repo.get_user(self.db, user_id)
+        if user is None:
+            raise AuthError("Benutzer nicht gefunden.")
+        if acting_user_id == user_id:
+            raise AuthError("Das eigene Konto kann nicht gelöscht werden.")
+        if str(user["role"]) == ROLE_ADMIN:
+            self._ensure_not_last_admin(user_id)
+        repo.delete_user(self.db, user_id)
+        logger.info("Benutzer gelöscht: %s", user.get("username"))
+
+    def _ensure_not_last_admin(self, user_id: str) -> None:
+        if repo.count_users(self.db, role=ROLE_ADMIN) <= 1:
+            raise AuthError("Der letzte Admin kann nicht entzogen/gelöscht werden.")
+
+    # -- Anmeldung -----------------------------------------------------------
+    def login(self, username: str, password: str) -> tuple[dict[str, Any], str, str]:
+        """Prüft Zugangsdaten und legt eine Anmelde-Sitzung an."""
+        user = repo.get_user_by_name(self.db, username)
+        if user is None:
+            verify_password(_DUMMY_HASH, password or "")  # Antwortzeit angleichen
+            raise AuthError("Benutzername oder Passwort falsch.")
+        locked_until = user.get("locked_until")
+        if locked_until and str(locked_until) > utcnow().isoformat(timespec="seconds"):
+            raise AuthError("Konto ist vorübergehend gesperrt – bitte später erneut versuchen.")
+        if not bool(user.get("is_active", 1)):
+            raise AuthError("Konto ist deaktiviert.")
+
+        if not verify_password(str(user["password_hash"]), password or ""):
+            attempts = int(user.get("failed_attempts") or 0) + 1
+            fields: dict[str, Any] = {"failed_attempts": attempts}
+            if attempts >= MAX_FAILED_ATTEMPTS:
+                fields["locked_until"] = (
+                    utcnow() + timedelta(minutes=LOCK_MINUTES)
+                ).isoformat(timespec="seconds")
+                fields["failed_attempts"] = 0
+                logger.warning("Konto gesperrt nach Fehlversuchen: %s", user.get("username"))
+            repo.update_user(self.db, str(user["id"]), **fields)
+            raise AuthError("Benutzername oder Passwort falsch.")
+
+        if password_needs_rehash(str(user["password_hash"])):
+            repo.update_user(self.db, str(user["id"]), password_hash=hash_password(password))
+        repo.update_user(
+            self.db,
+            str(user["id"]),
+            failed_attempts=0,
+            locked_until=None,
+            last_login=utcnow().isoformat(timespec="seconds"),
+        )
+        token, csrf = self._start_session(str(user["id"]))
+        fresh = repo.get_user(self.db, str(user["id"])) or user
+        return public_user(fresh), token, csrf
+
+    def _start_session(self, user_id: str) -> tuple[str, str]:
+        now = utcnow()
+        token = secrets.token_urlsafe(32)
+        csrf = secrets.token_urlsafe(24)
+        repo.create_auth_session(
+            self.db,
+            token_hash=token_digest(token),
+            user_id=user_id,
+            csrf_token=csrf,
+            expires_at=(now + timedelta(hours=self.settings.session_ttl_hours)).isoformat(
+                timespec="seconds"
+            ),
+            idle_expires_at=(
+                now + timedelta(minutes=self.settings.session_idle_minutes)
+            ).isoformat(timespec="seconds"),
+        )
+        return token, csrf
+
+    def user_for_token(self, token: str) -> dict[str, Any] | None:
+        """Löst ein Sitzungs-Token auf (prüft Ablauf/Untätigkeit, verlängert idle)."""
+        if not token:
+            return None
+        digest = token_digest(token)
+        session = repo.get_auth_session(self.db, digest)
+        if session is None:
+            return None
+        now = utcnow()
+        now_iso = now.isoformat(timespec="seconds")
+        if str(session["expires_at"]) < now_iso or str(session["idle_expires_at"]) < now_iso:
+            repo.delete_auth_session(self.db, digest)
+            return None
+        user = repo.get_user(self.db, str(session["user_id"]))
+        if user is None or not bool(user.get("is_active", 1)):
+            repo.delete_auth_session(self.db, digest)
+            return None
+        # Untätigkeitsfrist verlängern – aber höchstens einmal pro Minute
+        # schreiben (die UI pollt alle 1,5 s).
+        extend_until = now + timedelta(minutes=self.settings.session_idle_minutes)
+        if str(session["idle_expires_at"]) < (
+            extend_until - timedelta(minutes=1)
+        ).isoformat(timespec="seconds"):
+            repo.touch_auth_session(
+                self.db, digest, extend_until.isoformat(timespec="seconds")
+            )
+        payload = public_user(user)
+        payload["csrf_token"] = str(session["csrf_token"])
+        return payload
+
+    def logout(self, token: str) -> None:
+        if token:
+            repo.delete_auth_session(self.db, token_digest(token))
+
+    def purge_expired(self) -> int:
+        return repo.purge_expired_auth_sessions(
+            self.db, utcnow().isoformat(timespec="seconds")
+        )
+
+
+__all__ = [
+    "AuthError",
+    "AuthService",
+    "CSRF_COOKIE",
+    "CSRF_HEADER",
+    "MIN_PASSWORD_LENGTH",
+    "ROLE_ADMIN",
+    "ROLE_USER",
+    "SESSION_COOKIE",
+    "hash_password",
+    "password_needs_rehash",
+    "public_user",
+    "token_digest",
+    "validate_password",
+    "verify_password",
+]

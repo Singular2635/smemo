@@ -107,17 +107,37 @@ class LauncherActions:
     def compose_ready(self) -> bool:
         return self._capture(["docker", "compose", "version"]).ok
 
+    def docker_problem(self) -> str | None:
+        """Grund, warum Docker nicht nutzbar ist (``None`` = alles bereit).
+
+        Wird beim Start des Launchers und vor dem Backend-Start abgefragt, damit
+        die Oberfläche klar sagen kann: „Backend kann nicht gestartet werden,
+        weil Docker nicht gestartet werden kann.“
+        """
+        if not self._capture(["docker", "--version"]).ok:
+            return "Docker ist nicht installiert (Befehl „docker“ nicht gefunden)."
+        if not self.docker_ready():
+            if WINDOWS and docker_desktop_path() is None:
+                return "Docker Desktop wurde nicht gefunden bzw. Docker läuft nicht."
+            return "Docker läuft nicht (Docker Desktop bzw. Docker-Dienst starten)."
+        if not self.compose_ready():
+            return "docker compose fehlt (Compose-Plugin in Docker Desktop aktivieren)."
+        return None
+
     def client_ready(self) -> bool:
         return venv_python().is_file()
 
     def status(self) -> dict[str, Any]:
         """Kompakter Status für die Kopfzeile (Netz + Docker)."""
         backend_ok, detail = self.health()
+        docker_ok = self.docker_ready()
         return {
             "backend": backend_ok,
             "detail": detail,
             "url": self.url,
-            "docker": self.docker_ready(),
+            "docker": docker_ok,
+            # Grund nur abfragen, wenn Docker nicht bereit ist (spart Aufrufe).
+            "docker_problem": None if docker_ok else self.docker_problem(),
             "client": self.client_ready(),
         }
 
@@ -370,10 +390,18 @@ class LauncherActions:
         self.refresh()
 
         if not self.start_docker():
-            self.on_output("Docker ist nicht verfügbar – Einrichtung abgebrochen.")
+            problem = self.docker_problem() or "Docker ist nicht bereit."
+            self.on_output(
+                "Einrichtung abgebrochen: Backend kann nicht gestartet werden, "
+                f"weil Docker nicht gestartet werden kann ({problem})."
+            )
             return False
-        if not self.compose_ready():
-            self.on_output("docker compose fehlt – bitte Docker aktualisieren.")
+        problem = self.docker_problem()
+        if problem is not None:
+            self.on_output(
+                "Einrichtung abgebrochen: Backend kann nicht gestartet werden, "
+                f"weil Docker nicht gestartet werden kann ({problem})."
+            )
             return False
 
         command = ["docker", "compose", "up", "-d"] + (["--build"] if rebuild else [])
@@ -424,17 +452,28 @@ class LauncherActions:
             for message in messages:
                 self.on_output("  " + message)
             self.refresh()
-        if not self.docker_ready() and not self.start_docker():
-            self.on_output("Docker ist nicht bereit.")
-            return False
-        if not self.compose_ready():
-            self.on_output("docker compose fehlt – bitte Docker aktualisieren.")
+        self._ensure_docker_for_backend()
+        problem = self.docker_problem()
+        if problem is not None:
+            self.on_output(
+                "Backend kann nicht gestartet werden, weil Docker nicht "
+                f"gestartet werden kann ({problem})."
+            )
             return False
         command = ["docker", "compose", "up", "-d"] + (["--build"] if rebuild else [])
         if not self.runner.run(command).ok:
             self.on_output("Backend konnte nicht gestartet werden.")
             return False
         return self.wait_for_health() if wait else True
+
+    def _ensure_docker_for_backend(self) -> None:
+        """Docker bei Bedarf starten – nur wenn die CLI überhaupt vorhanden ist."""
+        if self.docker_ready():
+            return
+        if not self._capture(["docker", "--version"]).ok:
+            return
+        self.on_output("Docker läuft nicht – versuche Docker zu starten …")
+        self.start_docker()
 
     def stop_backend(self) -> bool:
         self.on_output("Stoppe Container …")
@@ -468,22 +507,3 @@ class LauncherActions:
         self.recorder_process = process
         self.on_output(f"Aufnahme-Fenster gestartet (PID {getattr(process, 'pid', '?')}).")
         return process
-
-    def start_everything(
-        self,
-        *,
-        open_browser: bool = True,
-        open_recorder: bool = True,
-        rebuild: bool = False,
-    ) -> bool:
-        self.on_output("== Alles starten ==")
-        if not self.start_backend(rebuild=rebuild):
-            return False
-        if open_browser:
-            self.open_frontend()
-        if open_recorder:
-            try:
-                self.start_recorder()
-            except RuntimeError as exc:
-                self.on_output(str(exc))
-        return True
