@@ -1,0 +1,99 @@
+# Smemo Aufnahme-GUI - startet bei Bedarf das Backend und oeffnet das Fenster.
+#
+#   .\gui.cmd                 Doppelklick: Backend (falls noetig) + Aufnahme-Fenster
+#   .\gui.ps1                 dito aus PowerShell
+#   .\gui.ps1 -NoBackend      Fenster ohne vorherigen Backend-Check oeffnen
+#
+# Im Fenster: Quellen hinzufuegen (Mikrofon, Programm/Ausgabe), Pegel pruefen,
+# Aufnahme starten, pausieren und stoppen.
+param(
+    [switch]$NoBackend,
+    [string]$Api = ""
+)
+
+$ErrorActionPreference = "Stop"
+Set-Location -LiteralPath $PSScriptRoot
+
+function Say($text) { Write-Host "   $text" }
+function Head($text) { Write-Host ""; Write-Host "== $text" -ForegroundColor Cyan }
+function Fail($text) { Write-Host ""; Write-Host "FEHLER: $text" -ForegroundColor Red; exit 1 }
+
+# --- Konfiguration lesen ------------------------------------------------------
+$envPath = Join-Path $PSScriptRoot ".env"
+$settings = @{}
+if (Test-Path -LiteralPath $envPath) {
+    foreach ($line in (Get-Content -LiteralPath $envPath)) {
+        if ($line -match "^\s*([A-Za-z_]+)=(.*)$") { $settings[$matches[1]] = $matches[2].Trim() }
+    }
+}
+$port = "8080"
+if ($settings["SMEMO_PORT"]) { $port = $settings["SMEMO_PORT"] }
+$token = ""
+if ($settings["SMEMO_API_TOKEN"]) { $token = $settings["SMEMO_API_TOKEN"] }
+if (-not $Api) { $Api = "http://127.0.0.1:" + $port }
+$Api = $Api.TrimEnd("/")
+$headers = @{}
+if ($token.Length -gt 0) { $headers["X-API-Token"] = $token }
+
+# --- 1) Backend bereit? -------------------------------------------------------
+if (-not $NoBackend) {
+    Head "Backend pruefen"
+    $healthy = $false
+    for ($i = 0; $i -lt 3; $i++) {
+        try {
+            $health = Invoke-RestMethod -Uri ($Api + "/api/health") -TimeoutSec 3 -Headers $headers
+            if ($health.status -eq "ok") { $healthy = $true; break }
+        } catch {
+            Start-Sleep -Seconds 1
+        }
+    }
+    if (-not $healthy) {
+        Say "Backend antwortet nicht - starte es jetzt (kann beim ersten Mal dauern) ..."
+        & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "start.ps1") -NoBrowser
+        if ($LASTEXITCODE -ne 0) { Fail "Backend konnte nicht gestartet werden." }
+    }
+    Say "Backend bereit: $Api"
+}
+
+# --- 2) Aufnahme-Client -------------------------------------------------------
+Head "Aufnahme-Client pruefen"
+$clientPython = Join-Path $PSScriptRoot ".venv-client\Scripts\python.exe"
+if (-not (Test-Path -LiteralPath $clientPython)) {
+    $python = Get-Command python -ErrorAction SilentlyContinue
+    if ($null -eq $python) { Fail "Python nicht gefunden - bitte Python 3.10+ installieren." }
+    Say "Lege .venv-client an und installiere den Client (einmalig) ..."
+    & python -m venv (Join-Path $PSScriptRoot ".venv-client")
+    & $clientPython -m pip install --disable-pip-version-check --quiet --upgrade pip
+    & $clientPython -m pip install --disable-pip-version-check --quiet -e (Join-Path $PSScriptRoot "client")
+    if ($LASTEXITCODE -ne 0) { Fail "Client-Installation fehlgeschlagen." }
+}
+Say "Client bereit"
+
+# --- 2b) Optionale Erweiterungen ---------------------------------------------
+& $clientPython -c "import sv_ttk" 2>$null
+if ($LASTEXITCODE -ne 0) {
+    Say "Installiere modernes Fenster-Design (sv-ttk, einmalig, klein) ..."
+    & $clientPython -m pip install --disable-pip-version-check --quiet sv-ttk
+    if ($LASTEXITCODE -ne 0) { Say "Hinweis: sv-ttk fehlt - es wird das Fallback-Design genutzt." }
+}
+
+if ([Environment]::OSVersion.Version.Build -ge 19041) {
+    & $clientPython -c "import proctap" 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        Say "Installiere Programm-Audio (proc-tap, einmalig, inkl. scipy ~40 MB) ..."
+        & $clientPython -m pip install --disable-pip-version-check --quiet proc-tap
+        if ($LASTEXITCODE -ne 0) { Say "Hinweis: proc-tap fehlt - Programm-Audio bleibt deaktiviert." }
+    }
+    Say "Programm-Audio bereit"
+} else {
+    Say "Windows zu alt fuer Programm-Audio (benoetigt Windows 10 2004+)"
+}
+
+# --- 3) Fenster starten -------------------------------------------------------
+$env:SMEMO_ROOT = $PSScriptRoot
+$env:SMEMO_API = $Api
+if ($token.Length -gt 0) { $env:SMEMO_TOKEN = $token }
+Head "Aufnahme-Fenster oeffnen"
+Say "Das Fenster bietet Start, Pause, Stopp und Pegel. Schliessen beendet die App."
+& $clientPython -m smemo_client gui
+exit $LASTEXITCODE

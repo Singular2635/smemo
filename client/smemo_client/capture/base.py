@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Protocol, runtime_checkable
+from typing import Protocol, Sequence, runtime_checkable
 
 import numpy as np
 
@@ -43,25 +43,39 @@ class CaptureBackend(Protocol):
     ) -> CaptureStream: ...
 
 
-class MixedStream:
-    """Mischt zwei Streams (Mikro + System) blockweise zu einem Mono-Signal."""
+class MixStream:
+    """Mischt beliebig viele Streams blockweise zu einem Mono-Signal.
 
-    def __init__(self, primary: CaptureStream, secondary: CaptureStream) -> None:
-        self._primary = primary
-        self._secondary = secondary
+    Mehrere Mikrofone (bzw. mehrere Loopback-Geräte) landen so in einer Spur,
+    ohne dass sich die Zeitachse verschiebt: pro Block wird gemittelt.
+    """
+
+    def __init__(self, streams: Sequence[CaptureStream]) -> None:
+        self._streams = list(streams)
+        if not self._streams:
+            raise ValueError("MixStream benötigt mindestens einen Stream.")
 
     def read(self, frames: int) -> np.ndarray:
-        left = self._primary.read(frames)
-        right = self._secondary.read(frames)
-        length = min(left.size, right.size)
+        blocks = [stream.read(frames) for stream in self._streams]
+        length = min(block.size for block in blocks)
         if length == 0:
             return np.zeros(0, dtype=np.float32)
-        mixed = (left[:length] + right[:length]) * 0.5
+        mixed = np.zeros(length, dtype=np.float32)
+        for block in blocks:
+            mixed += block[:length]
+        mixed /= float(len(blocks))
         return np.ascontiguousarray(mixed, dtype=np.float32)
 
     def close(self) -> None:
-        for stream in (self._primary, self._secondary):
+        for stream in self._streams:
             try:
                 stream.close()
             except Exception:  # noqa: BLE001 - Aufräumen darf nicht werfen
                 pass
+
+
+class MixedStream(MixStream):
+    """Mischt zwei Streams (Mikro + System) blockweise zu einem Mono-Signal."""
+
+    def __init__(self, primary: CaptureStream, secondary: CaptureStream) -> None:
+        super().__init__([primary, secondary])

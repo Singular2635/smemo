@@ -32,8 +32,9 @@ gleichwertig möglich – die Schnittstelle ist nur `POST /api/capture/sessions/
 ## 2. Projektstruktur
 
 ```
-start.cmd / start.ps1 Ein-Klick-Start (Docker, .env, Modelle, Browser, optional -Record)
+start.cmd / start.ps1 Ein-Klick-Start (Docker, .env, Modelle, Browser, optional -Record/-Gui)
 record.cmd / record.ps1 Aufnahme mit einem Klick (startet Backend + Client selbst)
+gui.cmd / gui.ps1     Aufnahme-Fenster: Quellen wählen, Pegel, Start/Pause/Stopp
 backend/app/          FastAPI-App (API, UI, Pipeline, Engines, Exporte)
 backend/tests/        pytest-Suite mit Mock-Engines (ohne Modelle lauffähig)
 client/smemo_client/  nativer Aufnahme-Client (soundcard/WASAPI-Loopback)
@@ -65,7 +66,36 @@ Das Skript erledigt alles selbst:
 6. öffnet `http://127.0.0.1:8080`
 
 Optionen: `-NoBuild`, `-SkipModelPull`, `-SkipModelDownload`, `-NoBrowser`,
-`-Record` (startet direkt eine Aufnahme), `-Source mic|system|split|mixed`.
+`-Record` (startet direkt eine Aufnahme), `-Gui` (öffnet das Aufnahme-Fenster),
+`-Source mic|system|split|mixed`.
+
+### Aufnahme-Fenster (GUI)
+
+```powershell
+.\gui.cmd                  # Doppelklick: verbindet sich (startet Backend bei Bedarf)
+.\gui.ps1                  # dasselbe aus PowerShell
+.\start.ps1 -Gui           # Backend starten und direkt das Fenster öffnen
+```
+
+Das Fenster verbindet sich sofort mit dem Backend (startet es bei Bedarf selbst) und
+zeigt dann:
+
+* **Quellen hinzufügen**: Mikrofone, **Ausgänge** (Loopback eines Ausgabegeräts) und
+  **Programme** (nur der Ton einer Anwendung, z. B. Teams). Mikrofon und
+  System/Programm bleiben getrennte Spuren, mehrere Einträge einer Gruppe werden
+  gemischt.
+* **Pegel je Quelle**: runde Pegelbalken mit Spitzenhalter und dB-Wert – schon vor dem
+  Start sichtbar („Pegel-Vorschau“), während der Aufnahme live.
+* **Start / Pause / Stopp**: Pause verwirft das Gehörte (kein Audio, keine
+  Zeitgutschrift), Stopp lädt die Chunks hoch und startet die Verarbeitung.
+* Titel, Sprache, erwartete Sprecherzahl und Live-Vorschau wie in `record.ps1`.
+* Modernes Fenster-Design (Sun Valley); dunkel mit `SMEMO_GUI_THEME=dark`
+  (`$env:SMEMO_GUI_THEME="dark"` vor dem Start setzen).
+
+**Programm-Audio** nutzt WASAPI-Process-Loopback (Windows 10 2004+) über das Paket
+`proc-tap`. `gui.ps1` installiert es beim ersten Start automatisch (einmalig, inkl.
+`scipy`). Ist es nicht vorhanden oder zu alt, bleibt nur die Programm-Auswahl
+deaktiviert – Mikrofon und Ausgänge funktionieren unverändert.
 
 ### Aufnahme mit einem Klick
 
