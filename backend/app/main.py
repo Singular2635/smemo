@@ -23,7 +23,7 @@ from .config import Settings, __version__ as app_version, get_settings
 from .db import Database
 from .engines import build_engines
 from .llm import build_llm_router
-from .pipeline import AnalysisService, LiveTranscriber, PipelineRunner
+from .pipeline import AnalysisService, LiveTranscriber, PipelineRunner, PipelineWorker
 from .security import require_token
 from .storage import Storage
 from .utils import utcnow
@@ -132,8 +132,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     engines = build_engines(settings)
     llm = build_llm_router(settings)
     analysis = AnalysisService(settings, database, llm)
-    runner = PipelineRunner(settings, storage, database, engines, analysis)
-    live = LiveTranscriber(settings, storage, database, engines)
+    # Ein Arbeits-Thread für alle CPU-intensiven Schritte: ihm bleiben einige
+    # Kerne für den HTTP-Server frei, damit die Web-UI erreichbar bleibt.
+    worker = PipelineWorker(
+        keep_free_cores=settings.pipeline_cpu_cores_reserved,
+        low_priority=settings.pipeline_low_priority,
+    )
+    runner = PipelineRunner(settings, storage, database, engines, analysis, worker=worker)
+    live = LiveTranscriber(settings, storage, database, engines, worker=worker)
     context = AppContext(
         settings=settings,
         storage=storage,
@@ -143,18 +149,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         analysis=analysis,
         runner=runner,
         live=live,
+        worker=worker,
     )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         maintenance = asyncio.create_task(_maintenance_loop(context))
         logger.info(
-            "Smemo %s bereit (data=%s, stt=%s, diarization=%s, llm=%s)",
+            "Smemo %s bereit (data=%s, stt=%s, diarization=%s, llm=%s, worker=%s)",
             app_version,
             settings.data_root,
             engines.stt.name,
             engines.diarization.name,
             llm.default_provider,
+            worker.describe(),
         )
         try:
             yield
@@ -165,6 +173,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             except asyncio.CancelledError:
                 pass
             await llm.aclose()
+            worker.shutdown()
 
     app = FastAPI(
         title="Smemo",

@@ -152,6 +152,14 @@ liefert die Pipeline weiterhin ein Transkript mit einem Sammel-Sprecher.
 * **Ein Worker**: Pipeline läuft serialisiert (ein `asyncio.Lock`), damit CPU-Modelle
   nicht parallel um Kerne konkurrieren. Horizontale Skalierung ist bewusst nicht Teil
   des Prototyps.
+* **Eigener Arbeits-Thread für die Verarbeitung** (`pipeline/worker.py`): STT,
+  Diarization und Live-Vorschau laufen in genau einem langlebigen Thread statt im
+  Event-Loop bzw. im Default-Pool von `asyncio.to_thread`. Dieser Thread bekommt
+  `pipeline_cpu_cores_reserved` Kerne **nicht** (CPU-Affinität, respektiert Cgroups)
+  und läuft mit niedriger Priorität (Windows `THREAD_PRIORITY_BELOW_NORMAL` bzw.
+  `nice` unter Linux). Zusätzlich begrenzt `whisper_cpu_threads` (Default:
+  automatisch) die CTranslate2-Threads. Dadurch bleibt die Web-UI auch während einer
+  langen Transkription erreichbar, statt auf allen Kernen zu verhungern.
 * **PCM-Chunks statt WAV-Uploads** im Live-Betrieb: kein Container-Header-Handling,
   einfache Sequenzprüfung, jederzeit lokal rekonstruierbar.
 * **numpy-Array statt Dateipfad an faster-whisper**: faster-whisper dekodiert Pfade

@@ -29,7 +29,7 @@ class SettingField:
     help: str = ""
 
 
-GROUPS: tuple[str, ...] = ("Modelle", "Sprecher", "KI-Auswertung", "Limits")
+GROUPS: tuple[str, ...] = ("Modelle", "Sprecher", "KI-Auswertung", "Limits", "System")
 
 FIELDS: tuple[SettingField, ...] = (
     # -- Modelle -------------------------------------------------------------
@@ -319,6 +319,38 @@ FIELDS: tuple[SettingField, ...] = (
         "bool",
         False,
         help="Erzeugt Platzhalter-Transkripte ohne Modelle – nur zum Testen.",
+    ),
+    # -- System --------------------------------------------------------------
+    SettingField(
+        "pipeline_cpu_cores_reserved",
+        "Freie CPU-Kerne",
+        "System",
+        "int",
+        1,
+        minimum=0,
+        maximum=64,
+        help=(
+            "So viele Kerne bleiben für Oberfläche/Server frei, während Audio "
+            "verarbeitet wird. Zu hoch = langsamere Transkription."
+        ),
+    ),
+    SettingField(
+        "pipeline_low_priority",
+        "Verarbeitung mit niedriger Priorität",
+        "System",
+        "bool",
+        True,
+        help="Hält die Oberfläche auch bei voller Auslastung bedienbar (Windows/Linux).",
+    ),
+    SettingField(
+        "whisper_cpu_threads",
+        "Whisper-Threads",
+        "System",
+        "int",
+        0,
+        minimum=0,
+        maximum=128,
+        help="0 = automatisch (alle Kerne minus der freien).",
     ),
 )
 

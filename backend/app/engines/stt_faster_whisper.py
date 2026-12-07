@@ -11,6 +11,7 @@ Da unsere Pipeline ohnehin 16-kHz-mono-WAVs erzeugt, dekodieren wir selbst
 from __future__ import annotations
 
 import logging
+import os
 import threading
 from collections.abc import Callable
 from pathlib import Path
@@ -55,10 +56,26 @@ class FasterWhisperSTT:
             True,
             (
                 f"Modell '{self.settings.whisper_model}' "
-                f"({self.settings.whisper_device}/{self.settings.whisper_compute_type})"
+                f"({self.settings.whisper_device}/{self.settings.whisper_compute_type}, "
+                f"{self.cpu_threads()} Threads)"
             ),
             "stt",
         )
+
+    def cpu_threads(self) -> int:
+        """CPU-Threads für CTranslate2 – lässt Platz für Server/Web-UI.
+
+        ``whisper_cpu_threads`` > 0 gewinnt. Sonst bleiben die für den Server
+        reservierten Kerne (``pipeline_cpu_cores_reserved``) unberührt; ohne
+        diese Drosselung würde Whisper alle Kerne belegen und die Oberfläche
+        wäre während der Transkription nicht mehr erreichbar.
+        """
+        configured = int(self.settings.whisper_cpu_threads or 0)
+        if configured > 0:
+            return configured
+        total = int(os.cpu_count() or 1)
+        reserved = max(0, int(self.settings.pipeline_cpu_cores_reserved))
+        return max(1, total - reserved)
 
     def _load_model(self):
         with self._model_lock:
@@ -72,6 +89,7 @@ class FasterWhisperSTT:
                     self.settings.whisper_model,
                     device=self.settings.whisper_device,
                     compute_type=self.settings.whisper_compute_type,
+                    cpu_threads=self.cpu_threads(),
                     download_root=download_root,
                 )
             except Exception as exc:  # noqa: BLE001

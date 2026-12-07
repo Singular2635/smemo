@@ -26,6 +26,17 @@ public_router = APIRouter(prefix="/api", tags=["system"])
 router = APIRouter(prefix="/api", tags=["system"])
 
 
+def _stt_threads(engine: object, default: int) -> int:
+    """Tatsächliche STT-Threads (falls die Engine sie kennt) für die Diagnose."""
+    getter = getattr(engine, "cpu_threads", None)
+    if callable(getter):
+        try:
+            return int(getter())
+        except (TypeError, ValueError):
+            pass
+    return int(default)
+
+
 class LoginRequest(BaseModel):
     token: str = Field(min_length=1, max_length=256)
 
@@ -94,6 +105,10 @@ async def system_info(request: Request) -> dict:
             "port": settings.port,
             "token_required": settings.token_required,
             "mock_pipeline": settings.mock_pipeline,
+            # Arbeits-Thread der Pipeline (Kerne/Priorität) – hilft bei Diagnose
+            # „Web-UI reagiert während der Verarbeitung langsam“.
+            "pipeline_worker": ctx.worker.describe(),
+            "stt_threads": _stt_threads(ctx.engines.stt, settings.whisper_cpu_threads),
             "stt_engine": settings.stt_engine,
             "whisper_model": settings.whisper_model,
             "whisper_device": settings.whisper_device,
