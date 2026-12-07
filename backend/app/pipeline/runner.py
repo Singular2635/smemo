@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -116,6 +117,7 @@ class PipelineRunner:
             session_id,
             status="preparing",
             stage_message="Audio wird vorbereitet ...",
+            progress=3,
             error="",
         )
         prepared = await asyncio.to_thread(self._prepare_tracks, session_id)
@@ -128,20 +130,34 @@ class PipelineRunner:
             session_id,
             status="transcribing",
             stage_message="Transkription läuft ...",
+            progress=8,
             duration_ms=total_ms,
         )
         repo.delete_segments(self.db, session_id, partial_only=True)
 
         transcribed: list[tuple[PreparedTrack, list[TranscriptSegment]]] = []
-        for item in prepared:
+        track_count = max(1, len(prepared))
+        for index, item in enumerate(prepared):
             repo.update_session(
                 self.db,
                 session_id,
                 stage_message=f"Transkription läuft ({item.track['role']}) ...",
             )
+            # Fortschritt: 8 % .. 68 % über alle Spuren (echter Whisper-Fortschritt)
+            base = 8 + int(60 * index / track_count)
+            span = max(1, int(60 / track_count))
+            on_segment = self._stt_progress_callback(
+                session_id,
+                base=base,
+                span=span,
+                total_seconds=max(0.1, int(item.track.get("duration_ms") or total_ms) / 1000.0),
+            )
             try:
                 segments = await asyncio.to_thread(
-                    self.engines.stt.transcribe, item.wav, language=language
+                    self.engines.stt.transcribe,
+                    item.wav,
+                    language=language,
+                    on_segment=on_segment,
                 )
             except EngineError as exc:
                 raise PipelineError(f"Spracherkennung fehlgeschlagen: {exc}") from exc
@@ -162,9 +178,13 @@ class PipelineRunner:
             session_id,
             status="diarizing",
             stage_message="Sprecher werden erkannt und zugeordnet ...",
+            progress=70,
         )
         rows, diarization_used = await asyncio.to_thread(self._build_rows, session_id, transcribed)
 
+        repo.update_session(
+            self.db, session_id, progress=92, stage_message="Ergebnisse werden gespeichert ..."
+        )
         repo.delete_segments(self.db, session_id)
         repo.insert_segments(self.db, session_id, rows)
         repo.update_session(
@@ -173,6 +193,7 @@ class PipelineRunner:
             status="completed",
             stage_message="",
             error="",
+            progress=100,
             duration_ms=total_ms,
             diarization_used=int(diarization_used),
             completed_at=utcnow_iso(),
@@ -371,6 +392,38 @@ class PipelineRunner:
 
         rows.sort(key=lambda row: (row["start_ms"], row["end_ms"]))
         return rows, diarization_used
+
+    def _stt_progress_callback(
+        self,
+        session_id: str,
+        *,
+        base: int,
+        span: int,
+        total_seconds: float,
+        min_interval: float = 0.3,
+    ):
+        """Callback, der den echten Transkriptions-Fortschritt (Whisper-Zeitstempel) speichert."""
+        state = {"last": base, "at": 0.0}
+
+        def _callback(segment: TranscriptSegment) -> None:
+            try:
+                end = float(segment.end)
+            except (TypeError, ValueError):
+                return
+            fraction = max(0.0, min(1.0, end / max(0.1, total_seconds)))
+            value = base + int(span * fraction)
+            value = max(base, min(base + span, value))
+            now = time.monotonic()
+            if value <= state["last"] or (now - state["at"]) < min_interval:
+                return
+            state["last"] = value
+            state["at"] = now
+            try:
+                repo.update_session(self.db, session_id, progress=value)
+            except Exception:  # noqa: BLE001 - Fortschritt darf die Pipeline nie stoppen
+                logger.debug("Fortschritt konnte nicht gespeichert werden", exc_info=True)
+
+        return _callback
 
     def _group_speakers(self, drafts: list[ClusterDraft]) -> list[SpeakerGroup]:
         """Cluster zu Personen bündeln (gleiche Stimme) und kurze Cluster glätten."""

@@ -130,6 +130,7 @@ async def create_session(
             session_id,
             status="queued",
             stage_message="In Warteschlange ...",
+            progress=1,
             duration_ms=decoded.duration_ms,
         )
         repo.add_event(

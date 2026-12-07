@@ -61,6 +61,23 @@
     }
   });
 
+  function statusCell(session) {
+    const cell = S.el("td", {},
+      S.el("span", { class: S.badgeClass(session.status), text: S.statusLabel(session.status) })
+    );
+    if (S.isActive(session.status)) {
+      const percent = Number(session.progress || 0);
+      const fill = S.el("div", { class: "mini-fill" });
+      fill.style.width = Math.max(3, Math.min(100, percent)) + "%";
+      cell.appendChild(S.el("div", { class: "mini-progress" }, fill));
+      cell.appendChild(S.el("div", {
+        class: "muted",
+        text: (session.stage_message || "läuft …") + " · " + percent + " %",
+      }));
+    }
+    return cell;
+  }
+
   function renderSessions(sessions) {
     tableWrap.replaceChildren();
     if (!sessions.length) {
@@ -97,7 +114,7 @@
       );
       body.appendChild(S.el("tr", {},
         S.el("td", {}, link, session.error ? S.el("div", { class: "error-line", text: session.error }) : null),
-        S.el("td", {}, S.el("span", { class: S.badgeClass(session.status), text: S.statusLabel(session.status) })),
+        statusCell(session),
         S.el("td", { text: S.formatDuration(session.duration_ms) }),
         S.el("td", { text: String(session.segment_count || 0) }),
         S.el("td", { text: (session.created_at || "").replace("T", " ").slice(0, 16) }),
@@ -114,7 +131,7 @@
       renderSessions(data.sessions || []);
       const active = (data.sessions || []).some(function (session) { return S.isActive(session.status); });
       if (pollTimer) { window.clearTimeout(pollTimer); pollTimer = null; }
-      if (active) pollTimer = window.setTimeout(load, 4000);
+      if (active) pollTimer = window.setTimeout(load, 1500);
     } catch (error) {
       tableWrap.replaceChildren(S.el("p", { class: "error-line", text: error.message }));
     }
