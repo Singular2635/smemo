@@ -110,6 +110,9 @@ def test_client_install_uses_venv_and_extras(project: Path, monkeypatch: pytest.
 
     monkeypatch.setattr(preinstall, "run_pip", fake_run_pip)
     monkeypatch.setattr(preinstall, "pip_available", lambda python: True)
+    monkeypatch.setattr(
+        preinstall, "venv_python_for", lambda reporter, override="": Path(sys.executable)
+    )
     reporter = preinstall.Reporter()
     preinstall.ensure_client(project, reporter)
     assert not reporter.failures
@@ -233,6 +236,9 @@ def test_ensure_client_stops_without_environment(
     project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(preinstall, "create_venv", lambda root, name, reporter, **kwargs: None)
+    monkeypatch.setattr(
+        preinstall, "venv_python_for", lambda reporter, override="": Path(sys.executable)
+    )
     commands: list[list[str]] = []
     monkeypatch.setattr(
         preinstall, "run", lambda command, reporter, cwd=None: commands.append(command) or 0
@@ -250,12 +256,57 @@ def test_check_reports_broken_venv(
         "probe_python",
         lambda exe: {"version": "3.12", "venv": "ok", "ensurepip": "ok", "tkinter": "ok"},
     )
-    monkeypatch.setattr(preinstall, "venv_creation_works", lambda: (False, "ensurepip fehlt"))
+    monkeypatch.setattr(preinstall, "venv_python_for", lambda reporter, override="": None)
     monkeypatch.setattr(preinstall, "detect_runtime", lambda: ("", ""))
     monkeypatch.setattr(preinstall.shutil, "which", lambda name: None)
     reporter = preinstall.Reporter()
     assert preinstall.report_environment(project, reporter) is False
-    assert "venv-Erzeugung schlägt fehl" in capsys.readouterr().out
+
+
+def test_find_venv_python_skips_too_new(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Python 3.14 ohne venv-Paket → das Skript nimmt 3.12."""
+    monkeypatch.setattr(
+        preinstall, "candidate_pythons", lambda: ["/usr/bin/python3.14", "/usr/bin/python3.12"]
+    )
+    monkeypatch.setattr(
+        preinstall,
+        "python_version",
+        lambda exe: (3, 14) if "3.14" in exe else (3, 12),
+    )
+    monkeypatch.setattr(
+        preinstall,
+        "venv_works",
+        lambda exe: (False, "ensurepip fehlt") if "3.14" in exe else (True, ""),
+    )
+    reporter = preinstall.Reporter()
+    assert preinstall.find_venv_python(reporter) == Path("/usr/bin/python3.12")
+    assert not reporter.failures
+
+
+def test_find_venv_python_falls_back_to_newer(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Wenn nur 3.14 funktioniert, wird gewarnt statt abzubrechen."""
+    monkeypatch.setattr(preinstall, "candidate_pythons", lambda: ["/usr/bin/python3.14"])
+    monkeypatch.setattr(preinstall, "python_version", lambda exe: (3, 14))
+    monkeypatch.setattr(preinstall, "venv_works", lambda exe: (True, ""))
+    reporter = preinstall.Reporter()
+    assert preinstall.find_venv_python(reporter) == Path("/usr/bin/python3.14")
+    assert "neuer als" in capsys.readouterr().out
+
+
+def test_find_venv_python_reports_failure(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(preinstall, "candidate_pythons", lambda: ["/usr/bin/python3.12"])
+    monkeypatch.setattr(preinstall, "python_version", lambda exe: (3, 12))
+    monkeypatch.setattr(preinstall, "venv_works", lambda exe: (False, "ensurepip fehlt"))
+    monkeypatch.setattr(preinstall, "venv_hint", lambda: "sudo apt install python3.12-venv")
+    reporter = preinstall.Reporter()
+    assert preinstall.find_venv_python(reporter) is None
+    assert any("Kein Python" in item for item in reporter.failures)
+    out = capsys.readouterr().out
+    assert "ensurepip fehlt" in out and "python3.12-venv" in out
 
 
 # -- pip-Fehler verständlich melden ------------------------------------------
@@ -341,6 +392,9 @@ def test_client_install_failure_shows_hint(
     fake_python = project / ".venv-client" / "bin" / "python"
     monkeypatch.setattr(preinstall, "create_venv", lambda root, name, reporter, **kwargs: fake_python)
     monkeypatch.setattr(preinstall, "pip_available", lambda python: True)
+    monkeypatch.setattr(
+        preinstall, "venv_python_for", lambda reporter, override="": Path(sys.executable)
+    )
     calls = {"count": 0}
 
     def fake_run_pip(command, reporter, *, root, log_name):

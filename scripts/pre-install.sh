@@ -174,6 +174,12 @@ head "Python und Tkinter prüfen"
 PYTHON_BIN="$(find_python)" || die "Kein Python 3.10+ mit venv-Modul gefunden.
 Hilfe: python3-venv installieren (Debian/Ubuntu) bzw. 'brew install python' (macOS)."
 say "Python: $PYTHON_BIN ($("$PYTHON_BIN" --version 2>&1))"
+PY_MINOR_VER="$("$PYTHON_BIN" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null)"
+case "$PY_MINOR_VER" in
+  3.1[0-3]) ;;
+  *) warn "Python $PY_MINOR_VER ist neuer als 3.13 – fertige Pakete (numpy, soundcard) fehlen oft."
+     warn "  Empfehlung: sudo apt install python3.12 python3.12-venv python3-tk" ;;
+esac
 
 # Das Modul 'venv' ist auch ohne 'ensurepip' importierbar (Debian!). Deshalb wird
 # die Erzeugung hier wirklich getestet.

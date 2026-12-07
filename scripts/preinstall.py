@@ -39,7 +39,9 @@ import sys
 from pathlib import Path
 
 MIN_PYTHON = (3, 10)
-PREINSTALL_VERSION = "1.4"
+# Für neuere Versionen fehlen oft Wheels (numpy & Co.) – nur als Notlösung nutzen.
+MAX_PYTHON = (3, 13)
+PREINSTALL_VERSION = "1.5"
 CLIENT_VENV = ".venv-client"
 BACKEND_VENV = ".venv"
 DIRECTORIES = ("data", "models", "models/sherpa", "models/whisper", "models/hf")
@@ -444,6 +446,7 @@ def create_venv(
     reporter: Reporter,
     *,
     log_name: str = "pip-client.log",
+    python_exe: str | Path | None = None,
 ) -> Path | None:
     """Virtuelle Umgebung mit **funktionierendem pip** bereitstellen.
 
@@ -475,8 +478,9 @@ def create_venv(
     if reporter.dry_run:
         reporter.info(f"würde {name} anlegen")
         return python
+    executable = str(python_exe or sys.executable)
     result = subprocess.run(
-        [sys.executable, "-m", "venv", str(target)],
+        [executable, "-m", "venv", str(target)],
         capture_output=True,
         text=True,
         check=False,
@@ -499,22 +503,134 @@ def create_venv(
 
 def venv_creation_works() -> tuple[bool, str]:
     """Testet die venv-Erzeugung wirklich (nicht nur den Import des Moduls)."""
+    return venv_works(sys.executable)
+
+
+def venv_works(executable: str) -> tuple[bool, str]:
+    """Kann dieser Interpreter eine Umgebung **mit pip** anlegen?"""
     import tempfile
 
     temp = Path(tempfile.mkdtemp(prefix="smemo-venv-check-"))
     try:
         probe = venv_python(temp, "probe")
         result = subprocess.run(
-            [sys.executable, "-m", "venv", str(temp / "probe")],
+            [executable, "-m", "venv", str(temp / "probe")],
             capture_output=True,
             text=True,
             check=False,
         )
         if result.returncode != 0 or not probe.is_file():
-            return False, _last_line(result.stderr) or _last_line(result.stdout)
+            return False, _venv_cause((result.stderr or "") + (result.stdout or ""))
         return True, ""
     finally:
         shutil.rmtree(temp, ignore_errors=True)
+
+
+def python_version(executable: str) -> tuple[int, int] | None:
+    """Version eines Interpreters als ``(major, minor)``."""
+    try:
+        result = subprocess.run(
+            [executable, "-c", "import sys; print('%d %d' % sys.version_info[:2])"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=20,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    parts = (result.stdout or "").strip().split()
+    if len(parts) != 2 or not all(part.isdigit() for part in parts):
+        return None
+    return int(parts[0]), int(parts[1])
+
+
+def candidate_pythons() -> list[str]:
+    """Interpreter, die für die Umgebung in Frage kommen (bester zuerst)."""
+    candidates: list[str] = []
+
+    def add(path: str | None) -> None:
+        if path and path not in candidates:
+            candidates.append(path)
+
+    add(sys.executable)
+    for name in (
+        "python3.13",
+        "python3.12",
+        "python3.11",
+        "python3.10",
+        "python3",
+        "python",
+    ):
+        add(shutil.which(name))
+    return candidates
+
+
+_VENV_PYTHON: dict[str, Path | None] = {}
+
+
+def venv_python_for(reporter: Reporter, *, override: str = "") -> Path | None:
+    """Interpreter für virtuelle Umgebungen wählen (mit ``venv`` **und** pip)."""
+    key = override or "auto"
+    if key in _VENV_PYTHON:
+        return _VENV_PYTHON[key]
+    chosen = find_venv_python(reporter, override=override)
+    _VENV_PYTHON[key] = chosen
+    return chosen
+
+
+def find_venv_python(reporter: Reporter, *, override: str = "") -> Path | None:
+    """Ersten Interpreter nehmen, der eine Umgebung mit pip anlegen kann."""
+    if override:
+        ok, detail = venv_works(override)
+        if ok:
+            reporter.ok(f"Python für die Umgebung: {override}")
+            return Path(override)
+        reporter.fail(f"Python {override} kann keine Umgebung anlegen – {detail}")
+        reporter.info(f"Hilfe: {venv_hint()}")
+        return None
+
+    skipped: list[str] = []
+    fallback: list[str] = []
+    for executable in candidate_pythons():
+        version = python_version(executable)
+        if version is None:
+            continue
+        label = f"{executable} (Python {version[0]}.{version[1]})"
+        if version < MIN_PYTHON:
+            skipped.append(f"{label}: zu alt (min. {MIN_PYTHON[0]}.{MIN_PYTHON[1]})")
+            continue
+        if version > MAX_PYTHON:
+            fallback.append(executable)
+            skipped.append(
+                f"{label}: neuer als {MAX_PYTHON[0]}.{MAX_PYTHON[1]} "
+                "(Wheels fehlen oft)"
+            )
+            continue
+        ok, detail = venv_works(executable)
+        if ok:
+            reporter.ok(f"Python für die Umgebung: {label}")
+            return Path(executable)
+        skipped.append(f"{label}: {detail}")
+    # Notlösung: neuere Version, die aber grundsätzlich funktioniert.
+    for executable in fallback:
+        ok, detail = venv_works(executable)
+        if ok:
+            version = python_version(executable) or (0, 0)
+            reporter.warn(
+                f"Python {version[0]}.{version[1]} ist neuer als "
+                f"{MAX_PYTHON[0]}.{MAX_PYTHON[1]} – Wheels können fehlen. "
+                f"Besser: python3.{MAX_PYTHON[1]} installieren."
+            )
+            return Path(executable)
+        skipped.append(f"{executable}: {detail}")
+    reporter.fail("Kein Python gefunden, das eine Umgebung mit pip anlegen kann")
+    for line in skipped:
+        reporter.info(line)
+    reporter.info(f"Hilfe: {venv_hint()}")
+    reporter.info("Oder eine passende Version installieren, z. B. python3.12 + python3.12-venv")
+    return None
 
 
 def ensure_client(
@@ -523,13 +639,23 @@ def ensure_client(
     *,
     extras: str = CLIENT_EXTRAS,
     index_url: str = "",
+    python_override: str = "",
 ) -> None:
     """Aufnahme-Client in ``.venv-client`` installieren."""
     source = root / "client"
     if not (source / "pyproject.toml").is_file():
         reporter.fail(f"Client-Quelle fehlt: {source}")
         return
-    python = create_venv(root, CLIENT_VENV, reporter, log_name="pip-client.log")
+    interpreter = venv_python_for(reporter, override=python_override)
+    if interpreter is None:
+        return
+    python = create_venv(
+        root,
+        CLIENT_VENV,
+        reporter,
+        log_name="pip-client.log",
+        python_exe=interpreter,
+    )
     if python is None:
         return
     index = pip_index_args(index_url)
@@ -570,13 +696,28 @@ def ensure_client(
     reporter.ok(f"Aufnahme-Client bereit: {python}")
 
 
-def ensure_backend(root: Path, reporter: Reporter, *, index_url: str = "") -> None:
+def ensure_backend(
+    root: Path,
+    reporter: Reporter,
+    *,
+    index_url: str = "",
+    python_override: str = "",
+) -> None:
     """Backend-Abhängigkeiten in ``.venv`` (nur für lokale Entwicklung)."""
     requirements = root / "backend" / "requirements.txt"
     if not requirements.is_file():
         reporter.fail(f"backend/requirements.txt fehlt in {root}")
         return
-    python = create_venv(root, BACKEND_VENV, reporter, log_name="pip-backend.log")
+    interpreter = venv_python_for(reporter, override=python_override)
+    if interpreter is None:
+        return
+    python = create_venv(
+        root,
+        BACKEND_VENV,
+        reporter,
+        log_name="pip-backend.log",
+        python_exe=interpreter,
+    )
     if python is None:
         return
     index = pip_index_args(index_url)
@@ -724,12 +865,8 @@ def report_environment(root: Path, reporter: Reporter) -> bool:
         reporter.info("Modul ensurepip vorhanden (pip in der Umgebung)")
     else:
         reporter.warn("Modul ensurepip fehlt – venv kann kein pip anlegen")
-    works, detail = venv_creation_works()
-    if works:
-        reporter.ok("venv-Erzeugung funktioniert")
-    else:
-        reporter.fail("venv-Erzeugung schlägt fehl" + (f" – {detail}" if detail else ""))
-        reporter.info(f"Hilfe: {venv_hint()}")
+    chosen = venv_python_for(reporter)
+    if chosen is None:
         healthy = False
     tkinter = info.get("tkinter", "fehlt")
     if tkinter == "ok":
@@ -787,10 +924,16 @@ def main(argv: list[str] | None = None) -> int:
         default="",
         help="eigener Paketindex/Proxy für pip (z. B. https://pypi.local/simple)",
     )
+    parser.add_argument(
+        "--python",
+        default="",
+        help="Interpreter für die Umgebungen (Standard: automatisch den besten wählen)",
+    )
     args = parser.parse_args(argv)
 
     root = Path(args.root).expanduser().resolve() if args.root else repo_root()
     reporter = Reporter(dry_run=args.dry_run)
+    _VENV_PYTHON.clear()  # frischer Lauf → Interpreter neu bestimmen
     if args.version:
         print(f"preinstall {PREINSTALL_VERSION}")
         print(f"Skript:  {Path(__file__).resolve()}")
@@ -813,13 +956,19 @@ def main(argv: list[str] | None = None) -> int:
     if "dirs" not in skip:
         ensure_dirs(root, reporter)
     if "client" not in skip:
-        ensure_client(root, reporter, extras=args.client_extras, index_url=args.pip_index)
+        ensure_client(
+            root,
+            reporter,
+            extras=args.client_extras,
+            index_url=args.pip_index,
+            python_override=args.python,
+        )
     if "models" not in skip:
         fetch_speaker_models(root, reporter)
     if "whisper" not in skip:
         fetch_whisper(root, reporter)
     if args.with_backend and "backend" not in skip:
-        ensure_backend(root, reporter, index_url=args.pip_index)
+        ensure_backend(root, reporter, index_url=args.pip_index, python_override=args.python)
     if args.with_docker and "docker" not in skip:
         build_images(root, reporter, runtime)
     if args.with_llm and "llm" not in skip:
