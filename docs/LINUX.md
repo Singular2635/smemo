@@ -15,7 +15,7 @@ folgenden Skripte oder die installierten Smemo-Menüeinträge.
 ./scripts/podman.sh restart
 ./scripts/podman.sh logs
 ./scripts/podman.sh token     # Lokalen API-Token anzeigen
-./scripts/android-emulator.sh # Android-Emulator und installierte App starten
+../smemo-mobile/scripts/android-emulator.sh # Android-Emulator und installierte App starten
 ```
 
 Die Weboberfläche liegt auf http://127.0.0.1:8080. Im Mehrbenutzer-Betrieb zuerst
@@ -38,9 +38,9 @@ ffmpeg ist im Backend-Container enthalten.
 ./scripts/podman.sh start
 ./scripts/podman.sh models
 python3 -m venv .venv-client
-.venv-client/bin/python -m pip install -e 'client[mic]'
-cd app
-npm ci
+.venv-client/bin/python -m pip install -e '../smemo-client/client[mic]'
+# Mobile-App liegt im Repo smemo-mobile:
+( cd ../smemo-mobile && npm ci )
 ```
 
 Download benötigt Internet und mehrere GB Speicher. Whisper wird unter
@@ -68,8 +68,8 @@ Native Builds nutzen `scripts/android-build.gradle`, um die parallelen C++-
 Compiler zu begrenzen. So belegt ein erster Build nicht alle verfügbaren Kerne.
 
 ```bash
-./scripts/android-emulator.sh          # vorhandenen Debug-Build installieren/starten
-./scripts/android-emulator.sh --build  # native Konfiguration/Debug-Build neu erzeugen
+../smemo-mobile/scripts/android-emulator.sh          # vorhandenen Debug-Build installieren/starten
+../smemo-mobile/scripts/android-emulator.sh --build  # native Konfiguration/Debug-Build neu erzeugen
 ```
 
 Das Startskript verbindet Port 8080 (Backend) und 8081 (Metro) per ADB mit dem
@@ -137,7 +137,7 @@ und der Python-Client am neuen Ort erneut installiert werden.
 ## Telefon im WLAN anbinden
 
 Das Standard-Setup veröffentlicht die API ausschliesslich auf Loopback. Für ein
-Android-Gerät per USB ist die Portweiterleitung in der [App-Anleitung](../app/README.md)
+Android-Gerät per USB ist die Portweiterleitung in der App-Anleitung (README.md im Repo `smemo-mobile`)
 der einfachste Weg.
 
 Für Geräte im lokalen Netz kann ein Reverse Proxy die Loopback-API bereitstellen.

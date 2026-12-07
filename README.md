@@ -12,6 +12,32 @@ Browser/Client ──HTTP(localhost)──> smemo-api (FastAPI, Docker) ──HT
                                         └── data/  (SQLite, Roh-Audio, WAV 16k, Exporte, Profile)
 ```
 
+## 0. Repository-Aufteilung (4 Repos)
+
+Smemo ist in vier eigenständige Repositories aufgeteilt, die im selben
+Elternordner nebeneinander liegen:
+
+| Repo | Inhalt | Rolle |
+| --- | --- | --- |
+| **`smemo-server`** (dieses Repo) | Backend, Web-UI/Frontend, Ollama-Compose, Launcher, Start-/Admin-Skripte | Server + lokale Steuerung |
+| **`smemo-client`** | Aufnahme-Client (Python, Windows/Linux) + Installer | PC-Client (`smemo-recorder`) |
+| **`smemo-mobile`** | iOS-/Android-App (React Native, Expo) | Mobile-App |
+| **`smemo-docker`** | Headless-Container-Betrieb (api-Image, Compose, Installer) | Server im Container |
+
+Der Launcher (`smemo.pyw`) bleibt in **diesem** Repo und steuert das lokale
+Backend (Docker) samt Web-Frontend. Den Aufnahme-Client installierst du separat
+aus `smemo-client` (`installer/install.ps1` bzw. `installer/install.sh`); der
+Launcher startet ihn über `.venv-client` oder das installierte Programm
+`smemo-recorder` (Pfad über `SMEMO_CLIENT_SOURCE` überschreibbar).
+
+```text
+smemo-app/
+├── smemo-server/   ← dieses Repo (Server, Ollama, Web-Frontend, Launcher)
+├── smemo-client/   ← Aufnahme-Client + Installer (Windows/Linux)
+├── smemo-mobile/   ← Expo-App (iOS/Android)
+└── smemo-docker/   ← Container-Betrieb (headless)
+```
+
 ## 1. Warum ein nativer Python-Client für Systemaudio?
 
 Systemaudio (Meeting-Ton aus Browser/Teams/Zoom) lässt sich auf Windows nur über
@@ -26,7 +52,7 @@ Deshalb:
 Client in **Python** (statt .NET), weil: gleiche Sprache wie Backend (gemeinsames
 Audio-/PCM-Handling), `soundcard` liefert WASAPI-Loopback inkl. Geräte-Enumeration
 plattformübergreifend (unter Linux: PulseAudio-Monitorquellen), und es ist ohne
-zweite Toolchain installierbar (`pip install -e client`). Eine .NET/NAudio-Variante wäre
+zweite Toolchain installierbar (`pip install -e client` im Repo `smemo-client`). Eine .NET/NAudio-Variante wäre
 gleichwertig möglich – die Schnittstelle ist nur `POST /api/capture/sessions/{id}/chunks`.
 
 ## 2. Projektstruktur
@@ -53,12 +79,12 @@ backend/app/          FastAPI-App (API, UI, Pipeline, Engines, Exporte)
 backend/tests/        pytest-Suite mit Mock-Engines (ohne Modelle lauffähig)
 backend/Dockerfile    isoliertes Server-Image; Build-Context nur backend/
 docker-compose.server.yml  Override: Named Volumes, Modell-Setup-Job (Appliance)
-client/smemo_client/  nativer Aufnahme-Client (soundcard/WASAPI-Loopback)
+# Aufnahme-Client → eigenes Repo smemo-client (client/ + installer/)
 scripts/              Modell-Download, lokaler Start, Verifikation
 docs/                 ARCHITECTURE.md, SECURITY.md
 data/                 Laufzeitdaten (nicht im Git): raw/, work/, exports/, smemo.sqlite3
 models/               lokale Modelle (sherpa-onnx, whisper, HF-Cache) – nicht im Git
-app/                  iOS-/Android-App (React Native, Expo, TypeScript)
+# Mobile-App → eigenes Repo smemo-mobile (Expo/React Native, TypeScript)
 docker-compose.yml    api + ollama + caddy (TLS); kanonische Compose-Datei
 ```
 
@@ -124,7 +150,7 @@ Alle Ausgaben landen zusätzlich mit Zeitstempel in `launcher.log` im Projektord
 Diagnose ohne Änderungen: `./scripts/pre-install.sh --check` bzw.
 `… -File scripts\pre-install.ps1 -CheckOnly`.
 
-**Neu:** Die native iOS-/Android-App liegt in [`app/`](app/README.md).
+Die native iOS-/Android-App liegt im eigenen Repo **`smemo-mobile`**.
 Unter Fedora/Linux ist auch eine Installation ohne Docker möglich:
 [`docs/LINUX.md`](docs/LINUX.md) beschreibt den Betrieb mit rootless Podman.
 
@@ -256,22 +282,23 @@ gestartet:
 | **Im Projekt** (Entwicklung/Debug) | `scripts\gui.cmd`, Launcher → „Aufnahme-Fenster“ | `.env` bzw. `SMEMO_API` + `SMEMO_TOKEN` |
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File installer\install.ps1   # installieren (Windows)
-./installer/install.sh                                           # Linux/macOS
-smemo-recorder --settings                                        # Einrichtung ändern
+# Installer liegt im Repo smemo-client (Geschwisterordner)
+powershell -ExecutionPolicy Bypass -File ..\smemo-client\installer\install.ps1   # Windows
+../smemo-client/installer/install.sh                                             # Linux/macOS
+smemo-recorder --settings                                                        # Einrichtung ändern
 ```
 
 Die Einrichtung liegt danach in `%APPDATA%\Smemo\recorder.json` (Linux/macOS:
 `~/.config/smemo` bzw. `~/Library/Application Support/Smemo`), Aufnahmen unter
 `recordings` daneben. Vom Launcher gesetzte Umgebungswerte haben Vorrang – so
-bleibt der Debug-Weg mit der `.env` unverändert. Details:
-[`installer/README.md`](installer/README.md).
+bleibt der Debug-Weg mit der `.env` unverändert. Details: `installer/README.md`
+im Repo **`smemo-client`**.
 
 Jeder Start wird in `%APPDATA%\Smemo\client.log` protokolliert (nötig, weil das
 Programm ohne Konsole läuft); die Startmenü-Verknüpfung **„Smemo Aufnahme
 (Diagnose)"** startet es mit Konsole. Das Fenster-Symbol stammt aus
-`client/smemo_client/assets/logo.png`, erzeugt aus `logo/entwurf1.jpg` mit
-`scripts/make_icons.ps1`.
+`client/smemo_client/assets/logo.png` (im Repo `smemo-client`), erzeugt aus
+`logo/entwurf1.jpg` mit `smemo-client/scripts/make_icons.ps1`.
 
 ```powershell
 .\scripts\gui.cmd            # Doppelklick: verbindet sich (startet Backend bei Bedarf)
@@ -404,7 +431,7 @@ Beide rufen denselben Kern auf (`scripts/preinstall.py`, läuft überall mit Pyt
 |---|---|
 | `env` | `.env` aus `.env.example`, **Zugangs-Token wird zufällig erzeugt** (Rechte 0600); fehlt der Token oder `SMEMO_RUN_UID`/`SMEMO_RUN_GID` in einer vorhandenen `.env`, werden sie ergänzt |
 | `dirs` | `data/`, `models/sherpa`, `models/whisper`, `models/hf` |
-| `client` | `.venv-client` + Aufnahme-Client (`pip install -e client[mic,apps]`) |
+| `client` | `.venv-client` + Aufnahme-Client (`pip install -e ../smemo-client/client[mic,apps]`) |
 | `models` | **Sprecher-Modelle** über `scripts/fetch_models.py` (~35 MB) |
 | `whisper` | Whisper-Modell über `scripts/fetch_whisper.py` (~500 MB, geprüft) |
 | `backend` | `.venv` + `backend/requirements.txt` – nur mit `--with-backend` |
@@ -588,7 +615,7 @@ Sobald `SMEMO_API_TOKEN` gesetzt ist, verlangt jede `/api/*`-Route den Token.
 
 ```powershell
 python -m venv .venv-client
-.\.venv-client\Scripts\python.exe -m pip install -e client
+.\.venv-client\Scripts\python.exe -m pip install -e ..\smemo-client\client
 $env:SMEMO_TOKEN = "<dein Token>"
 
 # Geräte auflisten (inkl. Loopback)
@@ -611,7 +638,7 @@ $env:SMEMO_TOKEN = "<dein Token>"
 
 ```bash
 python3 -m venv .venv-client
-.venv-client/bin/python -m pip install -e client
+.venv-client/bin/python -m pip install -e ../smemo-client/client
 export SMEMO_TOKEN="<dein Token>"
 
 # Geräte auflisten (Mikrofon; Monitor-/Loopback-Quellen je nach Soundserver)

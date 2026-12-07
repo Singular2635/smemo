@@ -229,7 +229,7 @@ class LauncherActions:
         )
 
     def client_ready(self) -> bool:
-        return venv_python().is_file()
+        return venv_python().is_file() or self._installed_recorder() is not None
 
     def status(self) -> dict[str, Any]:
         """Kompakter Status für die Kopfzeile (Netz + Docker)."""
@@ -523,6 +523,45 @@ class LauncherActions:
                     self.on_output("  " + line)
 
     # -- Client-Umgebung -----------------------------------------------------
+    def _client_source(self) -> Path:
+        """Quelle des Aufnahme-Client-Pakets (``client/``).
+
+        Der Client liegt in einem eigenen Repository (``smemo-client``). Im
+        kombinierten Checkout (alle vier Repos nebeneinander) wird er über den
+        Schwesterordner gefunden; ``SMEMO_CLIENT_SOURCE`` überschreibt das.
+        """
+        candidates: list[Path] = []
+        override = os.environ.get("SMEMO_CLIENT_SOURCE", "").strip()
+        if override:
+            candidates.append(Path(override))
+        candidates.append(self.root / "client")
+        candidates.append(self.root.parent / "smemo-client" / "client")
+        for candidate in candidates:
+            if (candidate / "pyproject.toml").is_file():
+                return candidate
+        return self.root / "client"
+
+    def _installed_recorder(self) -> Path | None:
+        """Pfad zum separat installierten Aufnahme-Programm (``smemo-recorder``)."""
+        found = shutil.which("smemo-recorder")
+        if found:
+            return Path(found)
+        candidates: list[Path] = []
+        local = os.environ.get("LOCALAPPDATA")
+        if local:
+            candidates.append(
+                Path(local) / "SmemoRecorder" / ".venv" / "Scripts" / "smemo-recorder.exe"
+            )
+        home = Path.home()
+        candidates.append(
+            home / ".local" / "share" / "SmemoRecorder" / "venv" / "bin" / "smemo-recorder"
+        )
+        candidates.append(home / ".local" / "bin" / "smemo-recorder")
+        for candidate in candidates:
+            if candidate.is_file():
+                return candidate
+        return None
+
     def ensure_client(self, *, with_apps: bool = True) -> bool:
         python = venv_python()
         if not python.is_file():
@@ -553,7 +592,7 @@ class LauncherActions:
                 "--disable-pip-version-check",
                 "--quiet",
                 "-e",
-                str(self.root / "client"),
+                str(self._client_source()),
             ]
         )
         if not result.ok:
@@ -770,18 +809,29 @@ class LauncherActions:
         return self.url
 
     def start_recorder(self) -> Any:
-        """Aufnahme-Fenster (Client-GUI) in eigenem Prozess starten."""
+        """Aufnahme-Fenster (Client-GUI) in eigenem Prozess starten.
+
+        Bevorzugt den in ``.venv-client`` installierten Client; fehlt der, wird
+        das separat installierte Programm ``smemo-recorder`` (Repo
+        ``smemo-client``, ``installer/``) gestartet.
+        """
         python = venv_python()
-        if not python.is_file():
-            raise RuntimeError(
-                "Client-Umgebung fehlt – bitte zuerst „Fehlendes installieren“ ausführen."
-            )
         self.refresh()
+        if python.is_file():
+            executable = venv_pythonw() or python
+            command = [str(executable), "-m", "smemo_client", "gui"]
+        else:
+            recorder = self._installed_recorder()
+            if recorder is None:
+                raise RuntimeError(
+                    "Client-Umgebung fehlt – bitte zuerst den Smemo-Aufnahme-Client "
+                    "installieren (Repo smemo-client, installer) oder „Fehlendes "
+                    "installieren“ ausführen."
+                )
+            command = [str(recorder)]
         env = {**os.environ, "SMEMO_ROOT": str(self.root), "SMEMO_API": self.url}
         if self.token:
             env["SMEMO_TOKEN"] = self.token
-        executable = venv_pythonw() or python
-        command = [str(executable), "-m", "smemo_client", "gui"]
         kwargs: dict[str, Any] = {"cwd": str(self.root), "env": env}
         if not WINDOWS:
             kwargs["start_new_session"] = True

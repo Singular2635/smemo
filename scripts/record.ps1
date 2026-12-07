@@ -74,7 +74,8 @@ if (-not (Test-Path -LiteralPath $clientPython)) {
     Say "Lege .venv-client an und installiere den Client (einmalig) ..."
     & python -m venv (Join-Path $Root ".venv-client")
     & $clientPython -m pip install --disable-pip-version-check --quiet --upgrade pip
-    & $clientPython -m pip install --disable-pip-version-check --quiet -e (Join-Path $Root "client")
+    $ClientSource = if ($env:SMEMO_CLIENT_SOURCE) { $env:SMEMO_CLIENT_SOURCE } elseif (Test-Path (Join-Path $Root "client\pyproject.toml")) { Join-Path $Root "client" } elseif (Test-Path (Join-Path (Split-Path -Parent $Root) "smemo-client\client\pyproject.toml")) { Join-Path (Split-Path -Parent $Root) "smemo-client\client" } else { Join-Path $Root "client" }
+    & $clientPython -m pip install --disable-pip-version-check --quiet -e $ClientSource
     if ($LASTEXITCODE -ne 0) { Fail "Client-Installation fehlgeschlagen." }
 }
 Say "Client bereit"

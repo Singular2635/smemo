@@ -1096,8 +1096,14 @@ def ensure_client(
     """Aufnahme-Client in ``.venv-client`` installieren."""
     source = root / "client"
     if not (source / "pyproject.toml").is_file():
-        reporter.fail(f"Client-Quelle fehlt: {source}")
-        return
+        # Der Client liegt im eigenen Repo (smemo-client). Im kombinierten
+        # Checkout (alle Repos nebeneinander) über den Schwesterordner finden.
+        sibling = root.parent / "smemo-client" / "client"
+        if (sibling / "pyproject.toml").is_file():
+            source = sibling
+        else:
+            reporter.fail(f"Client-Quelle fehlt: {source}")
+            return
     interpreter = venv_python_for(reporter, override=python_override)
     if interpreter is None:
         return

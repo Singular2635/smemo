@@ -10,6 +10,12 @@ if [[ ! -x .venv-client/bin/python ]]; then
     echo "  Oder alles auf einmal: ./scripts/pre-install.sh" >&2
     exit 1
   fi
-  .venv-client/bin/python -m pip install -e 'client[mic]'
+  ClientSource="${SMEMO_CLIENT_SOURCE:-}"
+  if [[ -z "$ClientSource" ]]; then
+    if [[ -f client/pyproject.toml ]]; then ClientSource="client"
+    elif [[ -f ../smemo-client/client/pyproject.toml ]]; then ClientSource="../smemo-client/client"
+    else ClientSource="client"; fi
+  fi
+  .venv-client/bin/python -m pip install -e "${ClientSource}[mic]"
 fi
 exec .venv-client/bin/python -m smemo_client.gui
