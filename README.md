@@ -880,6 +880,10 @@ weiterhin nur auf Loopback laufende – API weiter. TLS-Proxy starten:
 **Zertifikate erzeugen (lokale CA + Server-Zertifikat):** Launcher → **Setup-Assistent
 → „LAN mit TLS“**, oder im Backend-Environment
 `python -m app.certificates --host smemo.lan --ip 192.168.1.20 --out certs`.
+Hostname und **alle** `--ip`-Werte landen als SAN im Zertifikat (zusätzlich
+`localhost`, `127.0.0.1` und `::1`, weil Caddy auch diese Adressen bedient). Ändern
+sich Hostname oder IPs, wird das Zertifikat beim nächsten Lauf **automatisch neu
+ausgestellt**; `--force` erzwingt eine Neuausstellung jederzeit.
 Erzeugt in `certs/` (per `.gitignore` ausgeschlossen): `smemo-ca.crt` (PEM),
 `smemo-ca.cer` (DER), `server.crt` + `server.key` (für Caddy), `smemo-server.pfx`
 (PKCS#12, Passwort aus dem Setup) sowie `certs/INSTALL.txt`.

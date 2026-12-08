@@ -735,7 +735,7 @@ class SetupWizardDialog(tk.Toplevel):
             disable_break_glass=bool(self.break_glass_var.get()),
         )
 
-    def _apply(self, *, create_certs: bool) -> WizardResult | None:
+    def _apply(self, *, create_certs: bool, force_certs: bool = False) -> WizardResult | None:
         try:
             choices = self._choices()
         except ValueError as exc:
@@ -745,7 +745,10 @@ class SetupWizardDialog(tk.Toplevel):
         self.update_idletasks()
         try:
             result = apply_lan_settings(
-                choices, root=self.actions.root, create_certs=create_certs
+                choices,
+                root=self.actions.root,
+                create_certs=create_certs,
+                force_certs=force_certs,
             )
         except Exception as exc:  # noqa: BLE001 - Fehler im Dialog zeigen
             self.status_label.configure(text="")
@@ -769,7 +772,7 @@ class SetupWizardDialog(tk.Toplevel):
                 parent=self,
             )
             return
-        result = self._apply(create_certs=True)
+        result = self._apply(create_certs=True, force_certs=True)
         if result is None:
             return
         instructions = result.instructions_path

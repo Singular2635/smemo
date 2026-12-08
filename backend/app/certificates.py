@@ -38,6 +38,8 @@ SERVER_CERT_NAME = "server.crt"
 SERVER_KEY_NAME = "server.key"
 PFX_NAME = "smemo-server.pfx"
 DEFAULT_DAYS = 825
+# Adressen, unter denen Caddy dasselbe Zertifikat ausliefert (Caddyfile).
+LOOPBACK_HOSTS: tuple[str, ...] = ("localhost", "127.0.0.1", "::1")
 
 
 class CertificateError(RuntimeError):
@@ -95,16 +97,88 @@ def _new_key() -> rsa.RSAPrivateKey:
 
 
 def _san_names(hostname: str, ip_addresses: tuple[str, ...]) -> list[x509.GeneralName]:
-    names: list[x509.GeneralName] = [x509.DNSName(hostname)]
+    """DNS-/IP-SANs des Server-Zertifikats – inklusive Loopback.
+
+    Caddy bedient neben ``SMEMO_PUBLIC_HOST`` auch ``https://localhost:443`` und
+    ``https://127.0.0.1:443`` (siehe ``Caddyfile``). Fehlen diese Namen im
+    Zertifikat, meldet der Browser dort einen Zertifikatsfehler, obwohl der
+    Aufruf über HTTPS läuft.
+    """
+    # Nutzerangaben strikt prüfen: eine kaputte IP soll sofort auffallen und
+    # nicht als DNS-Name im Zertifikat landen.
+    requested: list[str] = []
     for raw in ip_addresses:
         value = (raw or "").strip()
         if not value:
             continue
         try:
-            names.append(x509.IPAddress(ipaddress.ip_address(value)))
+            ipaddress.ip_address(value)
         except ValueError as exc:
             raise CertificateError(f"Ungültige IP-Adresse: {value}") from exc
+        requested.append(value)
+
+    names: list[x509.GeneralName] = []
+    seen_dns = {hostname.lower()}
+    seen_ips: set[str] = set()
+    names.append(x509.DNSName(hostname))
+    for value in (*LOOPBACK_HOSTS, *requested):
+        try:
+            address = ipaddress.ip_address(value)
+        except ValueError:
+            if value.lower() in seen_dns:
+                continue
+            seen_dns.add(value.lower())
+            names.append(x509.DNSName(value))
+            continue
+        text = str(address)
+        if text in seen_ips:
+            continue
+        seen_ips.add(text)
+        names.append(x509.IPAddress(address))
     return names
+
+
+def certificate_sans(
+    certificate: x509.Certificate,
+) -> tuple[set[str], set[str]]:
+    """Tatsächliche SANs eines Zertifikats als (DNS-Namen, IP-Adressen)."""
+    try:
+        san = certificate.extensions.get_extension_for_class(
+            x509.SubjectAlternativeName
+        ).value
+    except x509.ExtensionNotFound:
+        return set(), set()
+    dns = {str(name).lower() for name in san.get_values_for_type(x509.DNSName)}
+    addresses = {str(item) for item in san.get_values_for_type(x509.IPAddress)}
+    return dns, addresses
+
+
+def certificate_covers(
+    certificate: x509.Certificate,
+    hostname: str,
+    ip_addresses: tuple[str, ...],
+) -> bool:
+    """Deckt das Zertifikat Hostname und **alle** gewünschten IPs ab?
+
+    Grundlage für die Wiederverwendung: ein vorhandenes Zertifikat darf nur
+    dann bleiben, wenn es die aktuellen Eingaben aus dem Setup-Assistenten
+    wirklich enthält. Sonst fehlen Domain/IP im Zertifikat, obwohl der
+    Assistent sie angegeben hat.
+    """
+    dns, addresses = certificate_sans(certificate)
+    if hostname.strip().lower() not in dns:
+        return False
+    for raw in ip_addresses:
+        value = (raw or "").strip()
+        if not value:
+            continue
+        try:
+            wanted = str(ipaddress.ip_address(value))
+        except ValueError:
+            return False
+        if wanted not in addresses:
+            return False
+    return True
 
 
 def load_or_create_ca(
@@ -180,7 +254,15 @@ def issue_server_certificate(
     server_cert_path = directory / SERVER_CERT_NAME
     if server_cert_path.is_file() and not force and not ca_created:
         existing = x509.load_pem_x509_certificate(server_cert_path.read_bytes())
-        if existing.not_valid_after_utc > datetime.now(timezone.utc) + timedelta(days=30):
+        # Nur wiederverwenden, wenn das vorhandene Zertifikat die aktuellen
+        # Eingaben (Hostname UND alle IPs) wirklich enthält. Sonst fehlen im
+        # Zertifikat Domain/IP, obwohl der Setup-Assistent sie angegeben hat.
+        still_valid = existing.not_valid_after_utc > datetime.now(
+            timezone.utc
+        ) + timedelta(days=30)
+        if still_valid and certificate_covers(
+            existing, request.hostname, request.ip_addresses
+        ):
             return _bundle(directory, request, existing, ca_created)
 
     key = _new_key()
@@ -288,11 +370,22 @@ def _bundle(
         server_cert=server_cert_path,
         server_key=server_key_path,
         pfx=pfx_path,
-        hostname=request.hostname,
-        ip_addresses=request.ip_addresses,
+        # Aus dem Zertifikat gelesen (nicht aus dem Wunsch-Request): so kann die
+        # Ausgabe/INSTALL.txt nie SANs behaupten, die nicht im Zertifikat stehen.
+        hostname=_bundle_hostname(server_cert, request.hostname),
+        ip_addresses=tuple(sorted(certificate_sans(server_cert)[1])),
         not_after=certificate.not_valid_after_utc,
         ca_created=ca_created,
     )
+
+
+def _bundle_hostname(certificate: x509.Certificate, fallback: str) -> str:
+    """Hostname des Bundles aus dem Zertifikat (Fallback: Wunsch-Hostname)."""
+    dns_names, _ = certificate_sans(certificate)
+    wanted = (fallback or "").strip()
+    if wanted.lower() in dns_names:
+        return wanted
+    return sorted(dns_names)[0] if dns_names else wanted
 
 
 def install_instructions(bundle: CertificateBundle) -> dict[str, str]:
@@ -375,6 +468,9 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Server:  {bundle.server_cert}")
     print(f"Key:     {bundle.server_key}")
     print(f"PFX:     {bundle.pfx}   (Passwort: {args.pfx_password})")
+    print(f"Host:    {bundle.hostname}")
+    if bundle.ip_addresses:
+        print(f"IPs:     {', '.join(bundle.ip_addresses)}  (inkl. Loopback für Caddy)")
     if bundle.not_after:
         print(f"Gültig bis: {bundle.not_after.date().isoformat()}")
     if args.print_install_help:

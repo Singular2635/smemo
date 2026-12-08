@@ -14,9 +14,18 @@ from app.certificates import (
     PFX_NAME,
     CertificateError,
     CertificateRequest,
+    certificate_covers,
     install_instructions,
     issue_server_certificate,
 )
+
+
+def _san(bundle) -> x509.SubjectAlternativeName:
+    """SAN-Erweiterung des tatsächlich geschriebenen Server-Zertifikats."""
+    certificate = x509.load_pem_x509_certificate(bundle.server_cert.read_bytes())
+    return certificate.extensions.get_extension_for_class(
+        x509.SubjectAlternativeName
+    ).value
 
 
 def test_certificate_bundle_has_ca_and_sans(tmp_path: Path) -> None:
@@ -86,3 +95,60 @@ def test_install_instructions_cover_all_platforms(tmp_path: Path) -> None:
     assert PFX_NAME in texts["windows"]
     assert "update-ca-certificates" in texts["linux"]
     assert "Zertifikatsvertrauen" in texts["ios"]
+
+
+def test_changed_ip_reissues_certificate(tmp_path: Path) -> None:
+    """Regression: Eine im Assistenten neu angegebene IP muss im Zertifikat landen.
+
+    Vorher blieb ein vorhandenes, noch gültiges Zertifikat liegen – Domain/IP
+    fehlten anschließend, obwohl der Assistent sie angegeben hatte.
+    """
+    directory = tmp_path / "certs"
+    first = issue_server_certificate(directory, CertificateRequest(hostname="smemo.lan"))
+    first_bytes = first.server_cert.read_bytes()
+
+    second = issue_server_certificate(
+        directory,
+        CertificateRequest(hostname="smemo.lan", ip_addresses=("192.168.1.20",)),
+    )
+    assert second.server_cert.read_bytes() != first_bytes
+    addresses = _san(second).get_values_for_type(x509.IPAddress)
+    assert ipaddress.ip_address("192.168.1.20") in addresses
+    # Die Ausgabe spiegelt das Zertifikat, nicht den Wunsch.
+    assert "192.168.1.20" in second.ip_addresses
+
+
+def test_changed_hostname_reissues_certificate(tmp_path: Path) -> None:
+    directory = tmp_path / "certs"
+    issue_server_certificate(directory, CertificateRequest(hostname="smemo.lan"))
+
+    bundle = issue_server_certificate(
+        directory, CertificateRequest(hostname="smemo.example.org")
+    )
+    dns_names = _san(bundle).get_values_for_type(x509.DNSName)
+    assert "smemo.example.org" in dns_names
+    assert bundle.hostname == "smemo.example.org"
+
+
+def test_certificate_covers_loopback_for_caddy(tmp_path: Path) -> None:
+    """Caddy liefert dasselbe Zertifikat auch für localhost/127.0.0.1 aus."""
+    bundle = issue_server_certificate(
+        tmp_path / "certs", CertificateRequest(hostname="smemo.lan")
+    )
+    san = _san(bundle)
+    assert "localhost" in san.get_values_for_type(x509.DNSName)
+    addresses = san.get_values_for_type(x509.IPAddress)
+    assert ipaddress.ip_address("127.0.0.1") in addresses
+    assert ipaddress.ip_address("::1") in addresses
+
+
+def test_certificate_covers_reports_missing_entries(tmp_path: Path) -> None:
+    """Nur ein Zertifikat mit passenden SANs darf wiederverwendet werden."""
+    bundle = issue_server_certificate(
+        tmp_path / "certs", CertificateRequest(hostname="smemo.lan")
+    )
+    certificate = x509.load_pem_x509_certificate(bundle.server_cert.read_bytes())
+    assert certificate_covers(certificate, "smemo.lan", ())
+    assert certificate_covers(certificate, "SMEMO.LAN", ("127.0.0.1",))
+    assert not certificate_covers(certificate, "andere.lan", ())
+    assert not certificate_covers(certificate, "smemo.lan", ("192.168.1.20",))
