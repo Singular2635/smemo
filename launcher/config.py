@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import secrets
 from pathlib import Path
@@ -37,11 +38,96 @@ def read_env(path: Path | None = None) -> dict[str, str]:
     return settings
 
 
-def write_env(settings: dict[str, str], path: Path | None = None) -> Path:
-    """Einfache ``.env`` schreiben (Reihenfolge bleibt stabil)."""
+def _remove_quietly(path: Path) -> None:
+    """Temp-Datei entfernen – ein Fehler dabei darf den Aufruf nicht kippen."""
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+def _write_atomic(target: Path, text: str) -> None:
+    """Datei über eine Temp-Datei ersetzen (kein halb geschriebenes ``.env``)."""
+    temp = target.with_name(target.name + ".tmp")
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temp.write_text(text, encoding="utf-8")
+        os.replace(temp, target)
+    except OSError:
+        _remove_quietly(temp)
+        raise
+
+
+def _backup_env(target: Path) -> Path | None:
+    """Bisherige Datei als ``.env.bak`` sichern (``None``, wenn es keine gab)."""
+    if not target.is_file():
+        return None
+    backup = target.with_name(target.name + ".bak")
+    try:
+        backup.write_text(
+            target.read_text(encoding="utf-8", errors="ignore"), encoding="utf-8"
+        )
+    except OSError:  # pragma: no cover - Dateisystem voll/gesperrt
+        return None
+    return backup
+
+
+def _render(settings: dict[str, str]) -> str:
+    return "\n".join(f"{key}={value}" for key, value in settings.items()) + "\n"
+
+
+def write_env(
+    settings: dict[str, str], path: Path | None = None, *, backup: bool = False
+) -> Path:
+    """Komplette ``.env`` schreiben (atomar, optional mit ``.env.bak``).
+
+    Achtung: Kommentare und Leerzeilen gehen verloren – für einzelne Werte
+    ``update_env()`` verwenden.
+    """
     target = Path(path) if path is not None else env_path()
-    lines = [f"{key}={value}" for key, value in settings.items()]
-    target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    text = _render(settings)
+    current = (
+        target.read_text(encoding="utf-8", errors="ignore") if target.is_file() else None
+    )
+    if current == text:
+        return target
+    if backup and current is not None:
+        _backup_env(target)
+    _write_atomic(target, text)
+    return target
+
+
+def update_env(
+    values: dict[str, str], path: Path | None = None, *, backup: bool = True
+) -> Path:
+    """Nur die übergebenen Schlüssel setzen – Kommentare und Reihenfolge bleiben.
+
+    Fehlende Schlüssel werden am Ende ergänzt. Vor dem Schreiben entsteht
+    ``.env.bak`` (``backup=False`` unterdrückt das), damit sich ein Fehlgriff
+    zurücknehmen lässt.
+    """
+    target = Path(path) if path is not None else env_path()
+    pending = {str(key): str(value) for key, value in values.items()}
+    if not target.is_file():
+        return write_env(pending, target)
+    original = target.read_text(encoding="utf-8", errors="ignore")
+    lines = original.splitlines()
+    for index, line in enumerate(lines):
+        match = _LINE.match(line)
+        if not match or match.group(1) not in pending:
+            continue
+        key = match.group(1)
+        lines[index] = f"{key}={pending.pop(key)}"
+    if pending:
+        if lines and lines[-1].strip():
+            lines.append("")
+        lines.extend(f"{key}={value}" for key, value in pending.items())
+    text = "\n".join(lines) + "\n"
+    if text == original:
+        return target
+    if backup:
+        _backup_env(target)
+    _write_atomic(target, text)
     return target
 
 
@@ -79,16 +165,7 @@ def ensure_env(
 
 def _upsert_token(path: Path, token: str) -> None:
     """Token-Zeile setzen oder ersetzen, ohne andere Zeilen zu verlieren."""
-    lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
-    replaced = False
-    for index, line in enumerate(lines):
-        if line.strip().startswith("SMEMO_API_TOKEN"):
-            lines[index] = f"SMEMO_API_TOKEN={token}"
-            replaced = True
-            break
-    if not replaced:
-        lines.append(f"SMEMO_API_TOKEN={token}")
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    update_env({"SMEMO_API_TOKEN": token}, path, backup=False)
 
 
 def base_url(settings: dict[str, str] | None = None) -> str:

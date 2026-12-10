@@ -10,15 +10,24 @@ import pytest
 from launcher.config import read_env
 from launcher.database import DatabaseSettings
 from launcher.wizard import (
+    DEFAULT_PFX_PASSWORD,
+    DEFAULT_TLS_PORT,
+    AccessSettings,
     LanSettings,
+    apply_access_settings,
     apply_database_settings,
     apply_lan_settings,
     apply_model_values,
     build_env_values,
     certificate_arguments,
+    current_token,
     normalize_hostname,
     parse_ip_list,
+    validate_admin_password,
     validate_hostname,
+    validate_ip_list,
+    validate_pfx_password,
+    validate_port,
 )
 
 
@@ -37,13 +46,102 @@ def test_parse_ip_list() -> None:
     assert parse_ip_list("") == ()
 
 
+def test_validate_port_accepts_default_and_rejects_invalid() -> None:
+    assert validate_port("") == DEFAULT_TLS_PORT
+    assert validate_port("  8444 ") == 8444
+    assert validate_port(9443) == 9443
+    for value in ("abc", "0", "65536", "-1", "8 43"):
+        with pytest.raises(ValueError):
+            validate_port(value)
+
+
+def test_validate_ip_list_normalizes_and_rejects_invalid() -> None:
+    assert validate_ip_list("192.168.1.20, 192.168.1.20; 10.0.0.5") == (
+        "192.168.1.20",
+        "10.0.0.5",
+    )
+    assert validate_ip_list("") == ()
+    assert validate_ip_list("2001:db8::1") == ("2001:db8::1",)
+    for value in ("999.1.1.1", "smemo.lan", "192.168.1", "1.2.3.4/24"):
+        with pytest.raises(ValueError):
+            validate_ip_list(value)
+
+
+def test_validate_pfx_password_requires_minimum_length() -> None:
+    assert validate_pfx_password("") == DEFAULT_PFX_PASSWORD
+    assert validate_pfx_password("  ") == DEFAULT_PFX_PASSWORD
+    assert validate_pfx_password("geheim123") == "geheim123"
+    for value in ("kurz", "smemo", "ge heim123", 'ge"heim123', "ge'heim123"):
+        with pytest.raises(ValueError):
+            validate_pfx_password(value)
+
+
+def test_validate_admin_password_rules() -> None:
+    assert validate_admin_password("") == ""
+    assert validate_admin_password("  ") == ""
+    assert validate_admin_password("geheim123") == "geheim123"
+    for value in ("kurz", "admin", "ADMIN", "ge heim1", 'ge"heim1'):
+        with pytest.raises(ValueError):
+            validate_admin_password(value)
+
+
+def test_apply_access_settings_writes_env_and_keeps_comments(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    env_path = root / ".env"
+    env_path.write_text(
+        "# Kopf\nSMEMO_API_TOKEN=alt-token\nSMEMO_PORT=8080\n", encoding="utf-8"
+    )
+    apply_access_settings(
+        AccessSettings(admin_password="geheim123", token="neu-token-abc"), root=root
+    )
+    text = env_path.read_text(encoding="utf-8")
+    values = read_env(env_path)
+    assert "# Kopf" in text
+    assert values["SMEMO_API_TOKEN"] == "neu-token-abc"
+    assert values["SMEMO_ADMIN_INITIAL_PASSWORD"] == "geheim123"
+    assert values["SMEMO_PORT"] == "8080"
+    assert current_token(root) == "neu-token-abc"
+    assert (root / ".env.bak").is_file()
+
+
+def test_apply_access_settings_keeps_token_when_empty(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / ".env").write_text("SMEMO_API_TOKEN=bleibt\n", encoding="utf-8")
+    apply_access_settings(AccessSettings(), root=root)
+    values = read_env(root / ".env")
+    assert values["SMEMO_API_TOKEN"] == "bleibt"
+    assert "SMEMO_ADMIN_INITIAL_PASSWORD" not in values
+
+
+def test_apply_lan_settings_keeps_comments_and_writes_backup(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    env_path = root / ".env"
+    env_path.write_text(
+        "# Kopfkommentar\nSMEMO_API_TOKEN=test-token\n\n# Port der Oberfläche\nSMEMO_PORT=8080\n",
+        encoding="utf-8",
+    )
+    apply_lan_settings(LanSettings(enabled=False), root=root, create_certs=False)
+    text = env_path.read_text(encoding="utf-8")
+    assert "# Kopfkommentar" in text
+    assert "# Port der Oberfläche" in text
+    assert "SMEMO_API_TOKEN=test-token" in text
+    assert "SMEMO_PUBLIC_HOST=\n" in text
+    assert (root / ".env.bak").is_file()
+
+
 def test_env_values_local_mode() -> None:
     values = build_env_values(LanSettings(enabled=False))
     assert values["SMEMO_LAN_BIND"] == "127.0.0.1"
+    assert values["SMEMO_PUBLIC_HOST"] == ""
     assert values["SMEMO_PUBLIC_ORIGIN"] == ""
     assert values["SMEMO_COOKIE_SECURE"] == "auto"
     assert values["SMEMO_HSTS_SECONDS"] == "0"
     assert values["SMEMO_ALLOW_INSECURE"] == "false"
+    # Lokal bleibt der Token nutzbar (Aufnahme-Client, CLI, App).
+    assert values["SMEMO_BREAK_GLASS"] == "true"
 
 
 def test_env_values_lan_mode_enforces_tls() -> None:

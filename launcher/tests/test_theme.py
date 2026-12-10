@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import sys
-import tkinter as tk
 from pathlib import Path
-from tkinter import ttk
 
 import pytest
+
+# CI ohne Tk (z. B. Ubuntu ohne python3-tk): Modul sauber überspringen statt
+# die Collection mit einem ImportError abzubrechen.
+tk = pytest.importorskip("tkinter", reason="Tkinter fehlt in dieser Umgebung")
+ttk = pytest.importorskip("tkinter.ttk", reason="Tkinter/ttk fehlt in dieser Umgebung")
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:

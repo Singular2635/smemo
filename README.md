@@ -300,28 +300,63 @@ Optionen: `-NoBuild`, `-SkipModelPull`, `-SkipModelDownload`, `-NoBrowser`,
 `-Record` (startet direkt eine Aufnahme), `-Gui` (öffnet das Aufnahme-Fenster),
 `-Source mic|system|split|mixed`.
 
-### Setup-Assistent (Einrichtung in vier Schritten)
+### Setup-Assistent (Einrichtung in sechs Schritten)
 
 `smemo.pyw` → **„Setup-Assistent“** (oder `smemo.cmd` → Knopf oben rechts):
 
-1. **Voraussetzungen** – Docker/Compose, Client-Umgebung, Modelle prüfen/installieren
-   (läuft im Hauptfenster, Protokoll dort).
-2. **Netzwerk & TLS** – nur lokal oder LAN mit TLS; erzeugt lokale CA +
+1. **Voraussetzungen** – Docker/Compose, Client-Umgebung, Modelle prüfen/installieren.
+   Die Prüfung läuft direkt im Dialog und zeigt jede Zeile mit ✓/✗ und Hinweis;
+   die Installation läuft im Hauptfenster (Protokoll dort), danach wird erneut geprüft.
+2. **Zugang** – Zugangs-Token (`SMEMO_API_TOKEN`) anzeigen, **kopieren** oder
+   **neu erzeugen** (macht bestehende Client-/App-Zugänge ungültig, mit Rückfrage)
+   sowie das **Startpasswort des Admin-Kontos** setzen (`SMEMO_ADMIN_INITIAL_PASSWORD`,
+   leer = Standard `admin`/`admin`; gilt nur bei neuer, leerer Datenbank).
+3. **Netzwerk & TLS** – nur lokal oder LAN mit TLS; erzeugt lokale CA +
    Server-Zertifikat inkl. Export/Anleitung (`certs/INSTALL.txt`).
-3. **Modelle (Hardware)** – liest CPU-Kerne, RAM und Grafikkarte und **empfiehlt ein
+4. **Modelle (Hardware)** – liest CPU-Kerne, RAM und Grafikkarte und **empfiehlt ein
    Whisper-Modell**: schwache Hardware → `tiny`/`base`, mittlere → `small`, viel
    RAM/GPU → `medium`/`large-v3` (mit `cuda`/`float16`, wenn eine NVIDIA-GPU mit
    genug VRAM gefunden wird). Alternativen (schneller/genauer) sind wählbar; das
    passende Ollama-LLM wird mitgesetzt. „Modell übernehmen“ schreibt
    `whisper_model`, `whisper_device`, `whisper_compute_type`, `ollama_model`
    in `config.json`.
-4. **Datenbank** – SQLite (Standard, aktiv) oder PostgreSQL / MariaDB / SQL Server.
+5. **Datenbank** – SQLite (Standard, aktiv) oder PostgreSQL / MariaDB / SQL Server.
    **„Verbindung testen“** prüft die Angaben; **„Treiber installieren“** holt einen
    fehlenden Python-Treiber per `pip` (Ziel wählbar: dieses Python zum Testen/Anlegen
    oder die Backend-Umgebung `.venv`); **„Datenbank anlegen“** führt ein geprüftes
    `CREATE DATABASE` aus (SQLite legt die Datei an). Die Werte landen als
    `SMEMO_DB_*` in der `.env`. Server-Datenbanken sind **vorbereitet** –
    das Backend nutzt weiterhin SQLite, Details in [`docs/DATABASE.md`](docs/DATABASE.md).
+6. **Übersicht** – Zusammenfassung aus `.env`, `config.json` und den Eingaben
+   (Adresse, Token-Status, Admin-Passwort, Modell, Datenbank, Zertifikat) plus
+   nächste Schritte. **„Alles speichern“** übernimmt Zugang, Netzwerk, Zertifikate
+   und Datenbank in einem Schritt; das Häkchen **„Backend danach neu starten“**
+   (Standard) startet das Backend direkt neu. Ungespeicherte Eingaben werden beim
+   Schließen gemeldet. Die `.env` wird dabei nur an den geänderten Schlüsseln
+   aktualisiert (Kommentare bleiben); vorher entsteht `.env.bak`.
+   **„Als setup.json speichern“** schreibt die Werte im Format des Headless-Setups
+   (`smemo-docker/smemo_setup`), **„setup.json laden“** übernimmt sie wieder
+   (bei fehlender `.env` automatisch beim Öffnen). Achtung: `setup.json` enthält
+   Zugangsdaten und ist deshalb gitignored.
+
+Alle schreibenden Schritte laufen **im Hintergrund** (Zertifikate, Hardware,
+Datenbanktest, Speichern): das Fenster bleibt bedienbar, die Buttons sind
+gesperrt und der Status zeigt den laufenden Schritt.
+
+**Was der Assistent wo ablegt**
+
+| Aktion | Datei | Inhalt |
+|---|---|---|
+| „Zugang speichern“ / „Alles speichern“ | `.env` (+ `.env.bak`) | `SMEMO_API_TOKEN`, `SMEMO_ADMIN_INITIAL_PASSWORD` |
+| „Netzwerk speichern“ (Tab 3) | `.env` | `SMEMO_LAN_BIND`, `SMEMO_TLS_PORT`, `SMEMO_PUBLIC_HOST/-ORIGIN`, `SMEMO_ALLOWED_HOSTS`, `SMEMO_COOKIE_SECURE`, `SMEMO_HSTS_SECONDS`, `SMEMO_ALLOW_INSECURE`, `SMEMO_GATE_MODE`, `SMEMO_BREAK_GLASS` |
+| „Zertifikat erzeugen“ | `certs/` | lokale CA, `server.crt`/`server.key` (Caddy), PFX/DER-Exporte, `INSTALL.txt` |
+| „Modell übernehmen“ | `config.json` | `whisper_model`, `whisper_device`, `whisper_compute_type`, `ollama_model` |
+| „Speichern“ (Datenbank) | `.env` | `SMEMO_DB_ENGINE`, `SMEMO_DB_HOST/PORT/NAME/USER/PASSWORD` |
+| „Als setup.json speichern“ | `setup.json` (gitignored) | Port, Modelle, `database`, `lan`, `admin_password` (Headless-Format) |
+
+Alle Schlüssel stehen zentral in `launcher/env_schema.py`; Tests prüfen, dass
+`.env.example`, der GUI-Assistent, `setup.py` und das Headless-Setup dieselbe
+Liste verwenden (`launcher/tests/test_env_schema.py`).
 
 ### Modelle & Hardware (RAM/VRAM)
 
@@ -1243,6 +1278,12 @@ Kategorien: `Kernaussagen`, `Beschlüsse`, `Risiken`, `Nächste Schritte`
 | `Sprechertrennung inaktiv` / ein Sprecher | `scripts/fetch_models.py` noch nicht gelaufen oder `SMEMO_DIARIZATION_ENGINE=none`. Status auf der Einstellungsseite prüfen. |
 | Client findet kein Loopback | `python -m smemo_client devices` – auf Windows muss ein Wiedergabegerät aktiv sein (WASAPI-Loopback); sonst `--source mic`. |
 | 401 nach dem Setzen von `SMEMO_API_TOKEN` | Neu anmelden (`/login`) oder Client mit `--token`/`SMEMO_TOKEN` starten; Container neu starten, damit die Env greift. |
+| Setup-Assistent: „Zertifikat fehlgeschlagen“ | Die Erzeugung läuft im Backend-Environment (`.venv`, `cryptography`). Der Dialog zeigt die Ausgabe des Befehls; Abhilfe: `pip install cryptography` im `.venv` (bzw. `./scripts/pre-install.sh` erneut), danach „Zertifikat erzeugen“. Die `.env` ist bereits geschrieben. |
+| Setup-Assistent: „Bitte warten, bis der laufende Schritt abgeschlossen ist“ | Zertifikate, Hardware-Erkennung und Datenbanktest laufen im Hintergrund; Status und gesperrte Buttons zeigen den Schritt. Die Zertifikatserzeugung kann bis ~2 Minuten dauern (`python -m app.certificates`), das Fenster bleibt bedienbar. |
+| Nach „Alles speichern“ wirkt nichts | `.env`/`config.json` werden beim **Start** des Containers gelesen. Häkchen „Backend danach neu starten“ (Standard) nutzen bzw. Launcher → „Backend neu starten“, sonst `docker compose restart api`. |
+| `.env` sieht „zerstört“ aus / Kommentare fehlen | Der Assistent ersetzt nur die betroffenen Schlüssel (Kommentare bleiben) und legt vorher `.env.bak` an. Wurde die Datei extern überschrieben: `cp .env.bak .env`. Fehlende Felder ergänzt `python setup.py` bzw. `.env.example`. |
+| „Keine setup.json gefunden“ / Import wirkungslos | `setup.json` liegt im Projektordner und wird nur bei **fehlender** `.env` automatisch geladen – sonst bewusst über „setup.json laden“ (Tab 6). Die Datei enthält Zugangsdaten und ist gitignored. |
+| CI/Server ohne Tk oder Docker | `pytest launcher/tests` braucht weder Docker noch Netzwerk; Theme-Tests werden ohne Tkinter/Display automatisch übersprungen (`pytest.importorskip`). Beide Suiten laufen in GitHub Actions (`.github/workflows/ci.yml`). |
 
 
 ## Lizenz

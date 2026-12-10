@@ -560,7 +560,7 @@ class LauncherApp:
         instructions = getattr(result, "instructions_path", None)
         if instructions:
             self._log(f"Anleitung zur CA-Installation: {instructions}")
-        self._set_state("Einrichtung gespeichert – Backend neu starten", self.colors["ok"])
+        self._set_state("Einrichtung gespeichert", self.colors["ok"])
         try:
             self.actions.refresh()
         except Exception:  # noqa: BLE001 - Anzeige darf nicht scheitern

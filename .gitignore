@@ -5,7 +5,10 @@ recordings/
 
 # --- secrets ---------------------------------------------------------------
 .env
+.env.bak
 .env.android
+# Export des Setup-Assistenten (Headless-Format) – enthält Zugangsdaten
+setup.json
 *.secret
 *.token
 # Schlüssel (Master-Key der Verschlüsselung, Zertifikate) – nie ins Repo
@@ -41,5 +44,5 @@ _setup*
 # GUI-Einstellungen (Einfach-Modus, stumm-Schalter) – lokal, nicht versionieren
 gui-preferences.json
 
-# Tempor�rordner von git filter-branch (nicht versionieren)
+# Tempor�rordner von git filter-branch (nicht versionieren)
 .git-rewrite/

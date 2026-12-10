@@ -12,6 +12,18 @@ import secrets
 import subprocess
 from pathlib import Path
 
+from launcher.config import update_env
+from launcher.wizard import (
+    DEFAULT_LAN_HOST,
+    DEFAULT_TLS_PORT,
+    LanSettings,
+    build_env_values,
+    validate_admin_password,
+    validate_hostname,
+    validate_ip_list,
+    validate_port,
+)
+
 ROOT = Path(__file__).resolve().parent
 CERTS = ROOT / "certs"
 _TOKEN_ALPHABET = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
@@ -56,12 +68,6 @@ def read_env(path: Path) -> dict[str, str]:
             key, value = stripped.split("=", 1)
             values[key.strip()] = value.strip()
     return values
-
-
-def write_env(values: dict[str, str], path: Path) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(f"{k}={v}" for k, v in values.items()) + "\n", encoding="utf-8")
-    return path
 
 
 def backend_python() -> Path | None:
@@ -139,11 +145,24 @@ def main() -> int:
         print("[i] Vorhandener API-Token bleibt erhalten.")
     env["SMEMO_API_TOKEN"] = token
 
-    env["SMEMO_ADMIN_INITIAL_PASSWORD"] = ask(
-        "Admin-Startpasswort (leer = Standard admin/admin)", env.get("SMEMO_ADMIN_INITIAL_PASSWORD", "")
-    )
-    port = ask("Port der Oberflaeche", env.get("SMEMO_PORT", "8080"))
-    env["SMEMO_PORT"] = port
+    while True:
+        raw_password = ask(
+            "Admin-Startpasswort (leer = Standard admin/admin)",
+            env.get("SMEMO_ADMIN_INITIAL_PASSWORD", ""),
+        )
+        try:
+            env["SMEMO_ADMIN_INITIAL_PASSWORD"] = validate_admin_password(raw_password)
+            break
+        except ValueError as exc:
+            print(f"  [!] {exc}")
+    while True:
+        raw_port = ask("Port der Oberflaeche", env.get("SMEMO_PORT", "8080"))
+        try:
+            port = validate_port(raw_port, default=8080, label="Der Port der Oberflaeche")
+            break
+        except ValueError as exc:
+            print(f"  [!] {exc}")
+    env["SMEMO_PORT"] = str(port)
 
     mode = ask_choice(
         "Betriebsart", ["nur lokal (Loopback)", "LAN/Netz mit TLS"], "LAN/Netz mit TLS"
@@ -151,32 +170,55 @@ def main() -> int:
     lan = mode.startswith("LAN")
     http_extra = ask_yes("Zusaetzlich unverschluesseltes HTTP erlauben (nur Debug)?", False)
 
-    host = env.get("SMEMO_PUBLIC_HOST", "smemo.lan")
-    ips: list[str] = []
+    host = env.get("SMEMO_PUBLIC_HOST") or DEFAULT_LAN_HOST
+    ips: tuple[str, ...] = ()
+    tls_port = DEFAULT_TLS_PORT
+    cert_mode = "lokal"
+    disable_break_glass = False
     if lan:
-        host = ask("Hostname (z. B. smemo.lan)", host)
-        raw_ips = ask("Weitere IP-Adressen (kommagetrennt, leer = keine)", "")
-        ips = [item.strip() for item in raw_ips.replace(";", ",").split(",") if item.strip()]
-        tls_port = ask("TLS-Port", env.get("SMEMO_TLS_PORT", "8443"))
+        while True:
+            try:
+                host = validate_hostname(ask("Hostname (z. B. smemo.lan)", host))
+                break
+            except ValueError as exc:
+                print(f"  [!] {exc}")
+        while True:
+            raw_ips = ask("Weitere IP-Adressen (kommagetrennt, leer = keine)", "")
+            try:
+                ips = validate_ip_list(raw_ips)
+                break
+            except ValueError as exc:
+                print(f"  [!] {exc}")
+        while True:
+            try:
+                tls_port = validate_port(
+                    ask("TLS-Port", env.get("SMEMO_TLS_PORT", str(DEFAULT_TLS_PORT)))
+                )
+                break
+            except ValueError as exc:
+                print(f"  [!] {exc}")
         cert_mode = ask_choice(
             "Zertifikat",
             ["lokale CA (klassisch)", "Let's Encrypt (ACME)", "eigenes Zertifikat"],
             "lokale CA (klassisch)",
         )
-        env["SMEMO_LAN_BIND"] = "0.0.0.0"
-        env["SMEMO_TLS_PORT"] = tls_port
-        env["SMEMO_PUBLIC_HOST"] = host
-        env["SMEMO_PUBLIC_ORIGIN"] = f"https://{host}:{tls_port}"
-        env["SMEMO_ALLOWED_HOSTS"] = ",".join([host, *ips])
-        env["SMEMO_COOKIE_SECURE"] = "always"
-        env["SMEMO_HSTS_SECONDS"] = "31536000"
-    else:
-        cert_mode = "lokal"
-        env["SMEMO_LAN_BIND"] = "127.0.0.1"
-        env["SMEMO_PUBLIC_ORIGIN"] = ""
-        env["SMEMO_ALLOWED_HOSTS"] = ""
-        env["SMEMO_COOKIE_SECURE"] = "auto"
-        env["SMEMO_HSTS_SECONDS"] = "0"
+        disable_break_glass = ask_yes(
+            "Break-Glass im LAN deaktivieren (Token gewaehrt dann keine Adminrechte)?",
+            True,
+        )
+    # Netzwerk-/TLS-Werte aus derselben Quelle wie der GUI-Assistent
+    # (launcher/wizard.py) – so schreiben beide Wege identische Schluessel.
+    env.update(
+        build_env_values(
+            LanSettings(
+                enabled=lan,
+                hostname=host,
+                ip_addresses=ips if lan else (),
+                tls_port=tls_port,
+                disable_break_glass=disable_break_glass,
+            )
+        )
+    )
 
     if http_extra:
         env["SMEMO_BIND_ADDRESS"] = "0.0.0.0"
@@ -188,7 +230,17 @@ def main() -> int:
                 current_hosts.append(extra_host)
         env["SMEMO_ALLOWED_HOSTS"] = ",".join(dict.fromkeys(current_hosts))
 
-    write_env(env, env_path)
+    env_path.parent.mkdir(parents=True, exist_ok=True)
+    if not env_path.is_file():
+        example = ROOT / ".env.example"
+        if example.is_file():
+            env_path.write_text(
+                example.read_text(encoding="utf-8"), encoding="utf-8"
+            )
+        else:
+            env_path.write_text("", encoding="utf-8")
+    # Nur die gesetzten Werte ersetzen – Kommentare in der .env bleiben erhalten.
+    update_env(env, env_path)
     print(f"\n[ok] .env geschrieben: {env_path}")
 
     if lan:

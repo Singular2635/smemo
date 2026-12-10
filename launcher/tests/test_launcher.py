@@ -20,6 +20,7 @@ from launcher.config import (  # noqa: E402
     ensure_env,
     generate_token,
     read_env,
+    update_env,
     write_env,
 )
 
@@ -136,6 +137,47 @@ def test_ensure_env_creates_file_and_token(tmp_path: Path) -> None:
 
     again, _ = ensure_env(target, example)
     assert again["SMEMO_API_TOKEN"] == token
+
+
+def test_update_env_keeps_comments_and_order(tmp_path: Path) -> None:
+    path = tmp_path / ".env"
+    path.write_text(
+        "# Kopf\nSMEMO_PORT=8080\n\n# Token\nSMEMO_API_TOKEN=abc\n", encoding="utf-8"
+    )
+    update_env({"SMEMO_PORT": "9090", "SMEMO_LAN_BIND": "0.0.0.0"}, path)
+    text = path.read_text(encoding="utf-8")
+    assert text.startswith("# Kopf\n")
+    assert "# Token" in text
+    assert "SMEMO_PORT=9090" in text
+    assert (
+        text.index("SMEMO_PORT")
+        < text.index("SMEMO_API_TOKEN")
+        < text.index("SMEMO_LAN_BIND")
+    )
+    assert read_env(path)["SMEMO_LAN_BIND"] == "0.0.0.0"
+
+
+def test_update_env_writes_backup_only_on_change(tmp_path: Path) -> None:
+    path = tmp_path / ".env"
+    path.write_text("SMEMO_PORT=8080\n", encoding="utf-8")
+    update_env({"SMEMO_PORT": "9090"}, path)
+    backup = tmp_path / ".env.bak"
+    assert backup.is_file()
+    assert "SMEMO_PORT=8080" in backup.read_text(encoding="utf-8")
+    assert not (tmp_path / ".env.tmp").exists()
+
+    # Unveränderte Werte erzeugen kein neues Backup.
+    backup.write_text("marker\n", encoding="utf-8")
+    update_env({"SMEMO_PORT": "9090"}, path)
+    assert backup.read_text(encoding="utf-8") == "marker\n"
+
+
+def test_update_env_creates_file_without_backup(tmp_path: Path) -> None:
+    path = tmp_path / ".env"
+    update_env({"SMEMO_PORT": "8080"}, path)
+    assert read_env(path) == {"SMEMO_PORT": "8080"}
+    assert not (tmp_path / ".env.bak").exists()
+    assert not (tmp_path / ".env.tmp").exists()
 
 
 # -- requirements ------------------------------------------------------------
@@ -318,6 +360,8 @@ def test_start_recorder_uses_client_venv(tmp_path: Path, monkeypatch) -> None:
 def test_start_recorder_without_client_raises(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(actions_module, "venv_python", lambda: tmp_path / "missing" / "python")
     actions = make_actions(tmp_path)
+    # Ein auf dem Rechner installierter Client darf den Test nicht beeinflussen.
+    monkeypatch.setattr(actions, "_installed_recorder", lambda: None)
     with pytest.raises(RuntimeError, match="Client-Umgebung fehlt"):
         actions.start_recorder()
 

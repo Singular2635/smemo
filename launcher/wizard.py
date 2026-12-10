@@ -17,6 +17,7 @@ weil dort ``cryptography`` installiert ist (``python -m app.certificates``).
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 import sys
@@ -24,7 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .commands import CommandResult, run_capture
-from .config import ensure_env, read_env, write_env
+from .config import ensure_env, read_env, update_env
 from .database import DatabaseSettings, env_values as database_env_values
 from .paths import project_root
 from .settings import DEFAULTS, load_config, save_config
@@ -33,7 +34,23 @@ HOST_RE = re.compile(r"^(?!-)[a-zA-Z0-9.-]{1,253}(?<!-)$")
 DEFAULT_LAN_HOST = "smemo.lan"
 DEFAULT_TLS_PORT = 8443
 DEFAULT_PFX_PASSWORD = "smemo"
+# Mindestlänge eines eigenen PFX-Passworts (der Standard gilt nur für Tests)
+MIN_PFX_PASSWORD_LENGTH = 8
+# Mindestlänge für ein eigenes Admin-Startpasswort (leer = Standard admin/admin)
+MIN_ADMIN_PASSWORD_LENGTH = 8
 HSTS_ONE_YEAR = 31_536_000
+
+
+@dataclass(frozen=True, slots=True)
+class AccessSettings:
+    """Zugang: API-Token (Pre-Secret) und Startpasswort des Kontos ``admin``.
+
+    Leere Werte bedeuten „nicht ändern“ (Token) bzw. „Standard“ (``admin``/``admin``)
+    – der Assistent überschreibt damit nichts, was nicht angegeben wurde.
+    """
+
+    admin_password: str = ""
+    token: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,12 +117,108 @@ def parse_ip_list(value: str) -> tuple[str, ...]:
     return tuple(item for item in items if item)
 
 
+def validate_port(
+    value: str | int, *, default: int = DEFAULT_TLS_PORT, label: str = "Der TLS-Port"
+) -> int:
+    """Port prüfen: leer = Standard, sonst eine Zahl von 1 bis 65535."""
+    text = str(value if value is not None else "").strip()
+    if not text:
+        return default
+    try:
+        port = int(text)
+    except ValueError:
+        raise ValueError(
+            f"{label} muss eine Zahl zwischen 1 und 65535 sein."
+        ) from None
+    if not 1 <= port <= 65535:
+        raise ValueError(f"{label} muss zwischen 1 und 65535 liegen.")
+    return port
+
+
+def validate_ip_list(value: str) -> tuple[str, ...]:
+    """IP-Adressen prüfen (IPv4/IPv6), normalisieren und Duplikate entfernen."""
+    addresses: list[str] = []
+    for item in parse_ip_list(value):
+        try:
+            address = ipaddress.ip_address(item)
+        except ValueError:
+            raise ValueError(
+                f"„{item}“ ist keine gültige IP-Adresse (z. B. 192.168.1.20)."
+            ) from None
+        text = str(address)
+        if text not in addresses:
+            addresses.append(text)
+    return tuple(addresses)
+
+
+def validate_pfx_password(value: str) -> str:
+    """Passwort für den PFX-Export prüfen (leer = Standard, sonst ≥ 8 Zeichen)."""
+    text = (value or "").strip()
+    if not text:
+        return DEFAULT_PFX_PASSWORD
+    if len(text) < MIN_PFX_PASSWORD_LENGTH:
+        raise ValueError(
+            "Das Passwort für den PFX-Export braucht mindestens "
+            f"{MIN_PFX_PASSWORD_LENGTH} Zeichen."
+        )
+    if re.search(r"[\s\"']", text):
+        raise ValueError(
+            "Das PFX-Passwort darf keine Leerzeichen oder Anführungszeichen enthalten."
+        )
+    return text
+
+
+def validate_admin_password(value: str) -> str:
+    """Startpasswort des Admin-Kontos prüfen (leer = Standard, sonst ≥ 8 Zeichen)."""
+    text = (value or "").strip()
+    if not text:
+        return ""
+    if len(text) < MIN_ADMIN_PASSWORD_LENGTH:
+        raise ValueError(
+            "Das Admin-Passwort braucht mindestens "
+            f"{MIN_ADMIN_PASSWORD_LENGTH} Zeichen."
+        )
+    if text.lower() == "admin":
+        raise ValueError("„admin“ ist der Standard – bitte ein anderes Passwort wählen.")
+    if re.search(r"[\s\"']", text):
+        raise ValueError(
+            "Das Admin-Passwort darf keine Leerzeichen oder Anführungszeichen enthalten."
+        )
+    return text
+
+
+def current_token(root: Path | None = None) -> str:
+    """Aktueller ``SMEMO_API_TOKEN`` aus der ``.env`` (leer, wenn keiner gesetzt ist)."""
+    base = Path(root) if root is not None else project_root()
+    return (read_env(base / ".env").get("SMEMO_API_TOKEN") or "").strip()
+
+
+def apply_access_settings(
+    access: AccessSettings, *, root: Path | None = None
+) -> Path:
+    """Zugangs-Werte in die ``.env`` schreiben (nur gesetzte Werte, Backup an)."""
+    base = Path(root) if root is not None else project_root()
+    env_path = base / ".env"
+    ensure_env(env_path)
+    values: dict[str, str] = {}
+    token = (access.token or "").strip()
+    password = (access.admin_password or "").strip()
+    if token:
+        values["SMEMO_API_TOKEN"] = token
+    if password:
+        values["SMEMO_ADMIN_INITIAL_PASSWORD"] = password
+    if values:
+        # Nur diese Schlüssel ersetzen – Kommentare in der .env bleiben erhalten.
+        update_env(values, env_path)
+    return env_path
+
+
 def build_env_values(lan: LanSettings) -> dict[str, str]:
     """Die ``.env``-Werte, die der Assistent setzt (keine Geheimnisse)."""
     values = {
         "SMEMO_LAN_BIND": lan.bind_address,
         "SMEMO_TLS_PORT": str(lan.tls_port),
-        "SMEMO_PUBLIC_HOST": lan.hostname,
+        "SMEMO_PUBLIC_HOST": lan.hostname if lan.enabled else "",
         "SMEMO_PUBLIC_ORIGIN": lan.public_origin,
         "SMEMO_ALLOWED_HOSTS": lan.allowed_hosts() if lan.enabled else "",
         "SMEMO_COOKIE_SECURE": "always" if lan.enabled else "auto",
@@ -113,8 +226,11 @@ def build_env_values(lan: LanSettings) -> dict[str, str]:
         "SMEMO_ALLOW_INSECURE": "false",
         "SMEMO_GATE_MODE": "explain",
     }
-    if lan.disable_break_glass:
+    if lan.enabled and lan.disable_break_glass:
         values["SMEMO_BREAK_GLASS"] = "false"
+    elif not lan.enabled:
+        # Lokal bleibt der Token Break-Glass-Zugang (Aufnahme-Client, CLI, App).
+        values["SMEMO_BREAK_GLASS"] = "true"
     return values
 
 
@@ -193,13 +309,14 @@ def apply_lan_settings(
     base = Path(root) if root is not None else project_root()
     env_path = base / ".env"
     settings, messages = ensure_env(env_path)
-    merged = {**settings, **read_env(env_path), **build_env_values(lan)}
+    merged = {**settings, **read_env(env_path)}
     if not merged.get("SMEMO_API_TOKEN", "").strip():
         raise ValueError(
             "Kein Pre-Secret erzeugt – bitte den Launcher neu starten oder "
             "SMEMO_API_TOKEN manuell in .env setzen."
         )
-    write_env(merged, env_path)
+    # Nur die Netzwerk-Werte ersetzen – Kommentare in der .env bleiben erhalten.
+    update_env(build_env_values(lan), env_path)
 
     result = WizardResult(env_path=env_path, messages=list(messages))
     if lan.enabled and create_certs:
@@ -241,8 +358,8 @@ def apply_database_settings(
     base = Path(root) if root is not None else project_root()
     env_path = base / ".env"
     ensure_env(env_path)
-    merged = {**read_env(env_path), **database_env_values(settings)}
-    write_env(merged, env_path)
+    # Nur die Datenbank-Werte ersetzen – Kommentare in der .env bleiben erhalten.
+    update_env(database_env_values(settings), env_path)
     return env_path
 
 
@@ -250,8 +367,12 @@ __all__ = [
     "DEFAULT_LAN_HOST",
     "DEFAULT_PFX_PASSWORD",
     "DEFAULT_TLS_PORT",
+    "MIN_ADMIN_PASSWORD_LENGTH",
+    "MIN_PFX_PASSWORD_LENGTH",
+    "AccessSettings",
     "LanSettings",
     "WizardResult",
+    "apply_access_settings",
     "apply_database_settings",
     "apply_lan_settings",
     "apply_model_values",
@@ -259,7 +380,12 @@ __all__ = [
     "build_env_values",
     "certificate_arguments",
     "create_certificates",
+    "current_token",
     "normalize_hostname",
     "parse_ip_list",
+    "validate_admin_password",
     "validate_hostname",
+    "validate_ip_list",
+    "validate_pfx_password",
+    "validate_port",
 ]
